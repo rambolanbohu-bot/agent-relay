@@ -144,6 +144,27 @@ MANIFEST_EXCLUDED_NOTE = (
 )
 
 
+# RC15: a release must not carry source-control, CI or development-only
+# content. These are ERRORS when present (not extra manifest exclusions):
+# hiding them would mean shipping a package that differs from its manifest.
+FORBIDDEN_COMPONENTS = frozenset((
+    ".git", ".github", ".kiro", "experimental", "cws-review", "distribution",
+    "node_modules", ".venv", "state"))
+FORBIDDEN_FILES = frozenset((".gitattributes", ".gitignore", ".gitmodules"))
+
+
+def hygiene_errors(rels, source):
+    """Errors for source-control / dev-only entries among relative paths."""
+    errors = []
+    for rel in sorted(rels):
+        parts = rel.replace("\\", "/").split("/")
+        if FORBIDDEN_COMPONENTS & set(parts[:-1]) or parts[-1] in FORBIDDEN_FILES \
+                or parts[0] in FORBIDDEN_COMPONENTS:
+            errors.append(f"{source}: source-control or development-only entry "
+                          f"must not be in a release: {rel}")
+    return errors
+
+
 def _manifest_included(rel):
     """True when a package-relative path is covered by MANIFEST.json."""
     if rel == MANIFEST_REL:
@@ -336,6 +357,12 @@ def check_dir(pkg_dir):
                 f"{EXE_REL} is {actual}, "
                 f"{HASH_REL} says {expected}")
     errors.extend(check_manifest_dir(pkg_dir))
+    rels = []
+    for dirpath, dirs, names in os.walk(pkg_dir):
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        for name in names + [d for d in dirs]:
+            rels.append(os.path.relpath(os.path.join(dirpath, name), pkg_dir).replace(os.sep, "/"))
+    errors.extend(hygiene_errors(rels, "directory"))
     return errors
 
 
@@ -370,6 +397,7 @@ def check_zip(zip_path, expected_manifest=None):
                     f"{EXE_REL} is {actual}, "
                     f"{HASH_REL} says {expected}")
         errors.extend(check_manifest_zip(zf))
+        errors.extend(hygiene_errors([n for n in names if not n.endswith("/")], "ZIP"))
         if expected_manifest is not None and MANIFEST_REL in names:
             actual_manifest = zf.read(MANIFEST_REL)
             if actual_manifest != expected_manifest:

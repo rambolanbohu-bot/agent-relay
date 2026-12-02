@@ -1,6 +1,7 @@
 """Executor adapter + Kiro/GitHub backend against a simulated GitHub.
 
-Simulated only. No live Kiro, no live GitHub, no Windows.
+Core test (the executors package ships disabled). Simulated only: no live
+Kiro, no live GitHub, no Windows.
 """
 import ast
 import os
@@ -9,15 +10,18 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import approval_bridge
-from executor_base import ExecutorError, NotAuthorized, TaskSpec
-from fake_gh import FakeGitHub
-from kiro_github import GitHubApi, KiroGitHubExecutor, MARKER_RE
-
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[1]
-sys.path.insert(0, str(ROOT / "orchestrator"))
+ROOT = HERE.parent
+for _p in ("executors", "orchestrator", "approvals"):
+    sys.path.insert(0, str(ROOT / _p))
+sys.path.insert(0, str(HERE))
+
+import approval_bridge  # noqa: E402
 import file_log  # noqa: E402
+from executor_base import (ExecutorError, NotAuthorized, TaskSpec,  # noqa: E402
+                           open_tasks, task_states)
+from fake_gh import FakeGitHub  # noqa: E402
+from kiro_github import GitHubApi, KiroGitHubExecutor, MARKER_RE  # noqa: E402
 
 
 def spec(task_id="T1", text="Add a unit test for X.\nDo not touch other files."):
@@ -39,8 +43,9 @@ class Base(unittest.TestCase):
             self.ledger, authorizer=(lambda s: allow), api=GitHubApi(self.gh.runner),
             clock=lambda: self.now[0], **kw)
 
-    def kinds(self):
-        return [r["kind"] for r in file_log.read_records(self.ledger)]
+    def kinds(self, with_states=False):
+        return [r["kind"] for r in file_log.read_records(self.ledger)
+                if with_states or r["kind"] != "executor_state"]
 
 
 class SpecTests(unittest.TestCase):
@@ -92,7 +97,7 @@ class SubmitTests(Base):
         self.assertEqual(writes, [("POST", "repos/o/r/issues")])
 
     def test_second_submit_of_same_task_never_reaches_github(self):
-        ex = self.make()
+        ex = self.make(max_open_per_repo=5)
         ex.submit(spec())
         before = list(self.gh.log)
         with self.assertRaises(ExecutorError) as ctx:
@@ -122,7 +127,8 @@ class SubmitTests(Base):
                                     api=GitHubApi(gh.runner))
             with self.assertRaises(ExecutorError):
                 ex.submit(spec())
-            self.assertEqual([r["kind"] for r in file_log.read_records(ledger)],
+            self.assertEqual([r["kind"] for r in file_log.read_records(ledger)
+                              if r["kind"] != "executor_state"],
                              ["send_intent", "send_uncertain"], str(failure))
 
     def test_429_is_uncertain_not_failed(self):
@@ -133,7 +139,7 @@ class SubmitTests(Base):
 
     def test_uncertain_is_never_resubmitted_automatically(self):
         self.gh.fail_next_post = ("lost", None)
-        ex = self.make()
+        ex = self.make(max_open_per_repo=5)
         with self.assertRaises(ExecutorError):
             ex.submit(spec())
         with self.assertRaises(ExecutorError) as ctx:
@@ -304,7 +310,7 @@ class RequestAllowlistTests(unittest.TestCase):
             self.assertEqual(ctx.exception.reason, "request_not_allowed")
 
     def test_source_has_no_merge_close_or_push_code(self):
-        source = (HERE / "kiro_github.py").read_text(encoding="utf-8")
+        source = (ROOT / "executors" / "kiro_github.py").read_text(encoding="utf-8")
         code = "\n".join(l for l in source.splitlines() if not l.lstrip().startswith("#"))
         for needle in ("shell=True", "git push", "/merge", "graphql", "state\": \"closed"):
             self.assertNotIn(needle, code.split('"""', 2)[-1])
@@ -315,86 +321,176 @@ class BridgeTests(Base):
 
     def setUp(self):
         super().setUp()
-        sys.path.insert(0, str(ROOT / "approvals"))
         from approvals import ApprovalStore, local_page_credential
         self.store = ApprovalStore(os.path.join(self.tmp.name, "approvals.json"))
         self.cred = local_page_credential
 
-    def approved(self, s, trigger="label"):
-        params = approval_bridge.operation_params(s, "kiro_web_github", trigger)
-        created = self.store.create_decision(
-            project_id="P-1", operation_id="OP-" + s.task_id, operation_params=params,
+    def params_for(self, s, trigger="label"):
+        scope = self.make(trigger=trigger).scope(trigger)
+        return approval_bridge.operation_params(
+            s, "kiro_web_github", trigger, scope, s.title, "executor/%s.spec.md" % s.task_id)
+
+    def decision(self, params, op="OP-T1"):
+        return self.store.create_decision(
+            project_id="P-1", operation_id=op, operation_params=params,
             options=["dispatch", "skip"], recommended_option="dispatch",
-            evidence=["spec hash " + s.spec_sha256[:12]], cost="AUD 0", risk="low",
-            recommendation="dispatch", approver="leo", ttl_seconds=3600)
+            evidence=["spec hash " + params["spec_sha256"][:12]], cost="AUD 0",
+            risk="low", recommendation="dispatch", approver="leo", ttl_seconds=3600)
+
+    def approve(self, created):
         session = self.store.register_page_session("leo")
         nonce = self.store._load()["decisions"][created["decision_id"]]["page_nonce"]
         ok, reason = self.store.approve(created["decision_id"], created["token"], "dispatch",
                                         self.cred(session["session_token"], nonce, "leo"))
         self.assertTrue(ok, reason)
-        return created
+
+    def executor(self, created, params, **kw):
+        auth = approval_bridge.make_authorizer(self.store, created["decision_id"], "OP-T1", params)
+        return KiroGitHubExecutor(self.ledger, authorizer=auth, api=GitHubApi(self.gh.runner), **kw)
 
     def test_approved_spec_submits_once_only(self):
         s = spec()
-        created = self.approved(s)
-        auth = approval_bridge.make_authorizer(self.store, created["decision_id"],
-                                               "OP-T1", "kiro_web_github", "label")
-        ex = KiroGitHubExecutor(self.ledger, authorizer=auth, api=GitHubApi(self.gh.runner))
-        self.assertEqual(ex.submit(s)["issue"], 1)
-        again = KiroGitHubExecutor(self.ledger, authorizer=auth, api=GitHubApi(self.gh.runner))
-        with self.assertRaises(NotAuthorized):
-            again.submit(spec("T1", text=s.spec_text))
+        params = self.params_for(s)
+        created = self.decision(params)
+        self.approve(created)
+        self.assertEqual(self.executor(created, params).submit(s)["issue"], 1)
+        with self.assertRaises(ExecutorError):  # same task: duplicate or consumed approval
+            self.executor(created, params).submit(spec("T1", text=s.spec_text))
         self.assertEqual(len(self.gh.issues), 1)
 
-    def test_changed_spec_needs_new_approval(self):
-        created = self.approved(spec())
-        auth = approval_bridge.make_authorizer(self.store, created["decision_id"],
-                                               "OP-T1", "kiro_web_github", "label")
-        ex = KiroGitHubExecutor(self.ledger, authorizer=auth, api=GitHubApi(self.gh.runner))
+    def test_consumed_approval_cannot_dispatch_another_task(self):
+        s = spec()
+        params = self.params_for(s)
+        created = self.decision(params)
+        self.approve(created)
+        self.executor(created, params).submit(s)
+        self.assertEqual(open_tasks(self.ledger, "o/r"), ["exec-T1"])
+        self.gh.issues[0]["state"] = "closed"
+        KiroGitHubExecutor(self.ledger, api=GitHubApi(self.gh.runner)).status(
+            {"repo": "o/r", "issue": 1, "created_ts": 1.0}, "exec-T1")
         with self.assertRaises(NotAuthorized):
-            ex.submit(spec(text="a different task than was approved"))
+            self.executor(created, params).submit(spec("T2"))
+
+    def test_changed_spec_needs_new_approval(self):
+        params = self.params_for(spec())
+        created = self.decision(params)
+        self.approve(created)
+        with self.assertRaises(NotAuthorized):
+            self.executor(created, params).submit(spec(text="a different task than was approved"))
         self.assertEqual(self.gh.issues, [])
 
-    def test_unapproved_decision_is_refused(self):
+    def test_changed_repo_title_or_scope_is_refused(self):
         s = spec()
-        params = approval_bridge.operation_params(s, "kiro_web_github", "label")
-        created = self.store.create_decision(
-            project_id="P-1", operation_id="OP-T1", operation_params=params,
-            options=["dispatch", "skip"], recommended_option="dispatch", evidence=["e"],
-            cost="AUD 0", risk="low", recommendation="dispatch", approver="leo",
-            ttl_seconds=3600)
-        auth = approval_bridge.make_authorizer(self.store, created["decision_id"],
-                                               "OP-T1", "kiro_web_github", "label")
-        with self.assertRaises(NotAuthorized):
-            KiroGitHubExecutor(self.ledger, authorizer=auth,
-                               api=GitHubApi(self.gh.runner)).submit(s)
+        params = self.params_for(s)
+        created = self.decision(params)
+        self.approve(created)
+        for key, value in (("repo", "o/other"), ("title", "Other title"),
+                           ("scope", {"actions": ["merge"]}), ("trigger", "comment"),
+                           ("executor", "codex")):
+            tampered = dict(params, **{key: value})
+            auth = approval_bridge.make_authorizer(self.store, created["decision_id"],
+                                                   "OP-T1", tampered)
+            self.assertFalse(auth(s), key)
+
+    def test_unapproved_and_revoked_decisions_are_refused(self):
+        s = spec()
+        params = self.params_for(s)
+        pending = self.decision(params)
+        self.assertFalse(approval_bridge.make_authorizer(
+            self.store, pending["decision_id"], "OP-T1", params)(s))
+        created = self.decision(params, op="OP-T2")
+        self.approve(created)
+        self.store.revoke(created["decision_id"], "operator changed mind")
+        self.assertFalse(approval_bridge.make_authorizer(
+            self.store, created["decision_id"], "OP-T2", params)(s))
 
     def test_trigger_is_part_of_what_was_approved(self):
         s = spec()
-        created = self.approved(s, trigger="label")
-        auth = approval_bridge.make_authorizer(self.store, created["decision_id"],
-                                               "OP-T1", "kiro_web_github", "comment")
-        with self.assertRaises(NotAuthorized):
-            KiroGitHubExecutor(self.ledger, authorizer=auth, trigger="comment",
-                               api=GitHubApi(self.gh.runner)).submit(s)
+        params = self.params_for(s, "label")
+        created = self.decision(params)
+        self.approve(created)
+        comment = dict(params, trigger="comment")
+        self.assertFalse(approval_bridge.make_authorizer(
+            self.store, created["decision_id"], "OP-T1", comment)(s))
+
+
+class LifecycleTests(Base):
+    def test_states_recorded_and_regressions_ignored(self):
+        ex = self.make()
+        handle = ex.submit(spec())
+        self.assertEqual(task_states(self.ledger), {"exec-T1": "SUBMITTED"})
+        ex.status(handle, "exec-T1")
+        self.assertEqual(task_states(self.ledger)["exec-T1"], "RUNNING")
+        self.gh.add_pr(3, "Closes #1")
+        ex.status(handle, "exec-T1")
+        self.assertEqual(task_states(self.ledger)["exec-T1"], "PR_OPEN")
+        self.gh.pulls.clear()  # link heuristic flaps: must not regress
+        ex.status(handle, "exec-T1")
+        self.assertEqual(task_states(self.ledger)["exec-T1"], "PR_OPEN")
+        self.gh.add_pr(4, "Closes #1", merged=True, state="closed")
+        ex.status(handle, "exec-T1")
+        self.assertEqual(task_states(self.ledger)["exec-T1"], "COMPLETED")
+        ex.status(handle, "exec-T1")  # terminal states never change
+        self.assertEqual(task_states(self.ledger)["exec-T1"], "COMPLETED")
+
+    def test_open_task_limit_blocks_before_approval_is_consumed(self):
+        calls = []
+        ex = KiroGitHubExecutor(self.ledger, authorizer=lambda s: calls.append(1) or True,
+                                api=GitHubApi(self.gh.runner))
+        ex.submit(spec("T1"))
+        with self.assertRaises(ExecutorError) as ctx:
+            ex.submit(spec("T2"))
+        self.assertEqual(ctx.exception.reason, "open_task_limit")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(self.gh.issues), 1)
+
+    def test_uncertain_task_counts_as_open(self):
+        self.gh.fail_next_post = ("timeout", None)
+        ex = self.make()
+        with self.assertRaises(ExecutorError):
+            ex.submit(spec("T1"))
+        self.assertEqual(open_tasks(self.ledger, "o/r"), ["exec-T1"])
+        self.assertEqual(task_states(self.ledger)["exec-T1"], "UNCERTAIN")
+        self.assertEqual(open_tasks(self.ledger, "o/other"), [])
+
+    def test_audit_hook_receives_events_without_spec_text(self):
+        events = []
+        ex = self.make()
+        ex._audit = lambda event, **f: events.append((event, f))
+        ex.submit(spec())
+        self.assertIn("submitted", [e for e, _ in events])
+        self.assertNotIn("Add a unit test", repr(events))
+
+
+class SpecTriggerTests(unittest.TestCase):
+    def test_spec_cannot_contain_a_trigger(self):
+        for text in ("please /kiro fix this", "/kiro all", "apply the label kiro to this",
+                     "labeled with kiro"):
+            with self.assertRaises(ExecutorError, msg=text) as ctx:
+                TaskSpec("T", "o/r", "t", text)
+            self.assertEqual(ctx.exception.reason, "spec_contains_trigger")
+        TaskSpec("T", "o/r", "t", "src/kiro/index.ts and /kirocrew are ordinary text")
 
 
 class CoreIsolationTests(unittest.TestCase):
-    def test_relay_core_never_imports_executors(self):
-        banned = {"executor_base", "kiro_github", "approval_bridge", "fake_gh"}
+    BANNED = {"executor_base", "kiro_github", "approval_bridge", "registry", "usage", "policy"}
+
+    def test_core_has_no_module_level_executor_imports(self):
+        """Executor code is imported lazily so a broken package cannot stop the relay."""
         for path in ROOT.rglob("*.py"):
-            if path.relative_to(ROOT).parts[0] in ("experimental", ".git"):
+            rel = path.relative_to(ROOT).parts
+            if rel[0] in ("experimental", ".git", "executors", "tests", "windows_e2e_test"):
                 continue
             tree = ast.parse(path.read_text(encoding="utf-8"))
-            for node in ast.walk(tree):
+            for node in tree.body:
                 names = []
                 if isinstance(node, ast.Import):
                     names = [a.name.split(".")[0] for a in node.names]
                 elif isinstance(node, ast.ImportFrom) and node.module:
                     names = [node.module.split(".")[0]]
-                self.assertFalse(set(names) & banned, str(path))
+                self.assertFalse(set(names) & (self.BANNED | {"executor_dispatch"}), str(path))
 
-    def test_core_files_unchanged_by_executors(self):
+    def test_write_file_whitelist_is_unchanged(self):
         run_py = (ROOT / "orchestrator/run.py").read_text(encoding="utf-8")
         self.assertIn('EXECUTION_WHITELIST = ("write_file",)', run_py)
 

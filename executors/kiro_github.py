@@ -104,8 +104,9 @@ class KiroGitHubExecutor(Executor):
     def __init__(self, ledger_path, authorizer=None, api=None, trigger="label",
                  allow_public_repo=False, require_protected_default=False,
                  protected_paths=DEFAULT_PROTECTED_PATHS, stall_after_seconds=3600,
-                 clock=time.time):
-        super().__init__(ledger_path, authorizer)
+                 clock=time.time, audit=None, max_open_per_repo=1):
+        super().__init__(ledger_path, authorizer, audit=audit,
+                         max_open_per_repo=max_open_per_repo)
         if trigger not in ("label", "comment"):
             raise ExecutorError("bad_trigger")
         self.api = api or GitHubApi()
@@ -115,6 +116,17 @@ class KiroGitHubExecutor(Executor):
         self.protected_paths = tuple(protected_paths)
         self.stall_after = stall_after_seconds
         self._clock = clock
+
+    def scope(self, trigger=None):
+        """What an approval for this executor covers. Anything not listed
+        here cannot be expressed through the request allowlist."""
+        trig = trigger or self.trigger
+        actions = ["read_repository_metadata", "create_issue"]
+        actions.append("apply_label_kiro" if trig == "label" else "post_comment_/kiro")
+        return {"actions": actions,
+                "forbidden": ["merge", "push", "close", "delete", "release", "deploy",
+                              "workflow_write", "secret_access"],
+                "result_handling": "metadata_only_human_review_required"}
 
     # -- pre-flight (read-only) ------------------------------------------
     def preflight(self, repo):

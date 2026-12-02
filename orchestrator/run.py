@@ -688,6 +688,15 @@ class Runner:
             print(json.dumps({"error": "params must be a JSON object"},
                              ensure_ascii=False))
             return 2
+        if params.get("action") == "executor_task":
+            # RC15: generic executor dispatch. Disabled unless configured;
+            # policy refusals happen BEFORE the approval is consumed, and
+            # the approval itself is still checked by check_execution via
+            # the bridge. Failures here never touch other operations.
+            code, payload = self._executor_call("submit", project_id, decision_id,
+                                                operation_id, params)
+            print(json.dumps(payload, ensure_ascii=False))
+            return code
         params_digest = _appr_sha256(_canonical(params))
         allowed, reason = self.approval_store.check_execution(
             decision_id, operation_id, params_digest)
@@ -710,6 +719,46 @@ class Runner:
                                             operation_id, params,
                                             params_digest)
         return 1
+
+    # -- RC15 executors (disabled by default; see executor_dispatch.py) ----
+
+    def _executor_call(self, name, *args):
+        try:
+            import executor_dispatch
+            return getattr(executor_dispatch, name)(self, *args)
+        except Exception as e:  # any executor-side failure stays contained
+            return 1, {"status": "error", "reason": "executor_failure",
+                       "error_type": type(e).__name__}
+
+    def _append_executor_record(self, project_id, executor, task_id, decision_id):
+        file_log.append_record(self.log_path, {
+            "kind": "executor_submitted", "project_id": project_id,
+            "executor": executor, "task_id": task_id, "decision_id": decision_id})
+
+    def executor_command(self, args):
+        name = args.command
+        if name == "executors":
+            code, payload = self._executor_call("list_executors")
+        elif name == "executor-prepare":
+            code, payload = self._executor_call(
+                "prepare", args.project_id, args.executor, args.repo, args.title,
+                args.task_id, args.spec_file, args.trigger)
+        elif name in ("executor-status", "executor-collect", "executor-reconcile"):
+            try:
+                with open(args.params_file, "r", encoding="utf-8") as f:
+                    params = json.load(f)
+            except (OSError, ValueError):
+                code, payload = 2, {"error": "cannot read params file"}
+            else:
+                code, payload = self._executor_call(
+                    "read_only", args.project_id, params, name.split("-", 1)[1])
+        elif name == "executor-usage":
+            code, payload = self._executor_call(
+                "usage_record", args.executor, args.task_id, args.amount, args.note)
+        else:  # executor-usage-summary
+            code, payload = self._executor_call("usage_summary", args.executor)
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return code
 
     def _execute_write_file(self, project_id, decision_id, operation_id,
                             params, params_digest):
@@ -853,8 +902,30 @@ def main(argv=None):
     p_exec.add_argument("--decision-id", required=True)
     p_exec.add_argument("--operation-id", required=True)
     p_exec.add_argument("--params-file", required=True)
+    sub.add_parser("executors")
+    p_prep = sub.add_parser("executor-prepare")
+    p_prep.add_argument("--project-id", required=True)
+    p_prep.add_argument("--executor", required=True)
+    p_prep.add_argument("--repo", required=True)
+    p_prep.add_argument("--title", required=True)
+    p_prep.add_argument("--task-id", required=True)
+    p_prep.add_argument("--spec-file", required=True)
+    p_prep.add_argument("--trigger", default="label", choices=["label", "comment"])
+    for cmd in ("executor-status", "executor-collect", "executor-reconcile"):
+        p_ro = sub.add_parser(cmd)
+        p_ro.add_argument("--project-id", required=True)
+        p_ro.add_argument("--params-file", required=True)
+    p_use = sub.add_parser("executor-usage")
+    p_use.add_argument("--executor", required=True)
+    p_use.add_argument("--task-id", required=True)
+    p_use.add_argument("--amount", required=True, type=float)
+    p_use.add_argument("--note", default="")
+    p_usum = sub.add_parser("executor-usage-summary")
+    p_usum.add_argument("--executor", required=True)
     args = parser.parse_args(argv)
     runner = Runner(args.skill_root, mode=args.mode)
+    if args.command == "executors" or args.command.startswith("executor-"):
+        return runner.executor_command(args)
     if args.command == "create":
         return runner.create(args.topic, args.project_id, args.mode)
     if args.command == "advance":
