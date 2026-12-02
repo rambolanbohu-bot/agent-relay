@@ -25,8 +25,11 @@ def run(args, session_factory=DevToolsSession, out=sys.stdout):
         return 2
     session = None
     try:
-        session = session_factory(str(args.node), str(args.entry),
-                                  extra_flags=tuple(args.extra_flag))
+        kwargs = {"extra_flags": tuple(args.extra_flag)}
+        if getattr(args, "dedicated_profile", None):
+            kwargs["dedicated_profile"] = str(args.dedicated_profile)
+            kwargs["headless"] = not getattr(args, "headed", False)
+        session = session_factory(str(args.node), str(args.entry), **kwargs)
         session.start()
         report = collect(session, args.extension_id, args.environment)
     except DevToolsUnavailable as error:
@@ -62,6 +65,11 @@ def build_parser():
     parser.add_argument("--environment", required=True, choices=sorted(ENVIRONMENTS))
     parser.add_argument("--out-dir", default=None)
     parser.add_argument("--extra-flag", action="append", default=[])
+    parser.add_argument("--dedicated-profile", default=None,
+                        help="reuse a disposable profile made by devtools_profile.py "
+                             "(test accounts only); default is a temporary isolated profile")
+    parser.add_argument("--headed", action="store_true",
+                        help="show Chrome; only allowed with --dedicated-profile")
     return parser
 
 

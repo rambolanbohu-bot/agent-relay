@@ -34,7 +34,8 @@ class IsolationTests(unittest.TestCase):
                               "native_host/", "state/"):
                 self.assertNotIn(forbidden, source, path.name + ":" + forbidden)
 
-    def test_relay_core_does_not_import_rc15(self):
+    def test_relay_core_does_not_import_rc15_diagnostics(self):
+        """The DevTools diagnostics are not part of the relay or the executors."""
         for path in ROOT.rglob("*.py"):
             rel = path.relative_to(ROOT).parts
             if rel[0] in ("experimental", ".git"):
@@ -42,7 +43,7 @@ class IsolationTests(unittest.TestCase):
             names = imports_of(path)
             self.assertFalse(names & {"devtools_probe", "devtools_session",
                                       "devtools_diagnostics", "devtools_redact",
-                                      "devtools_evidence", "executor_base"},
+                                      "devtools_evidence", "devtools_diagnose"},
                              str(path.relative_to(ROOT)))
 
     def test_no_shell_true_and_no_dependency_installation(self):

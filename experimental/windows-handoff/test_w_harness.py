@@ -1,0 +1,105 @@
+"""w_harness logic, tested on any OS. These tests are SIMULATED and prove nothing about Windows."""
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import w_harness as w  # noqa: E402
+
+
+def report(env="windows_real_chrome", ext="pass", host="native_host_connected", listed=True, attempts=0,
+           chatgpt=None, muse=None):
+    def page(count=1, fb=()):
+        return [{"dom": {"status": "pass", "dom": {"composer_count": count},
+                         "selector_fallback_groups": list(fb)}}]
+    return {"environment": env, "checks": {
+        "extension": {"status": ext},
+        "service_worker": {"status": "pass", "worker_listed": listed, "host_signal": host,
+                           "reconnect_attempts": attempts},
+        "chatgpt": chatgpt if chatgpt is not None else page(),
+        "muse": muse if muse is not None else page()}}
+
+
+@unittest.skipIf(sys.platform == "win32", "asserts the non-Windows refusal")
+class NonWindowsRefusalTests(unittest.TestCase):
+    def test_windows_result_cannot_be_written_off_windows(self):
+        with tempfile.TemporaryDirectory() as root:
+            code = w.main(["--root", root, "record", "--task", "W2", "--status", "PASS"])
+            self.assertEqual(code, 4)
+            self.assertFalse(os.path.exists(os.path.join(root, "evidence")))
+
+    def test_simulated_results_never_count_as_acceptance(self):
+        with tempfile.TemporaryDirectory() as root:
+            for task in w.TASKS:
+                w.write_result(root, task, "PASS", simulate=True)
+            results = w.load_results(root)
+            self.assertEqual({r["environment"] for r in results.values()}, {"simulated"})
+            overall, rows = w.verdict(results)
+            self.assertEqual(overall, "NOT_ACCEPTED")
+            self.assertEqual({s for _, s in rows}, {"NOT_WINDOWS"})
+
+
+class VerdictTests(unittest.TestCase):
+    def results(self, **over):
+        base = {t: {"environment": "windows_real_chrome", "status": "PASS"} for t in w.TASKS}
+        base.update(over)
+        return base
+
+    def test_all_pass_on_windows_is_accepted(self):
+        self.assertEqual(w.verdict(self.results())[0], "ACCEPTED")
+
+    def test_any_missing_failed_or_not_run_blocks_acceptance(self):
+        for bad in (None, {"environment": "windows_real_chrome", "status": "FAIL"},
+                    {"environment": "windows_real_chrome", "status": "NOT_RUN"},
+                    {"environment": "windows_real_chrome", "status": "BLOCKED"}):
+            self.assertEqual(w.verdict(self.results(W7=bad))[0], "NOT_ACCEPTED")
+
+    def test_unknown_task_and_status_rejected(self):
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaises(w.HarnessError):
+                w.task_dir(root, "W99")
+            with self.assertRaises(w.HarnessError):
+                w.write_result(root, "W1", "MAYBE", simulate=True)
+
+    def test_leaky_evidence_is_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaises(w.HarnessError):
+                w.write_result(root, "W1", "PASS", {"url": "https://chatgpt.com/c/1"}, simulate=True)
+
+
+class EvaluationTests(unittest.TestCase):
+    def test_w3(self):
+        self.assertEqual(w.evaluate_diagnosis("W3", report())[0], "PASS")
+        self.assertEqual(w.evaluate_diagnosis("W3", report(ext="extension_missing"))[0], "FAIL")
+        self.assertEqual(w.evaluate_diagnosis("W3", report(listed=False))[0], "FAIL")
+
+    def test_evidence_must_be_labelled_windows(self):
+        for label in ("simulated", "cloud_linux_headless"):
+            status, checks = w.evaluate_diagnosis("W3", report(env=label))
+            self.assertEqual(status, "FAIL")
+            self.assertEqual(checks["reason"], "evidence_not_labelled_windows")
+
+    def test_w4_host_signal_expectation(self):
+        ok = report(host="native_host_not_registered")
+        self.assertEqual(w.evaluate_diagnosis("W4", ok, "native_host_not_registered")[0], "PASS")
+        self.assertEqual(w.evaluate_diagnosis("W4", ok, "native_host_connected")[0], "FAIL")
+        self.assertEqual(w.evaluate_diagnosis("W4", ok, None)[0], "FAIL")
+        storm = report(host="native_host_connected", attempts=4)
+        self.assertEqual(w.evaluate_diagnosis("W4", storm, "native_host_connected")[0], "FAIL")
+
+    def test_w5_needs_a_composer_on_both_sites(self):
+        self.assertEqual(w.evaluate_diagnosis("W5", report())[0], "PASS")
+        zero = [{"dom": {"status": "pass", "dom": {"composer_count": 0}, "selector_fallback_groups": []}}]
+        self.assertEqual(w.evaluate_diagnosis("W5", report(muse=zero))[0], "FAIL")
+        self.assertEqual(w.evaluate_diagnosis("W5", report(chatgpt=[]))[0], "FAIL")
+
+    def test_parse_counts(self):
+        text = "x\nTests run: 327, failures: 0, errors: 0, skipped: 7\nSUITE: PASS"
+        self.assertEqual(w.parse_unittest_counts(text), {"run": 327, "failures": 0, "errors": 0, "skipped": 7})
+        self.assertIsNone(w.parse_unittest_counts("nothing"))
+
+
+if __name__ == "__main__":
+    unittest.main()

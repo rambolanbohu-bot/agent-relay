@@ -14,6 +14,8 @@ Wraps the upstream Chrome DevTools MCP server (not re-implemented here) with:
 Evidence from this module can never authorise a resend, completion or
 approval. See README.md (Gates 4 and 5).
 """
+import json
+import os
 import threading
 import time
 
@@ -36,6 +38,11 @@ FORBIDDEN_FLAGS = frozenset((
     "--allowunrestrictedpaths", "--allow-unrestricted-paths",
     "--categorypwa", "--category-pwa", "--categorynetworkmocks",
     "--category-network-mocks", "--categoryinput", "--categorywebauthn"))
+# --chromeArg passes a raw Chrome switch. These would re-point Chrome at a real
+# profile or open a debugging port that other software could attach to.
+FORBIDDEN_CHROME_SWITCHES = ("user-data-dir", "profile-directory", "remote-debugging",
+                             "remote-allow-origins", "disable-site-isolation",
+                             "disable-web-security", "headless=old")
 # Extra flags a caller may add. Only these names are accepted.
 ALLOWED_EXTRA_FLAGS = frozenset((
     "--executablepath", "--chromearg", "--idletimeout", "--viewport"))
@@ -56,8 +63,59 @@ def _flag_name(flag):
     return str(flag).split("=", 1)[0].lower()
 
 
-def build_flags(extra_flags=()):
-    """Validate extra flags and return the full argv flag tuple."""
+PROFILE_MARKER = ".agent-relay-test-profile"
+# Locations of real browser profiles. A dedicated test profile may never be
+# inside one of these, whatever marker file it carries.
+DAILY_PROFILE_MARKERS = (
+    "google/chrome", "google/chrome beta", "google/chrome sxs", "chromium/user data",
+    "application support/google/chrome", "application support/chromium",
+    ".config/google-chrome", ".config/chromium", "microsoft/edge", "bravesoftware",
+    "/snap/chromium", "user data/default")
+
+
+def create_dedicated_profile(path):
+    """Create an empty directory marked as a disposable test profile.
+    Refuses existing non-empty directories and real browser profile paths."""
+    path = os.path.abspath(path)
+    _refuse_daily_profile(path)
+    if os.path.exists(path) and os.listdir(path):
+        raise DevToolsUnavailable("profile_directory_not_empty")
+    os.makedirs(path, exist_ok=True)
+    with open(os.path.join(path, PROFILE_MARKER), "x", encoding="utf-8") as handle:
+        json.dump({"schema": "agent-relay-test-profile-v1", "purpose": "disposable test account only"},
+                  handle)
+    return path
+
+
+def _refuse_daily_profile(path):
+    norm = path.replace("\\", "/").lower()
+    if any(m in norm for m in DAILY_PROFILE_MARKERS):
+        raise DevToolsUnavailable("profile_is_daily_browser_location")
+
+
+def check_dedicated_profile(path):
+    """A dedicated profile must be absolute, marked by create_dedicated_profile,
+    and outside every known real-profile location."""
+    if not isinstance(path, str) or not os.path.isabs(path):
+        raise DevToolsUnavailable("profile_not_absolute")
+    _refuse_daily_profile(os.path.abspath(path))
+    marker = os.path.join(path, PROFILE_MARKER)
+    try:
+        with open(marker, "r", encoding="utf-8") as handle:
+            if json.load(handle).get("schema") != "agent-relay-test-profile-v1":
+                raise DevToolsUnavailable("profile_not_dedicated")
+    except (OSError, ValueError):
+        raise DevToolsUnavailable("profile_not_dedicated") from None
+    return os.path.abspath(path)
+
+
+def build_flags(extra_flags=(), dedicated_profile=None, headless=True):
+    """Validate extra flags and return the full argv flag tuple.
+
+    Default: a temporary --isolated profile that is deleted afterwards. With
+    ``dedicated_profile`` (a marked disposable directory) the same profile is
+    reused between runs so a TEST account can stay signed in; it never reaches
+    a daily profile. ``headless=False`` is only for that dedicated profile."""
     for flag in extra_flags:
         text = str(flag).lower()
         name = _flag_name(flag)
@@ -65,10 +123,20 @@ def build_flags(extra_flags=()):
             raise DevToolsUnavailable("forbidden_flag")
         if name not in ALLOWED_EXTRA_FLAGS:
             raise DevToolsUnavailable("unlisted_flag")
-    flags = BASE_FLAGS + tuple(extra_flags)
-    if "--isolated" not in flags:
+        if name == "--chromearg" and any(bad in text for bad in FORBIDDEN_CHROME_SWITCHES):
+            raise DevToolsUnavailable("forbidden_chrome_switch")
+    flags = list(BASE_FLAGS)
+    if dedicated_profile is not None:
+        profile = check_dedicated_profile(dedicated_profile)
+        flags = [f for f in flags if f != "--isolated"] + ["--userDataDir=" + profile]
+    elif not headless:
+        raise DevToolsUnavailable("headed_requires_dedicated_profile")
+    if not headless:
+        flags = [f for f in flags if f != "--headless"]
+    flags += list(extra_flags)
+    if "--isolated" not in flags and not any(f.startswith("--userDataDir=") for f in flags):
         raise DevToolsUnavailable("isolation_missing")
-    return flags
+    return tuple(flags)
 
 
 class DevToolsSession:
@@ -76,8 +144,8 @@ class DevToolsSession:
 
     def __init__(self, node, entry, extra_flags=(), client_factory=None,
                  timeout=30, max_restarts=2, backoff=(1.0, 2.0),
-                 sleep=time.sleep):
-        self.flags = build_flags(extra_flags)
+                 sleep=time.sleep, dedicated_profile=None, headless=True):
+        self.flags = build_flags(extra_flags, dedicated_profile, headless)
         self._node, self._entry, self._timeout = node, entry, timeout
         self._factory = client_factory or self._default_factory
         self._max_restarts = max_restarts

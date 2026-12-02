@@ -6,7 +6,8 @@ from contextlib import redirect_stdout
 
 import devtools_diagnose
 import fake_mcp
-from devtools_diagnostics import (EvidenceLeak, FIXED_SCRIPTS, check_dom,
+from devtools_diagnostics import (EvidenceLeak, FIXED_SCRIPTS, check_dom, observe_reply_stability,
+                                  soak, watch_service_worker,
                                   check_extension, check_network, check_pages,
                                   check_service_worker, collect, parse_console,
                                   parse_extensions, parse_network, parse_pages,
@@ -57,11 +58,13 @@ class ParserTests(unittest.TestCase):
         extra = 'x\n```json\n{"composer_count":1,"cookie":"abc"}\n```'
         with self.assertRaises(ValueError):
             parse_script_result(extra, DOM_KEYS)
-        wrong_type = fake_mcp.DOM.replace('"composer_count":1', '"composer_count":"1"')
+        wrong_type = fake_mcp.DOM.replace('"composer_count": 1', '"composer_count": "1"')
         with self.assertRaises(ValueError):
             parse_script_result(wrong_type, DOM_KEYS)
         with self.assertRaises(ValueError):
-            parse_script_result(fake_mcp.DOM.replace('"composer_count":1', '"composer_count":true'), DOM_KEYS)
+            parse_script_result(fake_mcp.DOM.replace('"composer_count": 1', '"composer_count": true'), DOM_KEYS)
+        with self.assertRaises(ValueError):
+            parse_script_result(fake_mcp.DOM.replace('"composer_count": 1', '"composer_count": 100001'), DOM_KEYS)
 
 
 class CheckTests(unittest.TestCase):
@@ -118,11 +121,9 @@ class CheckTests(unittest.TestCase):
 
     def test_dom_states(self):
         self.assertEqual(check_dom(session_for(FakeClient()), 2, "chatgpt")["reply_state"], "idle")
-        streaming = fake_mcp.DOM.replace('"stop_present":false', '"stop_present":true')
-        client = FakeClient(responses={"evaluate_script": text(streaming)})
+        client = FakeClient(responses={"evaluate_script": text(fake_mcp.dom_text(stop_present=True))})
         self.assertEqual(check_dom(session_for(client), 2, "chatgpt")["reply_state"], "streaming")
-        nocomp = fake_mcp.DOM.replace('"composer_count":1', '"composer_count":0')
-        client = FakeClient(responses={"evaluate_script": text(nocomp)})
+        client = FakeClient(responses={"evaluate_script": text(fake_mcp.dom_text(composer_count=0))})
         result = check_dom(session_for(client), 2, "muse")
         self.assertEqual(result["reply_state"], "composer_missing")
         self.assertTrue(result["observation_only"])
@@ -131,6 +132,126 @@ class CheckTests(unittest.TestCase):
     def test_unparseable_response_gives_status_not_exception(self):
         client = FakeClient(responses={"list_network_requests": text("## Network requests\n???")})
         self.assertEqual(check_network(session_for(client), 2)["status"], "unparseable")
+
+
+class PageChangeTests(unittest.TestCase):
+    """DOM drift, rich composer, focus/visibility and generation signals."""
+
+    def dom(self, **over):
+        client = FakeClient(responses={"evaluate_script": text(fake_mcp.dom_text(**over))})
+        return check_dom(session_for(client), 2, "chatgpt")
+
+    def test_fallback_only_selectors_are_reported_as_drift(self):
+        result = self.dom(composer_primary=False, send_primary=False, assistant_primary=False)
+        self.assertEqual(result["selector_fallback_groups"],
+                         ["composer", "send_button", "assistant_reply"])
+        self.assertEqual(self.dom()["selector_fallback_groups"], [])
+
+    def test_no_drift_reported_when_group_is_simply_absent(self):
+        result = self.dom(composer_count=0, composer_primary=False, send_present=False,
+                          send_primary=False, assistant_nodes=0, assistant_primary=False)
+        self.assertEqual(result["selector_fallback_groups"], [])
+        self.assertEqual(result["reply_state"], "composer_missing")
+
+    def test_rich_text_and_multiple_composers(self):
+        self.assertEqual(self.dom(composer_rich=True)["composer_kind"], "rich_contenteditable")
+        self.assertEqual(self.dom()["composer_kind"], "textarea_or_other")
+        self.assertEqual(self.dom(composer_count=0)["composer_kind"], "none")
+        self.assertTrue(self.dom(composer_count=2)["ambiguous_composer"])
+
+    def test_hidden_and_unfocused_page_is_observed_not_changed(self):
+        result = self.dom(page_hidden=True, page_focused=False)
+        self.assertEqual((result["page_hidden"], result["page_focused"]), (True, False))
+
+    def test_send_button_states(self):
+        result = self.dom(send_present=True, send_disabled=True)
+        self.assertTrue(result["dom"]["send_disabled"])
+        self.assertEqual(self.dom(stop_present=True)["reply_state"], "streaming")
+
+    def test_unparseable_or_extra_keys_rejected(self):
+        bad = fake_mcp.dom_text().replace('"page_focused": true', '"page_focused": true, "cookie": "x"')
+        client = FakeClient(responses={"evaluate_script": text(bad)})
+        self.assertEqual(check_dom(session_for(client), 2, "chatgpt")["status"], "unparseable")
+
+    def stability(self, frames, samples=3):
+        feed = iter(frames)
+        client = FakeClient(responses={"evaluate_script": lambda a: text(next(feed))})
+        return observe_reply_stability(session_for(client), 2, "chatgpt", samples=samples,
+                                       sleep=lambda s: None)
+
+    def test_reply_stability_states(self):
+        same = [fake_mcp.reply_text()] * 3
+        self.assertEqual(self.stability(same)["stability"], "stable")
+        moving = [fake_mcp.reply_text(length=10), fake_mcp.reply_text(length=40),
+                  fake_mcp.reply_text(length=90)]
+        self.assertEqual(self.stability(moving)["stability"], "changing")
+        same_len_new_text = [fake_mcp.reply_text(fingerprint=1), fake_mcp.reply_text(fingerprint=2),
+                             fake_mcp.reply_text(fingerprint=2)]
+        self.assertEqual(self.stability(same_len_new_text)["stability"], "changing")
+        streaming = [fake_mcp.reply_text(), fake_mcp.reply_text(stop=True), fake_mcp.reply_text()]
+        self.assertEqual(self.stability(streaming)["stability"], "streaming")
+
+    def test_reply_stability_is_never_a_completion_verdict_and_stores_no_text(self):
+        result = self.stability([fake_mcp.reply_text(fingerprint=777)] * 3)
+        self.assertEqual(result["completion_signal"], "observation_only")
+        self.assertNotIn("777", json.dumps(result))
+        self.assertEqual(find_leaks(result), [])
+
+    def test_reply_stability_request_validation(self):
+        client = FakeClient()
+        s = session_for(client)
+        self.assertEqual(observe_reply_stability(s, 2, "gemini")["status"], "unsupported_request")
+        self.assertEqual(observe_reply_stability(s, 2, "chatgpt", samples=1)["status"], "unsupported_request")
+
+    def test_service_worker_flapping_and_storm_detection(self):
+        pages = [fake_mcp.PAGES, "## Pages\n1: about:blank", fake_mcp.PAGES,
+                 "## Pages\n1: about:blank", fake_mcp.PAGES]
+        feed = iter(pages)
+        storm = fake_mcp.SW_CONSOLE + "".join(
+            "\nmsgid=%d [log] [agent-relay-adapter] reconnect attempt %d in 1000ms (x) (1 args)" % (9 + i, i)
+            for i in range(6))
+        client = FakeClient(responses={"list_pages": lambda a: text(next(feed)),
+                                       "list_console_messages": text(storm)})
+        result = watch_service_worker(session_for(client), EXT_ID, samples=5, sleep=lambda s: None)
+        self.assertEqual((result["listed_samples"], result["listed_flips"]), (3, 4))
+        self.assertTrue(result["flapping"])
+        self.assertTrue(result["reconnect_storm"])
+        self.assertEqual(result["last_host_signal"], "native_host_not_registered")
+
+    def test_stable_worker_is_not_flapping(self):
+        result = watch_service_worker(session_for(FakeClient()), EXT_ID, samples=4, sleep=lambda s: None)
+        self.assertEqual((result["listed_flips"], result["flapping"]), (0, False))
+
+
+class SoakTests(unittest.TestCase):
+    def test_completes_and_reports_no_relay_effect(self):
+        result = soak(session_for(FakeClient()), EXT_ID, samples=5, interval=0, sleep=lambda s: None)
+        self.assertEqual((result["status"], result["ok_rounds"]), ("completed", 5))
+        self.assertIs(result["relay_affected"], False)
+        self.assertEqual(result["authority"], "none")
+
+    def test_dead_server_degrades_to_a_stop_instead_of_retrying_forever(self):
+        client = FakeClient(fail_after=0)
+        session = DevToolsSession("n", "e", client_factory=lambda: client, max_restarts=0,
+                                  sleep=lambda s: None)
+        session.start()
+        slept = []
+        result = soak(session, EXT_ID, samples=50, interval=1, sleep=slept.append,
+                      max_consecutive_failures=3)
+        self.assertEqual((result["status"], result["reason"]), ("degraded_stop", "mcp_unavailable"))
+        self.assertEqual(result["rounds"], 3)
+        self.assertLessEqual(len(slept), 3)
+        self.assertIs(result["relay_affected"], False)
+
+    def test_transient_failure_recovers_and_counts(self):
+        clients = [FakeClient(fail_after=2), FakeClient()]
+        session = DevToolsSession("n", "e", client_factory=lambda: clients.pop(0),
+                                  sleep=lambda s: None)
+        session.start()
+        result = soak(session, EXT_ID, samples=6, interval=0, sleep=lambda s: None)
+        self.assertEqual(result["status"], "completed")
+        self.assertGreaterEqual(result["mcp_unavailable_rounds"], 1)
+        self.assertGreaterEqual(result["ok_rounds"], 4)
 
 
 class CollectTests(unittest.TestCase):

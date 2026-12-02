@@ -18,7 +18,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 SUITES = (
     ("rc15-devtools (simulated MCP)", HERE / "rc15-devtools"),
-    ("rc15-executors (simulated GitHub)", HERE / "rc15-executors"),
+    ("windows-handoff harness (simulated)", HERE / "windows-handoff"),
+    ("kiro-poc recorder (simulated)", HERE / "kiro-poc"),
 )
 RC14_ORPHANS = ("test_rc14_rich_editor", "test_adapter_cli_encoding")
 

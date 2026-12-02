@@ -97,7 +97,8 @@ def _context(runner, project_id, params, require_spec=True):
         return None, _refuse(why)
     kwargs = dict(ledger_path=paths["ledger"](name), audit=audit,
                   trigger=trigger, allow_public_repo=bool(entry.get("allow_public_repo")),
-                  max_open_per_repo=int(entry.get("max_open_per_repo", 1)))
+                  max_open_per_repo=int(entry.get("max_open_per_repo", 1)),
+                  stall_after_seconds=int(entry.get("stall_after_seconds", 3600)))
     api = getattr(runner, "executor_api", None)
     if api is not None:
         kwargs["api"] = api

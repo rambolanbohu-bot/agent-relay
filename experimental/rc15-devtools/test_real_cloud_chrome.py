@@ -17,9 +17,12 @@ import os
 import threading
 import unittest
 
+import time
+
 from devtools_diagnostics import (check_console, check_dom, check_extension,
                                   check_network, check_pages, check_service_worker,
-                                  collect)
+                                  collect, observe_reply_stability, soak,
+                                  watch_service_worker)
 from devtools_redact import find_leaks
 from devtools_session import DevToolsSession
 
@@ -31,9 +34,27 @@ PAGE = (b"<textarea id=prompt-textarea></textarea>"
         b"fetch('/missing.json?token=abc123secret');</script>")
 
 
+STREAM = (b"<div data-message-author-role='assistant' id=a>x</div>"
+          b"<button data-testid='stop-button'>Stop</button>"
+          b"<script>let n=1;setInterval(()=>{n++;document.getElementById('a').textContent="
+          b"'reply '.repeat(n)},150)</script>")
+DONE = (b"<div data-message-author-role='assistant'>final reply text</div>"
+        b"<div id=composer contenteditable='true'></div>")
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path.startswith("/index"):
+        if self.path.startswith("/stream"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(STREAM)
+        elif self.path.startswith("/done"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(DONE)
+        elif self.path.startswith("/index"):
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
             self.end_headers()
@@ -110,6 +131,50 @@ class RealCloudChrome(unittest.TestCase):
         self.assertNotIn("fixture-error", blob)
         self.assertEqual(find_leaks([console, network, dom]), [])
 
+    def open_fixture(self, name):
+        url = "http://127.0.0.1:%d/%s" % (self.server.server_address[1], name)
+        # Test-only navigation through the raw client; the product session cannot navigate.
+        self.session._client.request("tools/call", {"name": "new_page", "arguments": {"url": url}})
+        text = self.session.call("list_pages")["text"]
+        return max(int(line.split(":")[0]) for line in text.splitlines() if line[:1].isdigit())
+
+    def test_reply_generation_signal_streaming_vs_stable(self):
+        stream = self.open_fixture("stream.html")
+        result = observe_reply_stability(self.session, stream, "chatgpt", samples=3, interval=0.4)
+        self.assertEqual(result["status"], "pass")
+        self.assertEqual(result["stability"], "streaming")  # stop button present
+        done = self.open_fixture("done.html")
+        result = observe_reply_stability(self.session, done, "chatgpt", samples=3, interval=0.3)
+        self.assertEqual(result["stability"], "stable")
+        dom = check_dom(self.session, done, "chatgpt")
+        self.assertEqual(dom["composer_kind"], "rich_contenteditable")
+        self.assertIn(dom["dom"]["assistant_nodes"], (1,))
+        self.assertIsInstance(dom["page_hidden"], bool)
+        self.assertEqual(dom["selector_fallback_groups"], ["composer"])  # contenteditable only
+
+    def test_reload_is_visible_to_diagnostics(self):
+        page = self.open_fixture("index.html")
+        before = check_console(self.session, page)["by_type"].get("error", 0)
+        self.session._client.request("tools/call", {"name": "navigate_page", "arguments": {
+            "pageId": page, "type": "reload"}})
+        after = check_console(self.session, page)
+        self.assertEqual(after["status"], "pass")
+        self.assertGreaterEqual(before, 1)
+
+    def test_diagnostics_do_not_open_close_or_reselect_pages(self):
+        self.open_fixture("done.html")
+        before = self.session.call("list_pages")["text"]
+        for _ in range(3):
+            collect(self.session, EXT_ID, "cloud_linux_headless")
+        self.assertEqual(self.session.call("list_pages")["text"], before)
+
+    def test_service_worker_watch_and_short_soak(self):
+        watch = watch_service_worker(self.session, EXT_ID, samples=4, interval=0.2)
+        self.assertEqual(watch["status"], "pass")
+        self.assertEqual(watch["last_host_signal"], "native_host_not_registered")
+        result = soak(self.session, EXT_ID, samples=8, interval=0.2)
+        self.assertEqual((result["status"], result["ok_rounds"]), ("completed", 8))
+
     def test_full_collect_is_leak_free(self):
         report = collect(self.session, EXT_ID, "cloud_linux_headless")
         self.assertEqual(report["environment"], "cloud_linux_headless")
@@ -118,3 +183,40 @@ class RealCloudChrome(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(all(os.environ.get(k) for k in NEEDED),
+                     "real cloud Chrome not configured (opt-in)")
+class RealRecovery(unittest.TestCase):
+    """Kills the real MCP server process and checks bounded recovery."""
+
+    def make(self):
+        return DevToolsSession(
+            os.environ["RC15_REAL_NODE"], os.environ["RC15_REAL_ENTRY"],
+            extra_flags=("--executablePath=" + os.environ["RC15_REAL_CHROME"],
+                         "--chromeArg=--no-sandbox", "--chromeArg=--disable-crash-reporter"),
+            timeout=60, sleep=lambda s: None)
+
+    def test_killed_server_is_replaced_and_old_process_is_gone(self):
+        session = self.make()
+        session.start()
+        try:
+            self.assertEqual(check_pages(session, EXT_ID)["status"], "pass")
+            old = session._client.proc
+            old.kill()
+            old.wait(timeout=10)
+            self.assertEqual(check_pages(session, EXT_ID)["status"], "pass")
+            self.assertEqual(session.state, "ready")
+            self.assertIsNot(session._client.proc, old)
+            self.assertIsNotNone(old.poll())
+        finally:
+            session.close()
+
+    def test_unreachable_server_opens_the_circuit_without_hanging(self):
+        session = DevToolsSession(os.environ["RC15_REAL_NODE"], "/nonexistent/entry.js",
+                                  timeout=10, max_restarts=1, sleep=lambda s: None)
+        started = time.monotonic()
+        self.assertEqual(check_pages(session, EXT_ID)["status"], "unavailable")
+        self.assertEqual(check_pages(session, EXT_ID)["status"], "unavailable")
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertEqual(session.state, "unavailable")

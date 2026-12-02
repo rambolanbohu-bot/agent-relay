@@ -11,6 +11,7 @@ unparseable response yields status "unparseable", never a guess.
 """
 import json
 import re
+import time
 
 from devtools_redact import fingerprint, find_leaks, origin_class
 from devtools_session import DevToolsUnavailable
@@ -41,16 +42,39 @@ MUSE = {
 }
 
 
-def _dom_script(sel):
-    return ("() => { const S = " + json.dumps(sel) + ";"
-            " const n = (l) => l.reduce((a, s) => { try { return a + document.querySelectorAll(s).length; }"
+_HELPERS = (" const n = (l) => l.reduce((a, s) => { try { return a + document.querySelectorAll(s).length; }"
             " catch (e) { return a; } }, 0);"
             " const f = (l) => { for (const s of l) { try { const e = document.querySelector(s); if (e) return e; }"
             " catch (e) {} } return null; };"
-            " const send = f(S.send);"
+            " const prim = (l) => { try { return l.length > 0 && document.querySelectorAll(l[0]).length > 0; }"
+            " catch (e) { return false; } };")
+
+
+def _dom_script(sel):
+    return ("() => { const S = " + json.dumps(sel) + ";" + _HELPERS +
+            " const send = f(S.send); const comp = f(S.composer);"
             " return { composer_count: n(S.composer), send_present: !!send,"
             " send_disabled: !!(send && send.disabled), stop_present: !!f(S.stop),"
-            " assistant_nodes: n(S.assistant), user_nodes: n(S.user) }; }")
+            " assistant_nodes: n(S.assistant), user_nodes: n(S.user),"
+            " composer_primary: prim(S.composer), send_primary: prim(S.send),"
+            " assistant_primary: prim(S.assistant),"
+            " composer_rich: !!(comp && comp.isContentEditable && comp.tagName !== 'TEXTAREA'),"
+            " page_hidden: document.visibilityState === 'hidden',"
+            " page_focused: document.hasFocus() }; }")
+
+
+def _reply_script(sel):
+    """Counts, a length and a transient 32-bit FNV hash of the last assistant
+    reply. The hash is only compared between samples and is never stored."""
+    return ("() => { const S = " + json.dumps(sel) + ";" + _HELPERS +
+            " let nodes = []; for (const s of S.assistant) { try { nodes = nodes.concat("
+            "Array.from(document.querySelectorAll(s))); } catch (e) {} }"
+            " const last = nodes.length ? nodes[nodes.length - 1] : null;"
+            " const t = last ? (last.innerText || last.textContent || '') : '';"
+            " let h = 2166136261; for (let i = 0; i < t.length; i++) { h ^= t.charCodeAt(i);"
+            " h = Math.imul(h, 16777619) >>> 0; }"
+            " return { assistant_nodes: nodes.length, last_len: Math.min(t.length, 10000000),"
+            " last_hash: h >>> 0, stop_present: !!f(S.stop) }; }")
 
 
 SW_SCRIPT = ("() => ({ runtime_id_present: typeof chrome !== 'undefined' && !!chrome.runtime && !!chrome.runtime.id,"
@@ -60,11 +84,17 @@ SW_SCRIPT = ("() => ({ runtime_id_present: typeof chrome !== 'undefined' && !!ch
 FIXED_SCRIPTS = {
     "dom_state_chatgpt": _dom_script(CHATGPT),
     "dom_state_muse": _dom_script(MUSE),
+    "reply_state_chatgpt": _reply_script(CHATGPT),
+    "reply_state_muse": _reply_script(MUSE),
     "sw_runtime_state": SW_SCRIPT,
 }
 
 DOM_KEYS = {"composer_count": int, "send_present": bool, "send_disabled": bool,
-            "stop_present": bool, "assistant_nodes": int, "user_nodes": int}
+            "stop_present": bool, "assistant_nodes": int, "user_nodes": int,
+            "composer_primary": bool, "send_primary": bool, "assistant_primary": bool,
+            "composer_rich": bool, "page_hidden": bool, "page_focused": bool}
+REPLY_KEYS = {"assistant_nodes": int, "last_len": int, "last_hash": int, "stop_present": bool}
+INT_LIMITS = {"last_len": 10000000, "last_hash": 2 ** 32 - 1}
 SW_KEYS = {"runtime_id_present": bool, "native_api": bool}
 
 # --- parsers (measured upstream layout) -----------------------------------
@@ -158,7 +188,7 @@ def parse_script_result(text, schema):
     for key, kind in schema.items():
         value = data[key]
         if kind is int and (isinstance(value, bool) or not isinstance(value, int)
-                            or not 0 <= value <= 100000):
+                            or not 0 <= value <= INT_LIMITS.get(key, 100000)):
             raise ValueError("unparseable")
         if kind is bool and not isinstance(value, bool):
             raise ValueError("unparseable")
@@ -323,9 +353,99 @@ def check_dom(session, page_id, site):
         reply = "streaming"
     else:
         reply = "idle"
+    # A group that matches only through a fallback selector is early warning
+    # that the page changed; the relay itself is not touched by this finding.
+    drift = []
+    if state["composer_count"] > 0 and not state["composer_primary"]:
+        drift.append("composer")
+    if state["send_present"] and not state["send_primary"]:
+        drift.append("send_button")
+    if state["assistant_nodes"] > 0 and not state["assistant_primary"]:
+        drift.append("assistant_reply")
     # Observation only. The relay decides completion from native receipts.
     return {"status": "pass", "dom": state, "reply_state": reply,
+            "selector_fallback_groups": drift,
+            "composer_kind": ("rich_contenteditable" if state["composer_rich"] else
+                              "textarea_or_other" if state["composer_count"] else "none"),
+            "ambiguous_composer": state["composer_count"] > 1,
+            "page_hidden": state["page_hidden"], "page_focused": state["page_focused"],
             "observation_only": True}
+
+
+@_guard
+def observe_reply_stability(session, page_id, site, samples=3, interval=2.0, sleep=time.sleep):
+    """Sample the last assistant reply several times. "stable" means the
+    reply count, length and content fingerprint did not move and no stop
+    button was present; it is a hint about the page, never a completion
+    verdict (completion is decided from Native Host receipts only)."""
+    key = {"chatgpt": "reply_state_chatgpt", "muse": "reply_state_muse"}.get(site)
+    if key is None or not 2 <= samples <= 10:
+        return {"status": "unsupported_request"}
+    seen = []
+    for index in range(samples):
+        if index:
+            sleep(interval)
+        result = session.call_fixed_script(FIXED_SCRIPTS[key], page_id=page_id)
+        if result["is_error"]:
+            return {"status": "tool_error", "samples": len(seen)}
+        seen.append(parse_script_result(result["text"], REPLY_KEYS))
+    streaming = any(s["stop_present"] for s in seen)
+    distinct = {(s["assistant_nodes"], s["last_len"], s["last_hash"]) for s in seen}
+    state = "streaming" if streaming else "stable" if len(distinct) == 1 else "changing"
+    return {"status": "pass", "stability": state, "samples": len(seen),
+            "distinct_fingerprints": len(distinct), "completion_signal": "observation_only"}
+
+
+@_guard
+def watch_service_worker(session, own_extension_id, samples=5, interval=1.0, sleep=time.sleep):
+    """Sample the extension worker over time: listed or not, native-host
+    signal, flapping, and reconnect storms. A worker that is sometimes
+    unlisted is normal MV3 behaviour; flapping only means 'look closer'."""
+    if not 2 <= samples <= 50:
+        return {"status": "unsupported_request"}
+    trace, signals, attempts = [], [], 0
+    for index in range(samples):
+        if index:
+            sleep(interval)
+        snapshot = _snapshot(session)
+        listed = any(origin_class(url, own_extension_id) == "extension_own"
+                     for _, url in snapshot[1])
+        trace.append(listed)
+        if listed:
+            check = check_service_worker(session, own_extension_id, snapshot)
+            signals.append(check.get("host_signal", "no_signal"))
+            attempts = max(attempts, check.get("reconnect_attempts", 0))
+    flips = sum(1 for a, b in zip(trace, trace[1:]) if a != b)
+    return {"status": "pass", "samples": samples, "listed_samples": sum(trace),
+            "listed_flips": flips, "flapping": flips >= 3,
+            "reconnect_storm": attempts >= 5,
+            "last_host_signal": signals[-1] if signals else "worker_never_listed"}
+
+
+def soak(session, own_extension_id, samples, interval, sleep=time.sleep, max_consecutive_failures=3):
+    """Long unattended observation with safe degradation. Each round calls
+    only read-only checks. After ``max_consecutive_failures`` rounds in which
+    the MCP server was unavailable it STOPS observing and says so: it never
+    retries forever and never touches the relay."""
+    rounds, failures, worst = [], 0, 0
+    for index in range(samples):
+        if index:
+            sleep(interval)
+        pages = check_pages(session, own_extension_id)
+        if pages.get("status") == "unavailable":
+            failures += 1
+            worst = max(worst, failures)
+            rounds.append("mcp_unavailable")
+            if failures >= max_consecutive_failures:
+                return {"status": "degraded_stop", "rounds": len(rounds),
+                        "reason": "mcp_unavailable", "relay_affected": False,
+                        "authority": "none"}
+            continue
+        failures = 0
+        rounds.append("ok" if pages.get("status") == "pass" else pages.get("status", "unknown"))
+    return {"status": "completed", "rounds": len(rounds),
+            "ok_rounds": rounds.count("ok"), "mcp_unavailable_rounds": rounds.count("mcp_unavailable"),
+            "worst_consecutive_failures": worst, "relay_affected": False, "authority": "none"}
 
 
 def collect(session, own_extension_id, environment, sites=("chatgpt", "muse")):

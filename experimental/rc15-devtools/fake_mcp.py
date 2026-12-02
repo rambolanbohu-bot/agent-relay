@@ -26,8 +26,24 @@ NETWORK = ("## Network requests\nShowing 1-3 of 3 (Page 1 of 3).\n"
            "reqid=1 GET https://chatgpt.com/backend-api/conversation/PRIVATE?token=abc123secret [200]\n"
            "reqid=2 POST https://chatgpt.com/backend-api/f/conversation [429]\n"
            "reqid=3 GET https://cdn.example.org/a.js [failed]")
-DOM = ('Script ran on page and returned:\n```json\n{"composer_count":1,"send_present":true,'
-       '"send_disabled":false,"stop_present":false,"assistant_nodes":2,"user_nodes":2}\n```')
+def dom_text(**over):
+    state = {"composer_count": 1, "send_present": True, "send_disabled": False,
+             "stop_present": False, "assistant_nodes": 2, "user_nodes": 2,
+             "composer_primary": True, "send_primary": True, "assistant_primary": True,
+             "composer_rich": False, "page_hidden": False, "page_focused": True}
+    state.update(over)
+    import json
+    return "Script ran on page and returned:\n```json\n" + json.dumps(state) + "\n```"
+
+
+def reply_text(nodes=2, length=120, fingerprint=12345, stop=False):
+    import json
+    return ("Script ran on page and returned:\n```json\n" + json.dumps(
+        {"assistant_nodes": nodes, "last_len": length, "last_hash": fingerprint,
+         "stop_present": stop}) + "\n```")
+
+
+DOM = dom_text()
 SW_STATE = ('Script ran on page and returned:\n```json\n'
             '{"runtime_id_present":true,"native_api":true}\n```')
 
@@ -64,7 +80,9 @@ class FakeClient:
         if name == "list_network_requests":
             return text(NETWORK)
         if name == "evaluate_script":
-            return text(SW_STATE if "serviceWorkerId" in arguments else DOM)
+            if "serviceWorkerId" in arguments:
+                return text(SW_STATE)
+            return text(reply_text() if "last_hash" in arguments["function"] else DOM)
         return text("ok")
 
     def request(self, method, params=None, notify=False):
