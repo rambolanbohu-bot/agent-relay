@@ -18,13 +18,16 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PKG = os.path.dirname(HERE)
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import pkgcopy  # noqa: E402
 
 
 class TestRunPy(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.skill_root = os.path.join(self.tmp.name, "agent-relay-skill")
-        shutil.copytree(PKG, self.skill_root)
+        pkgcopy.copy_package(PKG, self.skill_root)
         self.run = os.path.join(self.skill_root, "orchestrator", "run.py")
 
     def tearDown(self):
@@ -122,7 +125,7 @@ class TestTwoModes(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.skill_root = os.path.join(self.tmp.name, "agent-relay-skill")
-        shutil.copytree(PKG, self.skill_root)
+        pkgcopy.copy_package(PKG, self.skill_root)
         self.run = os.path.join(self.skill_root, "orchestrator", "run.py")
         sys.path.insert(0, os.path.join(self.skill_root, "approvals"))
         sys.path.insert(0, os.path.join(self.skill_root, "orchestrator"))
@@ -273,7 +276,7 @@ class TestStateMachine(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.skill_root = os.path.join(self.tmp.name, "agent-relay-skill")
-        shutil.copytree(PKG, self.skill_root)
+        pkgcopy.copy_package(PKG, self.skill_root)
         self.run = os.path.join(self.skill_root, "orchestrator", "run.py")
 
     def tearDown(self):

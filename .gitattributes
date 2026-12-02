@@ -1,3 +1,10 @@
+# Line endings are pinned so Git checkouts behave the same on Windows and Linux
+# (the first Windows CI run failed on BAT files converted to CRLF by autocrlf).
+* text=auto eol=lf
+*.exe binary
+*.zip binary
+*.png binary
+
 # RC15 baseline fix (audit finding): MANIFEST.json (RC14 v6, frozen) records the
 # SHA-256 of these files with CRLF line endings, but the repository stores LF.
 # Checking them out with CRLF makes the working tree match the frozen manifest
