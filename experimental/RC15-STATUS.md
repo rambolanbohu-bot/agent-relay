@@ -1,107 +1,110 @@
-# RC15 开发状态与基线修正(Kiro 工作分支)
+# RC15 开发状态(Kiro 工作分支,第二阶段)
 
-分支:`kiro/rc15-devtools-executor`,基于 `origin/dev/rc15-devtools` @ `09a9612`。
-未改 `main`,未改 `dev/rc15-devtools`,未合并、未发布、未部署。
-本文只记录已核实的事实;模拟测试、云端 Linux 真实浏览器测试、Windows 真机测试严格分开。
+分支 `kiro/rc15-devtools-executor`,基于 `origin/dev/rc15-devtools@09a9612`。`main`、`dev/rc15-devtools`、三个 `review/*` 分支未改动。不合并、不发布、不部署。发布状态:**HOLD**。
 
-## 1. RC14 v6 与 RC15 的实际差异(`git diff main origin/dev/rc15-devtools`)
+证据等级:**S** 模拟(假 MCP 传输、假 GitHub);**C** 云端 Linux 无头 Chrome for Testing 151 + 真实上游 `chrome-devtools-mcp@1.15.0`;**W** Windows 真机(本分支为 0);**K** 真实 Kiro Web(本分支为 0)。
 
-| 项目 | 事实 |
+## 1. 两个 harness 哈希差异(任务 A)的证据链
+
+| 证据 | 内容 | 能证明什么 |
+|---|---|---|
+| Git 历史 | 两个文件只在 `23c6f06` 出现一次,没有更早版本 | 无法从历史恢复原件 |
+| `review/portable-rc14v6-20261125` 的 `ORIGINAL_MANIFEST_RC14v6.json` | 与仓库 `MANIFEST.json` 逐字节相同(SHA-256 `2876eadcdbd78ac9…`)。便携包说明称原始发行 ZIP 的 88 项哈希 88/88 通过 | 清单确实是原始发行 ZIP 的清单。"88/88 通过"是该次审阅的自述,发行 ZIP 本身不在仓库,**无法独立复核** |
+| `review/cws-*` 的 REVIEW_GUIDE | 给出原始 ZIP 里 `background.js`、`content.js` 的哈希。我用 CRLF 版本的仓库内容算出完全一致 | 原始 ZIP 里这类文件是 CRLF。这是 `.gitattributes` 修复(D1)的独立旁证 |
+| 大小核算 | 清单 `total_bytes` 减去其余 86 个文件(按原始 ZIP 形态)的大小,得出两个 harness 原件大小之和 148017 字节;仓库两个文件按 CRLF 形态之和 148066 字节 | **仓库里发布的两个文件与清单记录的原件不是同一内容**(差 49 字节)。这是间接推算,不是逐文件比较 |
+| 内容分析 | 两个文件都是 `content_js_harness.js` 加一段插入检查。`rc14v6_stop_harness.js` 运行 4 项检查全部通过 | stop harness 内容自洽 |
+| `rc14v5_b4_harness.js` | 直接运行:11 项里 `b4_unique_exact_prompt_new_reply_pass` 失败,进程退出码 **1**。把 `RC14-v5`/`RC14V5-B4` 换成 `RC14-v6`/`RC14V6-B4` 后 11/11 通过 | 它测的是 v5 提示词契约;`content.js` 是 v6,只接受 v6 提示词(`confirmMarkerCorroboratedBubble` 的正则)。**失败是版本过期,不是 content.js 缺陷** |
+
+**更正:** 上一阶段报告写"该 harness 失败但退出码为 0"是**错的**。当时用管道测退出码,测到的是 `tail` 的退出码。直接运行:`rc14v5_b4_harness.js` 退出码 1,`rc14v6_stop_harness.js` 退出码 0。两个 harness 的退出码与 `all_pass` 一致。真正的缺陷是:没有任何测试运行它们,失败不会让 CI 变红。
+
+**结论:** 原始被审计版本**无法恢复**(缺发行 ZIP)。没有修改 `MANIFEST.json`(也没有任何哈希被"对齐")。已做:
+- 原件保持不动。新增 `tests/rc14v6_b4_harness.js`:仅两处版本令牌替换的派生文件,头部写明来源,**不是**审计原件。
+- 新增 `tests/test_rc14_harnesses.py`:运行 v6 b4 harness 与 stop harness(都必须 `all_pass` 且退出码 0)、断言每个 harness 的退出码与 `all_pass` 一致、并固定"原 v5 harness 对 v6 `content.js` 恰好只失败 `b4_unique_exact_prompt_new_reply_pass`"这一已知状态。
+- 两个原文件的清单哈希仍与仓库内容不符。**需要项目负责人**提供原始发行 ZIP 或明确指定以哪个为准。在此之前不得说原版已核实。
+
+## 2. 主协调器集成(任务 B)
+
+`orchestrator/run.py` 受控修改(约 60 行),`EXECUTION_WHITELIST = ("write_file",)` **未改**,有测试断言。逻辑在新文件 `orchestrator/executor_dispatch.py`,执行器代码在顶层 `executors/`(从 experimental 提升,默认禁用)。
+
+| 要求 | 实现 | 测试 |
+|---|---|---|
+| 默认禁用 | 无 `executors.json`、格式错误、`enabled` 不是 `true`、条目未启用,都视为禁用 | `DefaultDisabledTests` |
+| 保留 write_file 与两种模式 | `execute` 里只在 `action == "executor_task"` 时分支;Discussion 模式仍先被拒绝(`mode_is_discussion`) | `test_discussion_mode_still_refuses`、`test_executor_package_failure_does_not_affect_relay_or_write_file` |
+| 审批绑定 | 审批的参数含:执行器、仓库、任务 ID、**任务文本 SHA-256**、标题、spec 文件路径、触发方式、**操作范围**(允许与禁止的动作)。`params` 必须与由 spec 重建的结果逐项相等,否则拒绝;审批用真实 `ApprovalStore.check_execution`(只认本地审批页、一次性、撤销有效) | `BridgeTests`、`test_params_tampering_is_refused`、`test_changed_repo_title_or_scope_is_refused`、`test_unapproved_and_revoked_decisions_are_refused` |
+| 聊天内容绕不过审批 | 任务文本来自项目目录里的文件,哈希写在被批准的参数里;文件改动即 `spec_hash_mismatch`。路径逃逸、绝对路径、多余字段都被拒绝 | `test_chat_content_cannot_replace_the_approved_spec` |
+| 本地策略拒绝不消耗审批 | 策略、预算检查都在 `check_execution` 之前 | `test_policy_refusal_does_not_consume_the_approval` |
+| 禁止重复提交 | 同 task 的 `send_intent` 唯一;每仓库未完成任务上限(默认 1,UNCERTAIN 也算未完成);审批一次性 | `test_approved_task_is_dispatched_once`、`test_timeout_is_uncertain_and_blocks_resubmission` |
+| 递归/反馈环 | spec 与标题含 `/kiro` 或"给它加 kiro 标签"类文字会被拒绝(`spec_contains_trigger`) | `SpecTriggerTests` |
+| 无自动合并/发布/部署 | GitHub 请求白名单只有读、POST issue、POST 评论;合并、关闭、写分支、GraphQL 无法表达。`scope` 把 merge/push/close/delete/release/deploy 列为禁止项并随审批绑定 | `test_dangerous_requests_cannot_be_expressed` |
+| 执行器不可用不影响中继 | 执行器模块在函数内按需导入;包缺失或抛任何异常只让执行器命令失败 | `IsolationFromRelayTests`、`CoreIsolationTests` |
+| 真实 Kiro 自动执行须 PoC 通过后 | 未通过 PoC 的执行器只允许 `poc_repos` 里的一次性私有仓库,正式仓库(`rambolanbohu-bot/agent-relay`)一律拒绝。"已验证"必须有证据文件、哈希匹配、10 项检查全部 passed,单独一个布尔值不被信任 | `RepoPolicyTests`、`PocEvidenceTests` |
+
+新命令:`executors`、`executor-prepare`、`executor-status`、`executor-collect`、`executor-reconcile`、`executor-usage`、`executor-usage-summary`。**没有 submit 命令**:提交只能经 `execute` + 审批。
+
+### 通用执行器架构
+
+`executors/`:`executor_base.py`(接口、任务生命周期状态机 PREPARED→SUBMITTED→RUNNING/NEEDS_ATTENTION_SUSPECTED→PR_OPEN→COMPLETED/FAILED、UNCERTAIN)、`registry.py`(注册表与能力发现:`kiro_web_github` 已实现,`codex`、`kiro_cli` 仅保留名字,创建时报 `executor_not_implemented`)、`policy.py`、`approval_bridge.py`、`usage.py`(积分记账:只接受 `manual_observation`;配了预算时,有已结束任务未记账就拒绝新任务)、`audit.py`(只追加审计日志,只存短标识和原因码,不存 spec 文本、URL、令牌)、`kiro_github.py`(失败恢复:UNCERTAIN→按隐藏标记对账,找不到就保持 UNCERTAIN,不自动重发)。
+
+## 3. 发布工具(任务 C)
+
+三个环境分开:
+1. **Git 源码仓库**:`tests/run_tests.py --suite core`(批次 1–4)与 `--suite experimental`。
+2. **干净发行目录**:`tests/build_dist.py` 从 Git 树读取原始 blob(不看工作树、不转换换行),只收**允许清单**里的路径(`RELEASE_ROOT_FILES`、`RELEASE_DIRS`)。必需文件缺失是错误,不会被跳过。`MANIFEST.json` 由真实内容生成,再由 `check_package` 核对。`check_package` 新增卫生检查:`.git`、`.github`、`.kiro`、`experimental`、`cws-review`、`distribution`、`state`、`.gitignore`、`.gitattributes` 出现在发行目录或 ZIP 里都是**错误**(没有扩大排除规则)。
+3. **Windows 真实安装与运行**:`experimental/windows-handoff/TASKBOOK.md`。
+
+`test_check_package` 的"真实包"测试现在:在已解压发行包里检查包本身;在 Git 检出里检查由 HEAD 构建的干净目录。源码目录不再被当作发行包,也没有被放行(`test_source_checkout_is_not_accepted_as_a_release`)。
+补齐:`test_rc14_rich_editor`、`test_adapter_cli_encoding`、两个 harness 进入批次 4。`.github/workflows/ci.yml`:核心(批次 1–4)、实验、干净目录,每项在 ubuntu 与 windows 矩阵上运行。**CI 从未执行过**:本分支没有得到 GitHub Actions 的运行结果,Windows 作业是否通过未知。
+
+这个构建产物是**新的候选**,不是冻结的 RC14 v6 ZIP(`81f3505b…`),后者不在仓库里,不能复现。
+
+## 4. Chrome DevTools MCP 诊断层(核心升级方向)
+
+保持 `authority:"none"`:所有证据不能授权发送、重发、执行、判定完成;写盘前强制校验。
+
+| 关注点 | 实现 | 证据 |
+|---|---|---|
+| 不接入日常配置 | 默认临时 `--isolated` 配置。新增 `--chromeArg` 守卫:拒绝 `user-data-dir`、`profile-directory`、`remote-debugging*`、`remote-allow-origins`、`disable-web-security`(**上阶段遗漏的绕过路径,本阶段发现并修复**)。登录测试账号用"专用测试配置":必须是 `devtools_profile.py` 创建的带标记空目录,且不在任何真实浏览器配置位置内,伪造标记也无效 | S + 变异检查 |
+| 输入框 DOM 变化 | `selector_fallback_groups`:选择器组只靠后备选择器命中时给出早期警告;`composer_kind`(富文本 contenteditable / textarea)、`ambiguous_composer`。选择器与 `content.js` 有漂移测试 | S;**C**(contenteditable 夹具真实识别为富文本并报告后备命中) |
+| 发送按钮与生成状态 | 发送按钮存在/禁用、停止按钮;`reply_state` | S + C |
+| 回复完成信号可靠性 | `observe_reply_stability`:多次采样回复节点数、长度、页内 FNV 指纹(只在采样间比较,不存储)。结果是 `streaming/stable/changing` 与 `completion_signal:"observation_only"` | S + C(生成中夹具 `streaming`,静态夹具 `stable`) |
+| 多标签页 | 同站多标签 `ambiguous_*_tabs`,与适配器 `ambiguous_site_tabs` 规则对应 | S |
+| Service Worker 生命周期 | `watch_service_worker`:列出/未列出翻转(`flapping`)、重连风暴;"未列出"不判失败(MV3 休眠) | S + C |
+| Native Host 异常 | `native_host_not_registered/disconnected/connected` | C(真实扩展,无 Host) |
+| 刷新与断线恢复 | 会话级有界重连与熔断;真实杀死 MCP 进程后自动换新进程 | C |
+| 长时间无人值守 | `soak`:连续失败 3 次后 `degraded_stop`,不无限重试,`relay_affected:false`。真实短时 soak 8 轮通过 | S + C(**只有 8 轮约 2 秒,不是长时间运行**) |
+| 不抢焦点 | 白名单不含 `select_page/new_page/close_page/resize_page/emulate/take_screenshot` 等;页面是否 hidden/focused 只读取不改变;真实测试:重复 collect 后页面列表(含选中页)完全不变 | S + C(无头模式,**不能证明有头 Windows 的焦点行为**) |
+| MCP 异常安全降级 | 每项检查把失败变成固定状态;CLI 退出码 2;RC14 核心代码不依赖本层 | S + C |
+
+## 5. 缺陷登记
+
+| 编号 | 状态 |
 |---|---|
-| 共同祖先 | `860801d`(main,RC14 v6 发布说明) |
-| RC15 新增提交 | 3 个(`9883c75`、`08bd893`、`09a9612`),作者 rambolanbohu-bot,2026-12-03,提交说明相同 |
-| 变更文件 | 仅 3 个新增文件,共 244 行,全部在 `experimental/rc15-devtools/` |
-| 对 RC14 的改动 | **0 个**。RC14 的扩展、Native Host、协调器、审批门、测试、MANIFEST 均未改动 |
-| `devtools_probe.py`(151 行) | 只读冒烟探针:经 stdio 协商 MCP,发现工具,调用 `list_pages` 与 `list_extensions`;报告只含固定状态码;启动参数含 `--isolated --headless --categoryExtensions --no-usage-statistics --no-performance-crux`,不含 `--autoConnect/--browserUrl/--wsEndpoint` |
-| `test_devtools_probe.py`(49 行) | 6 项模拟测试,假传输,**非真实 Chrome**。我复跑 6/6 通过 |
-| `README.md`(44 行) | 阶段 1 说明与 7 项后续门(复现 232 项、固定依赖版本、隔离 Chrome、扩展与 Service Worker 检测、与 Native Host 回执对照、异常场景、不进入 CWS/便携发行物、Gemini 适配器) |
+| D1 MANIFEST 与 Git 检出换行不一致 | 已缓解:`.gitattributes`(27 个文件按 CRLF 检出);发行目录改由 blob 构建,不再依赖检出换行 |
+| D2 两个 harness 与清单哈希不符 | **未解决**:原始发行 ZIP 缺失,见第 1 节 |
+| D3 harness 无人运行 | 已修:`test_rc14_harnesses.py`。更正了上阶段"退出码为 0"的错误说法 |
+| D4 BATCHES 漏模块 | 已修(批次 4) |
+| D5 `check_package` 真实包测试在 Git 检出必败 | 已修:见第 3 节 |
+| D6 无 CI | 已加工作流,**未运行** |
+| D7 原型 README 的入口路径 | 已记录,任务书要求从 `bin` 字段解析 |
+| D8 `--chromeArg` 可绕过配置隔离 | 已修(本阶段新发现) |
+| D9 executors 在 `kiro_github._linked_prs` 的 PR 关联是启发式 | 未验证,PoC 项 `branch_pr_link` |
+| D10 `Executor` 生命周期里 `FAILED` 为终态:PR 关闭后重新打开会被误判 | 已知限制,未处理 |
 
-与任务描述的对照:"MCP 工具发现与调用""隐私隔离设计""6/6 模拟测试"属实。
-任务描述里的"MCP Server 生命周期管理"在原型里**只有启动和关闭**,没有重连、超时恢复、能力检测、诊断检查、脱敏层和证据落盘。这些是本分支补的部分。
-仓库里另有 3 个 review 分支(`review/cws-rc14v6-20261124`、`review/cws-commerce-20261124`、`review/portable-rc14v6-20261125`),内容是 Chrome 商店候选包与 Windows 便携分发,与 RC15 无代码交集。本分支没有触碰它们。
-
-## 2. 双层架构(保持不变)
-
-```
-RC14 传输层(不改):Chrome 扩展 ⇄ Native Host ⇄ Python 协调器 ⇄ 消息账本 ⇄ 审批门
-RC15 诊断层(独立):Chrome DevTools MCP(上游,不重写)← devtools_session ← devtools_diagnostics → 脱敏证据
-RC15 执行器(独立):Executor 接口 → Kiro Web + GitHub 后端 →(复用)file_log 账本 + approvals 审批门
-```
-
-隔离由测试强制(`test_relay_isolation.py`、`test_executors.py::CoreIsolationTests`):
-- RC15 诊断模块不 import `orchestrator/transport/approvals`,也不碰 `state/`、inbox/outbox、PIN。
-- RC14 核心代码不 import 任何 RC15 模块。
-- 扩展 manifest 权限仍是 `nativeMessaging`、`tabs`,站点仍只有 chatgpt.com 与 muse.ai。
-- MCP 不可用时:诊断命令以退出码 2 结束并输出固定原因,不抛异常,不写中继状态。
-
-## 3. 基线缺陷(此前审计发现,本次复核)
-
-| 编号 | 缺陷 | 状态 |
-|---|---|---|
-| D1 | `MANIFEST.json` 记录的是 CRLF 版本的哈希,仓库存的是 LF。29 个文件哈希不符,其中 27 个仅因换行符 | **已修**:新增 `.gitattributes`,对这 27 个文件按 CRLF 检出。检出后不符降为 2 个。只改检出行为,不改任何已存储文件 |
-| D2 | `tests/rc14v5_b4_harness.js`、`tests/rc14v6_stop_harness.js` 与清单哈希不符,换行符无法解释 | **未改,需项目负责人决定**:不知道清单和已发布文件哪个是被审计的版本。另见 D3 |
-| D3 | `rc14v5_b4_harness.js` 没有被任何 Python 测试引用;我用 node 直接运行:11 项检查中 `b4_unique_exact_prompt_new_reply_pass` 失败,`all_pass=false`,但进程退出码是 0 | **未改**:属于 RC14 冻结文件。孤立文件加"失败仍退出 0",CI 无法发现 |
-| D4 | `tests/run_tests.py` 的 BATCHES 漏掉 `test_rc14_rich_editor` 与 `test_adapter_cli_encoding`,所以"232 项"不含它们 | **已核实**:这两个模块单独运行 2/2 通过(RC14 实际应为 234 项)。`run_rc15_tests.py --with-rc14-orphans` 会运行它们。BATCHES 本身未改(冻结文件) |
-| D5 | `check_package` 的"真实包目录"测试(2 项)在 Git 检出上必败。原因不只是哈希:它会扫描 `.git/`,并把仓库里清单之外的公开文件(LICENSE、README、START-HERE、RELEASE-NOTES、`experimental/`)判为"未列入清单" | **未改**:这些测试面向打包后的 ZIP 目录,不是 Git 检出。RC15 发布前需要让发布门从干净导出目录运行并排除 `experimental/`(Gate 6)。这是发布工具改动,需要明确授权 |
-| D6 | 无 CI、无 AGENTS.md、无 CONTRIBUTING.md | 未处理(超出范围) |
-| D7 | 原型 README 里的示例入口 `build/src/index.js` 在 chrome-devtools-mcp 1.15.0 的 npm 包里不存在 | **已核实并记录**:实际入口是 `out/Default/gen/src/bin/chrome-devtools-mcp.js`。必须解析已安装包的 `bin` 字段(README 本来就写了"仅示例") |
-
-RC14 batch 1+2+3 在 Linux 检出上的结果(此前审计):230/232 通过,失败的就是 D5 里的 2 项。本分支没有改动任何 RC14 文件,所以这个结果不变。
-
-## 4. 本分支新增内容与证据等级
-
-证据等级:**S** = 模拟(假 MCP 传输或假 GitHub);**C** = 真实上游 MCP + 真实 Chrome for Testing 151,运行在云端 Linux 无头;**W** = Windows 真机(本分支为 0)。
-
-### 4.1 Chrome DevTools MCP 诊断层(`experimental/rc15-devtools/`)
-
-| 模块 | 作用 | 证据 |
-|---|---|---|
-| `devtools_probe.py`(小改) | 抽出 `negotiate`/`discover_tools`;`StdioClient` 增加 `flags` 与 `alive()`。原有 6 项测试全部仍通过 | S |
-| `devtools_session.py` | 生命周期:启动、关闭、最多 2 次带退避的重连、熔断(`unavailable`)、`reset`;隔离守卫(拒绝 `--autoConnect/--browserUrl/--wsEndpoint/--userDataDir/--no-isolated/--allowUnrestrictedPaths` 等);只读工具白名单(仅 `list_pages/list_extensions/list_console_messages/list_network_requests`);`evaluate_script` 只能执行模块内固定常量脚本;能力检测 | S + C |
-| `devtools_diagnostics.py` | 扩展是否存在/启用、Service Worker 是否列出(区分"未列出可能只是休眠")、SW 里的 Native Host 信号(`native_host_not_registered/disconnected/connected`)、重连次数、控制台按类型计数加错误指纹、网络按来源类与状态类计数、DOM 输入框/发送按钮/停止按钮/助手节点计数与 `reply_state`(仅观察)、同站多标签歧义标记(对应适配器 `ambiguous_site_tabs` 规则) | S + C |
-| `devtools_redact.py`、`devtools_evidence.py` | 来源分类(chatgpt/muse/extension_own/…);泄露扫描(URL、邮箱、凭据、长令牌、超长字符串);证据落盘前必须通过扫描,权限字段必须是 `authority:"none"`,环境标签必填(`simulated/cloud_linux_headless/windows_real_chrome`),文件不覆盖 | S + C |
-| `devtools_diagnose.py` | 运维 CLI;退出码 0/2/3;MCP 故障只输出固定原因 | S + C |
-| `test_relay_isolation.py` | 隔离与漂移测试:选择器与 `content.js` 同步;SW 日志字符串与 `background.js` 同步;扩展 ID 与 manifest `key` 推导一致 | 静态,对真实源码 |
-
-测量得到的上游行为(1.15.0,云端 Linux):`list_network_requests` 返回完整 URL,查询串里的令牌原样出现;控制台消息带页面文本;`serviceWorkerId` 必须先经 `list_pages` 登记;RC14 扩展在无头 Chrome 里加载成功,扩展 ID 与 `EXTENSION_ID.txt` 一致;沙箱里没有注册 Native Host,SW 日志因此出现"native messaging host not found"和重连循环,被诊断层识别为 `native_host_not_registered`。所以脱敏层是必需的。
-
-### 4.2 Executor Adapter 与 Kiro Web + GitHub(`experimental/rc15-executors/`)
-
-| 模块 | 作用 | 证据 |
-|---|---|---|
-| `executor_base.py` | 通用接口:`TaskSpec`(含 SHA-256、凭据拒绝、长度上限 8000)、默认拒绝的授权器、提交事务复用 RC14 `file_log`(`send_intent → send_success/failed`;无法确认 → `send_uncertain`;不自动重发;`reconcile` 只查找证据,不提交) | S(用真实 `file_log`) |
-| `kiro_github.py` | 经 `gh api` REST 提交:带 `kiro` 标签的 issue(或 `/kiro` 评论触发);隐藏标记便于对账;请求白名单只允许读,加 POST issue 与 POST 评论,合并、关闭、写分支、GraphQL 无法表达;公开仓库默认拒绝;无写权限、默认分支未保护(可选策略)拒绝;状态词汇含 `NEEDS_ATTENTION_SUSPECTED`(API 无法证明时才用"疑似");`collect` 只返回元数据:分支隔离标志、改动文件数、敏感路径(`MANIFEST.json`、`transport/extension/`、`approvals/`、`.github/workflows/` 等)、检查结论计数 | S(假 GitHub) |
-| `approval_bridge.py` | 用真实 `ApprovalStore.check_execution` 做授权器;审批绑定 repo、task_id、spec 哈希、trigger;一次批准只能提交一次;改 spec 需要重新批准 | S(真实 ApprovalStore,测试用与 `test_approvals.py` 相同的凭证流程) |
-
-**没有接入 `run.py`**:`EXECUTION_WHITELIST` 仍是 `("write_file",)`,有测试断言这一点。接入需要修改 RC14 核心文件,按你的要求"保留 RC14 全部功能",我没有擅自改。
-**没有提供实时提交的 CLI**:一个任何人都能写的"授权文件"不是审批。实时提交只能通过 Python 接口配合 `approval_bridge`。
-
-### 4.3 测试结果(本次运行)
+## 6. 测试结果(本次运行)
 
 | 套件 | 结果 | 等级 |
 |---|---|---|
-| rc15-devtools | 76 项,72 项运行通过,4 项(真实 Chrome)在未设置环境变量时跳过 | S |
-| rc15-devtools 真实套件 `test_real_cloud_chrome.py` | 4/4 通过,连续 3 次运行均通过,收尾后无残留 chrome/MCP 进程 | **C**(云端 Linux,Chrome for Testing 151.0.7922.10,chrome-devtools-mcp 1.15.0) |
-| rc15-executors | 37/37 通过 | S |
-| 变异检查 | 8 项刻意破坏(放行合并、去掉授权、UNCERTAIN 记成失败、放行 click、放行 `--autoConnect`、去掉两处泄露扫描、`redact_text` 保留 URL)均被测试发现 | 测试有效性 |
-| RC14 孤立模块 | 2/2 通过 | S |
-| RC14 batch 1-3 | 本分支未改任何 RC14 文件;此前结果 230/232(D5) | S |
+| 核心套件(Git 源码仓库,批次 1–4) | 327 项,0 失败,0 错误,0 跳过。上阶段 RC14 同等范围是 230/232 | S |
+| 核心套件(在 `build_dist` 生成的干净发行目录里运行) | 327 项,0 失败,0 错误,7 跳过(依赖 `.git` 的测试)。发行目录 111 个文件,`check_package` 通过 | S |
+| 实验套件 | `rc15-devtools` 103 项,windows-handoff 11 项,kiro-poc 5 项。未设置环境变量时 `rc15-devtools` 有 10 项真实测试跳过 | S |
+| 真实上游 MCP + 云端 Linux 无头 Chrome | 10 项(8 项真实页面/扩展 + 2 项恢复)全部通过,连续 3 次,收尾无残留进程。`package-lock` 完整性字符串与任务书一致 | **C** |
+| 变异检查 | 核心侧 9 项、诊断侧 5 项刻意破坏(默认启用、放行正式仓库、忽略证据哈希、spec 哈希不校验、桥接篡改检测、未完成上限、触发文本、记账、`--chromeArg`、日常配置检查、白名单、soak 停止、漂移检测)均被测试发现;1 项(params/spec 重复校验)存活,因为授权器里有同样的校验,属于冗余防线 | 测试有效性 |
 
-**这些都不是 Windows 真机通过。** C 级只证明:传输、解析、隔离参数、观察白名单、脱敏、以及真实 RC14 扩展在无头 Chrome 中的加载与 Service Worker 信号。它不涉及 chatgpt.com/muse.ai 真实页面、真实 Native Host、`agent-relay-host.exe`、有头 Windows Chrome,也没有任何消息发送。
+**没有任何 Windows 真机或真实 Kiro 的测试通过。**
 
-## 5. 剩余任务
+## 7. 未完成/受阻
 
-可在云端继续的:
-1. 把 `executor_task` 接入 `run.py` 白名单与 `execute` 分发(需要你授权修改核心)。
-2. 与 Native Host 回执对照的只读比对器(Gate 4):需要真实回执样本,当前仓库没有。
-3. Gate 5 的故障注入:标签页重启、Worker 休眠、过期页面绑定、错误目标。需要真实浏览器与 Native Host,见下一节。
-4. 让发布门从干净导出目录运行并排除 `experimental/`(D5)。
-
-必须在 Windows 真机完成的:见 `WINDOWS-ACCEPTANCE-TASKS.md`。
-需要你先决定的:D2、D3 的权威版本;是否授权修改 `run.py`;是否允许对一次性测试仓库做 Kiro 真实触发的 PoC。
-
-## 6. Git 状态
-
-- 工作分支:`kiro/rc15-devtools-executor`(从 `origin/dev/rc15-devtools@09a9612` 创建)。
-- 未改:`main`、`dev/rc15-devtools`、3 个 review 分支、任何 RC14 源码、`MANIFEST.json`。
-- 唯一对 RC14 范围外的既有文件的修改:`experimental/rc15-devtools/devtools_probe.py`(向后兼容的小重构,原测试全过)。
+- **Windows 真机 W1–W10**:任务书与脚本已备,全部 `NOT_RUN`。
+- **Kiro Web 真实 PoC**:`BLOCKED`,需要账户所有者授权和一次性私有测试仓库(运行手册 `experimental/kiro-poc/POC-RUNBOOK.md`)。没有创建任何仓库、issue、评论,也没有产生 credits 消耗。
+- **harness 原始版本**:`BLOCKED`,需要原始发行 ZIP。
+- **CI 实跑**:需要把分支推到会触发 Actions 的位置并查看结果。

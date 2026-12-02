@@ -69,3 +69,14 @@ RC15_REAL_NODE=... RC15_REAL_ENTRY=... RC15_REAL_CHROME=... RC15_REAL_EXT=... \
 `RC15_REAL_EXT` must be a copy of `transport/extension/` under the OS temp
 directory, because upstream restricts file access there. In a container, `HOME`
 must be writable and Chrome needs `--chromeArg=--no-sandbox`.
+
+## Phase 3 additions
+
+- `check_dom` now reports `selector_fallback_groups` (page drift early warning),
+  `composer_kind`, `ambiguous_composer`, `page_hidden`, `page_focused`.
+- `observe_reply_stability`, `watch_service_worker`, `soak` (bounded, degrades to a stop).
+- Dedicated test profile for signed-in TEST accounts: `devtools_profile.py <dir>` then
+  `devtools_diagnose.py --dedicated-profile <dir> [--headed]`. Real browser profile
+  locations and unmarked directories are refused. Raw `--userDataDir`,
+  `--chromeArg=--user-data-dir/--remote-debugging-*` etc. stay refused.
+- Windows execution: `../windows-handoff/TASKBOOK.md`.
