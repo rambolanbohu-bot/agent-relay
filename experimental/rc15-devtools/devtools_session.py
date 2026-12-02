@@ -1,0 +1,261 @@
+"""RC15 Chrome DevTools MCP session manager (observe-only).
+
+Wraps the upstream Chrome DevTools MCP server (not re-implemented here) with:
+  * lifecycle: start / close / bounded reconnect with a circuit breaker;
+  * isolation guard: refuses flags that attach to an existing browser or
+    profile; always passes --isolated;
+  * observe-only tool allowlist: anything that could click, type, navigate,
+    install or run arbitrary script is refused before it reaches the server;
+  * failure containment: every failure becomes a fixed reason identifier
+    (``DevToolsUnavailable``). Nothing here imports the relay core, and the
+    relay core never imports this module, so an MCP outage cannot affect the
+    ChatGPT/Muse relay.
+
+Evidence from this module can never authorise a resend, completion or
+approval. See README.md (Gates 4 and 5).
+"""
+import threading
+import time
+
+from devtools_probe import (FLAGS, ProbeError, StdioClient, discover_tools,
+                            negotiate)
+
+# Read-only upstream tools. evaluate_script is reachable only through
+# call_fixed_script() with the constants in devtools_diagnostics.
+OBSERVE_TOOLS = frozenset((
+    "list_pages", "list_extensions",
+    "list_console_messages", "list_network_requests"))
+SCRIPT_TOOL = "evaluate_script"
+
+# Flags that would attach to / reuse a real browser or profile, or relax
+# upstream path restrictions. Matched on the flag name before '='.
+FORBIDDEN_FLAGS = frozenset((
+    "--autoconnect", "--auto-connect", "--browserurl", "--browser-url", "-u",
+    "--wsendpoint", "--ws-endpoint", "--wsheaders", "--ws-headers",
+    "--userdatadir", "--user-data-dir", "--no-isolated", "--isolated=false",
+    "--allowunrestrictedpaths", "--allow-unrestricted-paths",
+    "--categorypwa", "--category-pwa", "--categorynetworkmocks",
+    "--category-network-mocks", "--categoryinput", "--categorywebauthn"))
+# Extra flags a caller may add. Only these names are accepted.
+ALLOWED_EXTRA_FLAGS = frozenset((
+    "--executablepath", "--chromearg", "--idletimeout", "--viewport"))
+BASE_FLAGS = tuple(FLAGS) + ("--redactNetworkHeaders",)
+
+STATES = ("stopped", "ready", "degraded", "unavailable")
+
+
+class DevToolsUnavailable(Exception):
+    """Raised with a fixed reason identifier; never carries browser data."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _flag_name(flag):
+    return str(flag).split("=", 1)[0].lower()
+
+
+def build_flags(extra_flags=()):
+    """Validate extra flags and return the full argv flag tuple."""
+    for flag in extra_flags:
+        text = str(flag).lower()
+        name = _flag_name(flag)
+        if text in FORBIDDEN_FLAGS or name in FORBIDDEN_FLAGS:
+            raise DevToolsUnavailable("forbidden_flag")
+        if name not in ALLOWED_EXTRA_FLAGS:
+            raise DevToolsUnavailable("unlisted_flag")
+    flags = BASE_FLAGS + tuple(extra_flags)
+    if "--isolated" not in flags:
+        raise DevToolsUnavailable("isolation_missing")
+    return flags
+
+
+class DevToolsSession:
+    """One MCP server process, observe-only."""
+
+    def __init__(self, node, entry, extra_flags=(), client_factory=None,
+                 timeout=30, max_restarts=2, backoff=(1.0, 2.0),
+                 sleep=time.sleep):
+        self.flags = build_flags(extra_flags)
+        self._node, self._entry, self._timeout = node, entry, timeout
+        self._factory = client_factory or self._default_factory
+        self._max_restarts = max_restarts
+        self._backoff = tuple(backoff)
+        self._sleep = sleep
+        self._client = None
+        self._lock = threading.RLock()
+        self.state = "stopped"
+        self.restarts = 0
+        self.tools = frozenset()
+        self.last_reason = None
+
+    def _default_factory(self):
+        return StdioClient(self._node, self._entry, self._timeout, self.flags)
+
+    # -- lifecycle -------------------------------------------------------
+    def _spawn(self):
+        client = None
+        try:
+            client = self._factory()
+            negotiate(client)
+            self.tools = frozenset(discover_tools(client))
+        except ProbeError as error:
+            self._discard(client)
+            raise DevToolsUnavailable(str(error)) from None
+        except Exception:
+            self._discard(client)
+            raise DevToolsUnavailable("startup_or_transport_failure") from None
+        self._client = client
+        self.state = "ready"
+        self.last_reason = None
+
+    @staticmethod
+    def _discard(client):
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    def start(self):
+        with self._lock:
+            if self.state == "unavailable":
+                raise DevToolsUnavailable("circuit_open")
+            if self._client is not None:
+                return self.capabilities()
+            try:
+                self._spawn()
+            except DevToolsUnavailable as error:
+                self.state, self.last_reason = "degraded", error.reason
+                raise
+            return self.capabilities()
+
+    def _reconnect(self):
+        """Bounded restart. Opens the circuit after max_restarts failures."""
+        while self.restarts < self._max_restarts:
+            delay = self._backoff[min(self.restarts, len(self._backoff) - 1)] \
+                if self._backoff else 0
+            self.restarts += 1
+            self._sleep(delay)
+            try:
+                self._spawn()
+                return
+            except DevToolsUnavailable as error:
+                self.last_reason = error.reason
+        self.state = "unavailable"
+        raise DevToolsUnavailable("circuit_open")
+
+    def reset(self):
+        """Operator action: close the circuit and allow a fresh start."""
+        with self._lock:
+            self.close()
+            self.restarts = 0
+            self.state = "stopped"
+            self.last_reason = None
+
+    def close(self):
+        with self._lock:
+            client, self._client = self._client, None
+            if self.state != "unavailable":
+                self.state = "stopped"
+            self._discard(client)
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    # -- capability detection -------------------------------------------
+    def capabilities(self):
+        tools = self.tools
+        return {
+            "state": self.state,
+            "tool_count": len(tools),
+            "observe_tools_present": sorted(OBSERVE_TOOLS & tools),
+            "observe_tools_missing": sorted(OBSERVE_TOOLS - tools),
+            "extensions": "list_extensions" in tools,
+            "console": "list_console_messages" in tools,
+            "network": "list_network_requests" in tools,
+            "fixed_script": SCRIPT_TOOL in tools,
+            "mutating_tools_exposed_by_server": any(
+                t in tools for t in ("click", "fill", "type_text", "press_key",
+                                     "navigate_page", "install_extension")),
+            "mutating_tools_callable": False,
+        }
+
+    # -- calls -----------------------------------------------------------
+    def _call(self, name, arguments):
+        with self._lock:
+            if self.state == "unavailable":
+                raise DevToolsUnavailable("circuit_open")
+            if self._client is None or not self._alive():
+                self._discard(self._client)  # reap a dead process and its pipes
+                self._client = None
+                if self.state != "stopped" or self.restarts:
+                    self._reconnect()
+                else:
+                    try:
+                        self._spawn()
+                    except DevToolsUnavailable as error:
+                        self.state, self.last_reason = "degraded", error.reason
+                        raise
+            if name not in self.tools:
+                raise DevToolsUnavailable("tool_not_offered")
+            try:
+                result = self._client.request(
+                    "tools/call", {"name": name, "arguments": arguments})
+            except ProbeError as error:
+                self._mark_failed(str(error))
+                raise DevToolsUnavailable(str(error)) from None
+            except Exception:
+                self._mark_failed("transport_failure")
+                raise DevToolsUnavailable("transport_failure") from None
+            self.restarts = 0  # a completed round trip refills the budget
+            if result.get("isError"):
+                # A tool-level error (e.g. service worker asleep) is a valid
+                # observation, not a transport failure. Keep the session.
+                return {"is_error": True, "text": _text_of(result)}
+            return {"is_error": False, "text": _text_of(result)}
+
+    def _alive(self):
+        alive = getattr(self._client, "alive", None)
+        return True if alive is None else bool(alive())
+
+    def _mark_failed(self, reason):
+        self.state, self.last_reason = "degraded", reason
+        self._discard(self._client)
+        self._client = None
+
+    def call(self, name, arguments=None):
+        """Call an allowlisted read-only tool. Returns {is_error, text}."""
+        if name not in OBSERVE_TOOLS:
+            raise DevToolsUnavailable("tool_not_allowed")
+        return self._call(name, dict(arguments or {}))
+
+    def call_fixed_script(self, script, page_id=None, service_worker_id=None):
+        """Run one of the module-owned constant scripts. ``script`` must be
+        an object from devtools_diagnostics.FIXED_SCRIPTS values."""
+        from devtools_diagnostics import FIXED_SCRIPTS
+        if script not in FIXED_SCRIPTS.values():
+            raise DevToolsUnavailable("script_not_allowed")
+        arguments = {"function": script}
+        if service_worker_id:
+            arguments["serviceWorkerId"] = service_worker_id
+        elif page_id is not None:
+            arguments["pageId"] = page_id
+            arguments["waitForStableDom"] = False
+        else:
+            raise DevToolsUnavailable("script_target_missing")
+        return self._call(SCRIPT_TOOL, arguments)
+
+
+def _text_of(result):
+    content = result.get("content")
+    if not isinstance(content, list):
+        return ""
+    return "\n".join(c.get("text", "") for c in content
+                     if isinstance(c, dict) and c.get("type") == "text")

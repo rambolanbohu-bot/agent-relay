@@ -19,14 +19,14 @@ class ProbeError(Exception):
     pass
 
 class StdioClient:
-    def __init__(self, node, entry, timeout=30):
+    def __init__(self, node, entry, timeout=30, flags=FLAGS):
         self.timeout = timeout
         self.next_id = 0
         self.messages = queue.Queue()
         env = os.environ.copy()
         env["CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS"] = "1"
         self.proc = subprocess.Popen(
-            [node, str(entry), *FLAGS], stdin=subprocess.PIPE,
+            [node, str(entry), *flags], stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, encoding="utf-8", errors="strict", env=env,
             shell=False)
@@ -72,6 +72,9 @@ class StdioClient:
                 raise ProbeError("invalid_response")
             return reply["result"]
 
+    def alive(self):
+        return self.proc.poll() is None
+
     def close(self):
         try:
             self.proc.stdin.close()
@@ -86,14 +89,18 @@ class StdioClient:
         finally:
             self.proc.stdout.close()
 
-def probe(client):
-    """Return status only; never return the page/extension response bodies."""
+def negotiate(client):
+    """MCP initialize handshake. Raises ProbeError on an unknown protocol."""
     init = client.request("initialize", {
         "protocolVersion": "2025-03-26", "capabilities": {},
         "clientInfo": {"name": "agent-relay-rc15-probe", "version": "0.1.0"}})
     if init.get("protocolVersion") not in ("2025-03-26", "2025-06-18", "2025-11-25"):
         raise ProbeError("unsupported_protocol")
     client.request("notifications/initialized", notify=True)
+
+
+def discover_tools(client):
+    """Return the set of tool names, following tools/list pagination."""
     available = set()
     cursor = None
     seen = set()
@@ -111,6 +118,13 @@ def probe(client):
         seen.add(cursor)
     else:
         raise ProbeError("tool_catalog_limit")
+    return available
+
+
+def probe(client):
+    """Return status only; never return the page/extension response bodies."""
+    negotiate(client)
+    available = discover_tools(client)
     if not REQUIRED <= available:
         raise ProbeError("required_tools_missing")
     for name in sorted(REQUIRED):
@@ -119,6 +133,7 @@ def probe(client):
             raise ProbeError("tool_failed:" + name)
     return {"status": "pass", "checks": sorted(REQUIRED),
             "scope": "isolated_transport_smoke_only"}
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

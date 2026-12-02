@@ -21,6 +21,8 @@ python experimental/rc15-devtools/devtools_probe.py --node "C:\path\to\node.exe"
 ```
 
 Entry path is illustrative; resolve the installed package's actual bin entry.
+(Measured for chrome-devtools-mcp 1.15.0: `out/Default/gen/src/bin/chrome-devtools-mcp.js`;
+`build/src/index.js` does not exist in that package.)
 A pass means transport/tool availability only, not extension readiness,
 receipt verification, or successful message relay. Real Chrome validation pending.
 
@@ -42,3 +44,28 @@ receipt verification, or successful message relay. Real Chrome validation pendin
 Upstream: https://github.com/ChromeDevTools/chrome-devtools-mcp
 Configuration: https://github.com/ChromeDevTools/chrome-devtools-mcp/blob/main/docs/configuration.md
 Tool reference: https://github.com/ChromeDevTools/chrome-devtools-mcp/blob/main/docs/tool-reference.md
+
+## Phase 2 additions (Kiro work branch)
+
+Read-only diagnostics on top of the unchanged upstream server. See
+`../RC15-STATUS.md` for evidence levels (S simulated, C cloud Linux headless
+real Chrome, W Windows real: none yet) and `../WINDOWS-ACCEPTANCE-TASKS.md`.
+
+- `devtools_session.py`: lifecycle, bounded reconnect, circuit breaker, isolation
+  flag guard, observe-only tool allowlist, fixed-script `evaluate_script`.
+- `devtools_diagnostics.py`: extension, service worker, native-host signal,
+  console/network summaries, DOM state. Counts and fixed identifiers only.
+- `devtools_redact.py`, `devtools_evidence.py`: leak scanner and evidence writer.
+  Evidence is `authority: "none"`: it can never authorise a resend or completion.
+- `devtools_diagnose.py`: operator CLI (exit 0 ok, 2 MCP unavailable, 3 evidence refused).
+
+```
+python experimental/run_rc15_tests.py                 # simulated suites
+# opt-in real run (cloud Linux headless Chrome, NOT Windows):
+RC15_REAL_NODE=... RC15_REAL_ENTRY=... RC15_REAL_CHROME=... RC15_REAL_EXT=... \
+  python -m unittest test_real_cloud_chrome            # run inside this directory
+```
+
+`RC15_REAL_EXT` must be a copy of `transport/extension/` under the OS temp
+directory, because upstream restricts file access there. In a container, `HOME`
+must be writable and Chrome needs `--chromeArg=--no-sandbox`.
