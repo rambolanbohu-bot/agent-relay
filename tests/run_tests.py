@@ -22,6 +22,13 @@ Usage:
     python3 tests/run_tests.py --batch 2   # batch 2 only
     python3 tests/run_tests.py --batch 3   # batch 3 only
     python3 tests/run_tests.py --list-batches
+    python3 tests/run_tests.py --suite core          # batches 1-4 (default scope)
+    python3 tests/run_tests.py --suite experimental  # experimental/ (Git source only)
+
+Suites: "core" = shipped code, runs anywhere (Git checkout or release dir).
+"experimental" = RC15 DevTools/diagnostic work under experimental/, never
+shipped. Real-environment tests (real Chrome, Windows, live Kiro) are not
+part of either suite: see experimental/WINDOWS-ACCEPTANCE-TASKS.md.
 
 Exit code: 0 only when every test in the selected scope passes.
 """
@@ -53,6 +60,11 @@ BATCHES = {
           # HOTFIX 6 (P1/B2/B3/B4): the Python E2E stage machine +
           # adapter collect_dom / diagnostics passthrough.
           "test_e2e_runner", "test_adapter_collect_dom"],
+    # RC15 (core): modules that existed but were in no batch, the harness
+    # wrappers, the executor stack (disabled by default) and release tooling.
+    "4": ["test_rc14_rich_editor", "test_adapter_cli_encoding", "test_rc14_harnesses",
+          "test_executors", "test_executor_dispatch", "test_executor_registry",
+          "test_build_dist"],
 }
 TEST_MODULES = [name for batch in BATCHES.values() for name in batch]
 
@@ -71,6 +83,8 @@ def main(argv=None):
                              "test-output-rc4-batch-N.txt with --batch)")
     parser.add_argument("--batch", default=None, choices=list(BATCHES),
                         help="run one batch only (1, 2 or 3)")
+    parser.add_argument("--suite", default=None, choices=["core", "experimental"],
+                        help="core = batches 1-4; experimental = experimental/ suites")
     parser.add_argument("--list-batches", action="store_true",
                         help="list the batches and exit")
     args = parser.parse_args(argv)
@@ -80,6 +94,13 @@ def main(argv=None):
             print(f"batch {key}: {', '.join(BATCHES[key])}")
         return 0
 
+    if args.suite == "experimental":
+        runner = os.path.join(PKG, "experimental", "run_rc15_tests.py")
+        if not os.path.isfile(runner):
+            print("experimental suite not present (release directories do not ship it)")
+            return 0
+        import subprocess
+        return subprocess.run([sys.executable, runner]).returncode
     if args.batch:
         modules = BATCHES[args.batch]
         scope = f"batch {args.batch} ({', '.join(modules)})"

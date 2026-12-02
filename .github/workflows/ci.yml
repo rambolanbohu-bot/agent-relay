@@ -1,0 +1,74 @@
+name: ci
+
+# Three kinds of tests, kept apart:
+#   core          shipped code; runs on Linux and Windows
+#   experimental  RC15 DevTools diagnostics under experimental/ (simulated)
+#   dist          builds a clean release directory from the Git tree and runs the
+#                 core suite INSIDE it (a source checkout is not a release)
+# Real-environment tests (real Chrome on Windows, live Kiro) are NOT run here.
+# See experimental/WINDOWS-ACCEPTANCE-TASKS.md. A green run is never Windows
+# acceptance of the browser extension or Native Host.
+
+on:
+  push:
+    branches: ["main", "dev/**", "kiro/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    name: core (${{ matrix.os }}, batch ${{ matrix.batch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        batch: ["1", "2", "3", "4"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: core tests
+        run: python tests/run_tests.py --batch ${{ matrix.batch }}
+
+  experimental:
+    name: experimental (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: experimental tests (simulated; real-Chrome suite is skipped)
+        run: python experimental/run_rc15_tests.py
+
+  dist:
+    name: clean release directory (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: build release directory from the Git tree and run core tests inside it
+        run: python tests/build_dist.py --out build/dist --verify

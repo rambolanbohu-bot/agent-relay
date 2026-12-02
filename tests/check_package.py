@@ -131,6 +131,25 @@ REQUIRED_FILES = (
     # collect_dom / diagnostics passthrough.
     "tests/test_e2e_runner.py",
     "tests/test_adapter_collect_dom.py",
+    # RC15: executor stack (disabled by default), harness wrappers, and the
+    # release tooling that builds this very package from a Git tree.
+    "orchestrator/executor_dispatch.py",
+    "executors/executor_base.py",
+    "executors/kiro_github.py",
+    "executors/approval_bridge.py",
+    "executors/registry.py",
+    "executors/policy.py",
+    "executors/usage.py",
+    "executors/audit.py",
+    "tests/build_dist.py",
+    "tests/test_build_dist.py",
+    "tests/test_executors.py",
+    "tests/test_executor_dispatch.py",
+    "tests/test_executor_registry.py",
+    "tests/test_rc14_harnesses.py",
+    "tests/rc14v6_b4_harness.js",
+    "tests/rc14v6_stop_harness.js",
+    "tests/fake_gh.py",
     MANIFEST_REL,
     "tests/release_gate.py",
 )
