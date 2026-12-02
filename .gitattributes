@@ -1,0 +1,33 @@
+# RC15 baseline fix (audit finding): MANIFEST.json (RC14 v6, frozen) records the
+# SHA-256 of these files with CRLF line endings, but the repository stores LF.
+# Checking them out with CRLF makes the working tree match the frozen manifest
+# without changing any stored blob. Generated from MANIFEST.json; all other
+# paths keep default handling. See experimental/RC15-STATUS.md (D1).
+
+tests/author_boundary_harness.js text eol=crlf
+tests/background_js_harness.js text eol=crlf
+tests/check_package.py text eol=crlf
+tests/content_js_harness.js text eol=crlf
+tests/rc14_rich_editor_harness.js text eol=crlf
+tests/release_gate.py text eol=crlf
+tests/run_tests.py text eol=crlf
+tests/test_author_boundary.py text eol=crlf
+tests/test_bat_cmd_safety.py text eol=crlf
+tests/test_check_package.py text eol=crlf
+tests/test_content_js.py text eol=crlf
+tests/test_e2e.py text eol=crlf
+tests/test_e2e_runner.py text eol=crlf
+tests/test_locking.py text eol=crlf
+tests/test_native_host.py text eol=crlf
+tests/test_relay_client.py text eol=crlf
+tests/test_release_gate.py text eol=crlf
+tests/test_run.py text eol=crlf
+tests/test_verify_manifest.py text eol=crlf
+transport/adapter.py text eol=crlf
+transport/extension/background.js text eol=crlf
+transport/extension/content.js text eol=crlf
+transport/extension/manifest.json text eol=crlf
+transport/native_host.py text eol=crlf
+transport/relay_client.py text eol=crlf
+windows_e2e_test/e2e_runner.py text eol=crlf
+windows_e2e_test/make_test_extension.py text eol=crlf
