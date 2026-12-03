@@ -141,7 +141,7 @@ def main(argv=None):
         description="Agent Relay Skill uninstaller (Windows)")
     parser.add_argument("--dest", default=None,
                         help="installed skill folder (default: "
-                             "%USERPROFILE%\\agent-relay-skill)")
+                             "%%USERPROFILE%%\\agent-relay-skill)")
     parser.add_argument("--keep-state", action="store_true",
                         help="back up discussion state to the Desktop first")
     parser.add_argument("--non-interactive", action="store_true")

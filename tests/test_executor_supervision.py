@@ -36,8 +36,15 @@ class Base(unittest.TestCase):
         self.executor = KiroGitHubExecutor(self.ledger, authorizer=lambda s: True,
                                            api=GitHubApi(self.gh.runner), clock=lambda: self.now[0],
                                            max_open_per_repo=5)
-        self.mon = TaskMonitor(self.ledger, clock=lambda: self.now[0], stale_after=600,
-                               task_timeout=7200, max_poll_failures=3, poll_budget=0.3)
+        # Tests that expect a poll to SUCCEED must not race the wall clock: a fake status call that
+        # is merely slow on a busy runner is not a hang. 30 s still bounds a real hang. The product
+        # default (20 s, executor_dispatch) is unchanged; the timeout path is tested on its own
+        # monitor below, with a worker held deterministically by an Event.
+        self.mon = self.monitor(poll_budget=30)
+
+    def monitor(self, poll_budget):
+        return TaskMonitor(self.ledger, clock=lambda: self.now[0], stale_after=600,
+                           task_timeout=7200, max_poll_failures=3, poll_budget=poll_budget)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -102,6 +109,7 @@ class PollTests(Base):
         self.assertEqual(self.mon.tasks()["exec-T1"]["last_poll_ok"], 1000.0)
 
     def test_hung_status_call_returns_within_the_budget(self):
+        self.mon = self.monitor(poll_budget=0.3)
         handle = self.submit()
         release = threading.Event()
         original = self.executor._status

@@ -38,6 +38,15 @@ class ConsoleEncodingTests(unittest.TestCase):
             self.assertEqual(done.returncode, 2 if os.name != "nt" else done.returncode, script)
             self.assertNotIn(b"UnicodeEncodeError", done.stderr, script)
 
+    def test_help_prints_the_default_destination_on_cp1252(self):
+        # argparse %-formats help text: a bare %USERPROFILE% crashed --help (ValueError).
+        for script in ("install.py", "uninstall.py"):
+            done = run(script, "--help")
+            self.assertEqual(done.returncode, 0, (script, done.stderr))
+            self.assertIn(b"(default: %USERPROFILE%\\agent-", done.stdout, script)  # argparse wraps the rest
+            self.assertNotIn(b"%%", done.stdout, script)
+            self.assertNotIn(b"Traceback", done.stderr, script)
+
     def test_set_pin_still_prints_the_pin_on_cp1252(self):
         with tempfile.TemporaryDirectory() as tmp:
             done = run(os.path.join("approvals", "local_approval_page.py"), "set-pin",
@@ -66,7 +75,12 @@ class ConsoleEncodingTests(unittest.TestCase):
                 self.assertTrue(thread.is_alive(), "serving thread died on the banner print")
                 conn = http.client.HTTPConnection("127.0.0.1", page.server.server_port, timeout=10)
                 conn.request("GET", "/")
-                self.assertEqual(conn.getresponse().status, 200)
+                response = conn.getresponse()
+                # Read the whole body before closing: closing with unread data makes the client
+                # send RST, and the keep-alive server thread (waiting for the next request) then
+                # prints ConnectionResetError / WinError 10054 (Candidate 2 W13).
+                response.read()
+                self.assertEqual(response.status, 200)
                 conn.close()
             finally:
                 sys.stdout = real_stdout

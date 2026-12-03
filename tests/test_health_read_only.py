@@ -29,7 +29,12 @@ class HealthIsReadOnly(unittest.TestCase):
             except Exception:
                 return
             if msg is None:
-                return
+                # read_msg returns None for an idle timeout AND for EOF. An idle gap is only
+                # scheduling delay (a busy runner can exceed 2 s between commands): keep serving.
+                # Stop only when the host has exited (EOF) or the test is over.
+                if self.proc.poll() is not None:
+                    return
+                continue
             if isinstance(msg, dict):
                 self.forwarded.append(msg.get("type"))
                 if msg.get("type") == "health":

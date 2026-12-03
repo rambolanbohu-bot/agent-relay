@@ -303,7 +303,7 @@ def main(argv=None):
                              "folder)")
     parser.add_argument("--dest", default=None,
                         help="install destination (default: "
-                             "%USERPROFILE%\\agent-relay-skill)")
+                             "%%USERPROFILE%%\\agent-relay-skill)")
     parser.add_argument("--non-interactive", action="store_true",
                         help="never ask; refuse instead of confirming")
     parser.add_argument("--check-only", action="store_true",
