@@ -151,3 +151,48 @@ class HandoffTests(unittest.TestCase):
         if not os.path.exists(make_handoff.BUILD_INFO):
             self.skipTest("candidate not built yet")
         self.assertEqual(make_handoff.main(["--check"]), 0)
+
+
+class CandidateIntegrityTests(unittest.TestCase):
+    """The committed candidate artifacts must describe each other exactly."""
+
+    def setUp(self):
+        import make_handoff
+        self.dir = os.path.dirname(make_handoff.BUILD_INFO)
+        if not os.path.exists(make_handoff.BUILD_INFO):
+            self.skipTest("candidate not built yet")
+        with open(make_handoff.BUILD_INFO, encoding="utf-8") as handle:
+            self.info = json.load(handle)
+
+    def test_zip_hash_sidecar_and_info_agree(self):
+        import hashlib
+        path = os.path.join(self.dir, self.info["zip_name"])
+        with open(path, "rb") as handle:
+            digest = hashlib.sha256(handle.read()).hexdigest()
+        self.assertEqual(digest, self.info["zip_sha256"])
+        with open(path + ".sha256", encoding="utf-8") as handle:
+            self.assertEqual(handle.read().split()[0], digest)
+
+    def test_zip_passes_the_package_check_and_has_no_dev_content(self):
+        import zipfile
+        sys.path.insert(0, os.path.join(os.path.dirname(w.REPO), os.path.basename(w.REPO), "tests"))
+        import check_package
+        path = os.path.join(self.dir, self.info["zip_name"])
+        self.assertEqual(check_package.check_zip(path), [])
+        names = zipfile.ZipFile(path).namelist()
+        self.assertFalse([n for n in names if n.split("/")[0] in ("experimental", "candidate", ".git", ".github")])
+
+    def test_file_list_matches_the_zip_manifest(self):
+        import zipfile
+        path = os.path.join(self.dir, self.info["zip_name"])
+        manifest = json.loads(zipfile.ZipFile(path).read("MANIFEST.json"))
+        with open(os.path.join(self.dir, "FILE-LIST.txt"), encoding="utf-8") as handle:
+            rows = [line.rstrip("\n").split("\t") for line in handle if not line.startswith("#")]
+        self.assertEqual({r[0]: r[1] for r in rows}, manifest["files"])
+        self.assertEqual(len(rows), self.info["manifest_file_count"])
+
+    def test_status_is_hold_and_executors_default_disabled(self):
+        self.assertIn("HOLD", self.info["status"])
+        self.assertIn("NOT A RELEASE", self.info["status"])
+        self.assertEqual(self.info["executors_default"], "disabled")
+        self.assertEqual(self.info["core_tests_inside_built_directory"]["failures"], 0)

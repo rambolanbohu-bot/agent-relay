@@ -4,6 +4,14 @@
 
 证据等级:**S** 模拟(假 MCP 传输、假 GitHub);**C** 云端 Linux 无头 Chrome for Testing 151 + 真实上游 `chrome-devtools-mcp@1.15.0`;**W** Windows 真机(本分支为 0);**K** 真实 Kiro Web(本分支为 0)。
 
+## 0a. 第四阶段:候选冻结
+
+- **冻结候选 `1d84bba2c0e34b10881313630ee4bcf9fecf4386` 的 CI**:运行 `47012589697`,`completed/success`,12/12 作业成功(单次查询,未轮询)。真实 Windows/Linux 操作系统上的测试,**不是**用户电脑真机验收。
+- 冻结后只改了文档、确定性 ZIP 构建工具、验收工具(`git diff 1d84bba..<构建提交> -- executors orchestrator approvals transport install.py uninstall.py install.bat uninstall.bat protocol windows_e2e_test` 为空)。
+- **候选安装包**在 `candidate/rc15/`:ZIP、`.sha256`、`FILE-LIST.txt`、`BUILD-INFO.json`。由 `tests/build_dist.py` 从 Git 树的原始 blob 生成,确定性(两次构建哈希相同),`check_package` 对目录与 ZIP 都通过,在构建出的目录里跑核心套件 370 项 0 失败 0 错误 8 跳过(跳过的是依赖 `.git` 的测试)。包内不含 `experimental/`、`.git`、`.github`、`candidate/`。执行器默认禁用。
+- **不是发布、不是真机验收**;冻结的 RC14 v6 ZIP(`81f3505b…`)仍不可复现;没有重新生成或伪造任何 RC14 历史证据。
+- **Codex 任务书**:`experimental/windows-handoff/CODEX-HANDOFF.md`(由 `make_handoff.py` 从头部模板和 `TASKBOOK.md` 生成,`--check` 校验同步)。**傻瓜式中文指南**:包内 `docs/RC15-CANDIDATE-GUIDE-zh.md`。**组件分类**:`docs/RC15-COMPONENTS.md`。**Kiro 账户所有者清单**:`experimental/kiro-poc/OWNER-CHECKLIST.md`(未获授权,未创建任何东西)。
+
 ## 0. 第三阶段:功能冻结与验收记录
 
 **功能冻结**:RC15 进入集成验收与收尾,不再增加新功能,不重新设计架构。本阶段只做:独立安全复核及其发现的缺陷修复、PoC 与 Windows 交接材料、文档。DevTools MCP 诊断、RC14 浏览器传输层、通用 Executor Adapter 的边界保持独立。
