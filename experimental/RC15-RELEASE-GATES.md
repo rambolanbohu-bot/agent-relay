@@ -9,17 +9,18 @@
 | G1c | 候选安装包已构建,哈希与文件清单已记录 | **完成(构建后)** | `candidate/rc15/`;**这不是发布,也不是真机验收** |
 | G2 | RC14 基线在 Windows 真机复现(W1) | NOT_RUN | 需要 Windows 真机 |
 | G3 | 上游 MCP 在 Windows 真实启动、清理(W2) | NOT_RUN | 同上 |
-| G4 | 扩展 + Service Worker + Native Host 在真实 Chrome(W3、W4) | NOT_RUN | 同上 |
+| G4 | 扩展 + Service Worker + Native Host 在真实 Chrome(W3、W4);**接力测试必须跑在已安装的候选上(`ident` 核对)** | NOT_RUN | 同上 |
 | G5 | 真实页面输入框、富文本、选择器漂移(W5) | NOT_RUN | 同上 |
-| G6 | 回复生成/完成信号与回执对照(W6) | NOT_RUN | 同上 |
+| G6 | 回复生成/完成信号:量化准确率与回执对照(W6;输入框≥95%、生成状态≥90%、稳定对完成≥90%、误判稳定=0) | NOT_RUN | 同上 |
 | G7 | 证据脱敏人工抽查(W7) | NOT_RUN | 同上 |
 | G8 | 故障注入、多标签页、焦点隔离、多窗口(W8) | NOT_RUN | 同上 |
 | G9 | MCP 故障不影响中继(W9) | NOT_RUN(云端 S/C 已证明代码独立) | 需真实三轮 |
 | G10 | 发行包隔离(W10) | 部分:CI 已验证干净目录构建与检查;Windows 真机构建待做 | |
 | G11 | 真实 ChatGPT↔Muse 双向接力 6/6(W11) | NOT_RUN | 同 GATE-AUTONOMY/SEAMLESS 的既有未验证状态 |
 | G12 | 长时间无人值守 ≥2 小时(W12) | NOT_RUN | 云端 soak 只有秒级,不算 |
+| G12b | 两小时真实持续接力(W14,与 W12 分别判定) | NOT_RUN | 需要 Windows 真机;`w14-score` 要求 ≥2h、≥20 轮、成功率≥95%、重复与重发为 0 |
 | G13 | Windows 控制台代码页实测(W13) | NOT_RUN(CI 已在 Windows 运行器上通过 cp1252 回归测试) | 真机 cp437/cp1252 待测 |
-| G14 | Kiro Web 真实 PoC(11 项检查) | **BLOCKED** | 需要账户所有者授权、一次性私有仓库、已安装应用的订阅 |
+| G14 | Kiro Web 真实 PoC(11 项检查) | **BLOCKED(授权已给,卡在仓库创建)** | 执行者凭据 `POST /user/repos` 返回 HTTP 403(已实测),Kiro Agent 应用安装只能所有者做;清单见 `kiro-poc/OWNER-CHECKLIST.md`。无任何仓库、issue、评论被创建,无 credits 消耗 |
 | G15 | 执行器接入生产使用 | **关闭** | 必须 G14 通过且证据哈希写入配置;默认禁用 |
 | G16 | harness 原件(`rc14v5_b4_harness.js`、`rc14v6_stop_harness.js`)与清单一致 | **BLOCKED** | 缺原始发行 ZIP;见 RC15-STATUS 第 1 节 |
 | G17 | 冻结 RC14 ZIP(`81f3505b…`)可复现 | 不可复现 | ZIP 不在仓库;当前构建是新候选 |

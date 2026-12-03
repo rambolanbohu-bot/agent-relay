@@ -81,3 +81,36 @@ class PocMaterialsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PreflightTests(unittest.TestCase):
+    def setUp(self):
+        sys.path.insert(0, os.path.join(HERE, "..", "..", "tests"))
+        import poc_preflight
+        from fake_gh import FakeGitHub
+        from kiro_github import GitHubApi
+        self.pf, self.Fake, self.Api = poc_preflight, FakeGitHub, GitHubApi
+
+    def run_pf(self, repo="o/agent-relay-poc-1", **kw):
+        gh = self.Fake(**kw)
+        result = self.pf.preflight(repo, self.Api(gh.runner))
+        self.assertEqual([c for c in gh.log if c[0] != "GET"], [])  # read-only, always
+        return result
+
+    def test_good_target_passes(self):
+        result = self.run_pf()
+        self.assertTrue(result["ok"], result)
+
+    def test_unsafe_targets_fail(self):
+        self.assertFalse(self.run_pf(private=False)["checks"]["private"])
+        self.assertFalse(self.run_pf(protected=False)["ok"])
+        self.assertFalse(self.run_pf(push=False)["checks"]["we_can_push_and_write_issues"])
+        self.assertFalse(self.run_pf(repo="rambolanbohu-bot/agent-relay")["checks"]["not_the_protected_repository"])
+        self.assertFalse(self.run_pf(repo="o/ordinary-repo")["checks"]["name_marks_it_as_disposable"])
+        self.assertFalse(self.pf.preflight("not a repo")["ok"])
+
+    def test_existing_issues_fail(self):
+        gh = self.Fake()
+        gh.issues.append({"number": 1, "state": "open", "title": "x", "body": "", "labels": []})
+        result = self.pf.preflight("o/agent-relay-poc-1", self.Api(gh.runner))
+        self.assertFalse(result["checks"]["no_existing_issues_or_prs"])

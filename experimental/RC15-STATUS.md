@@ -4,6 +4,14 @@
 
 证据等级:**S** 模拟(假 MCP 传输、假 GitHub);**C** 云端 Linux 无头 Chrome for Testing 151 + 真实上游 `chrome-devtools-mcp@1.15.0`;**W** Windows 真机(本分支为 0);**K** 真实 Kiro Web(本分支为 0)。
 
+## 0b. 第五阶段:Kiro Web 真实接入与任务书补充
+
+- **CI**:提交 `de477e1` 的运行 `47014073116` 为 `completed/success`(12/12,单次查询)。
+- **PoC 实际结果:BLOCKED,没有创建任何东西。** 授权已给,但执行者凭据尝试 `POST /user/repos`(私有、`agent-relay-kiro-poc`)返回 **HTTP 403**,我没有绕过;Kiro Agent 应用安装只能所有者做。没有创建仓库、issue、标签、评论、分支或 PR,没有 Kiro 任务,**没有 credits 消耗**,也没有任何一项 P1–P7 的真实结果。
+- 已准备:所有者 7 步清单(含"发评论的 GitHub 账号必须是 Kiro 里登记的用户,否则 `/kiro` 评论可能无效"这个关键风险)、只读预检 `poc_preflight.py`(只做 GET,10 项测试通过)、`POC-RUNBOOK.md` 第 E 节(P1–P7 对应表、状态证据表、9 项真实异常测试、credits 记录表、P5 闭环中必须由所有者完成的审批)。
+- **任务书补充(三项)**:① 新增"身份核对"`ident`:接力测试只能跑在已安装的候选(逐文件对比候选 ZIP,连接名 `.rc15`,不是源码目录、不是 RC14),所有接力命令改为 `--skill-root $Cand`;② W6 量化:`w6-run`、`w6-annotate`、`w6-score`,以内容脚本 `health` 和 Native Host 回执为裁判,阈值与"误判稳定=0"写入判定;③ 新增 W14 两小时真实持续接力,与 W12 分别判定。任务总数 W1–W14,`CODEX-HANDOFF.md` 已重新生成。
+- 传输逻辑、执行器逻辑、候选 ZIP **均未改动**(自候选构建提交 `b156d5b` 起 `executors orchestrator approvals transport install.py uninstall.py` 无 diff),候选包哈希不变。
+
 ## 0a. 第四阶段:候选冻结
 
 - **冻结候选 `1d84bba2c0e34b10881313630ee4bcf9fecf4386` 的 CI**:运行 `47012589697`,`completed/success`,12/12 作业成功(单次查询,未轮询)。真实 Windows/Linux 操作系统上的测试,**不是**用户电脑真机验收。

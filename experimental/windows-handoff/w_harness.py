@@ -5,7 +5,7 @@ It REFUSES to write a "windows_real_chrome" result anywhere except on Windows,
 so a cloud/Linux run can never be mistaken for Windows acceptance. Statuses:
 PASS, FAIL, NOT_RUN, BLOCKED (needs something the operator must supply).
 Manual steps are recorded with `record`; the overall verdict is NOT_ACCEPTED
-unless every task W1-W13 is PASS.
+unless every task W1-W14 is PASS.
 
 Stdlib only. Run from the repository root, e.g.:
     py -3 experimental\windows-handoff\w_harness.py --root %USERPROFILE%\agent-relay-acceptance env
@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.join(REPO, "tests"))
 
 from devtools_redact import find_leaks  # noqa: E402
 
-TASKS = tuple("W%d" % n for n in range(1, 14))
+TASKS = tuple("W%d" % n for n in range(1, 15))
 STATUSES = ("PASS", "FAIL", "NOT_RUN", "BLOCKED")
 PINNED_MCP = "chrome-devtools-mcp@1.15.0"
 PINNED_INTEGRITY = "sha512-aTzn91oqq4e/uHE8NJvXF21yGS4svisILdBisKJ1jx1BZEuxRbuZTokCAYe2cD7KimB3MY/PTJH4gkIPMu67Pw=="
@@ -85,7 +85,7 @@ def load_results(root, date=None):
 
 
 def verdict(results):
-    """ACCEPTED only when every W1-W13 is a PASS recorded on Windows."""
+    """ACCEPTED only when every W1-W14 is a PASS recorded on Windows."""
     rows, accepted = [], True
     for task in TASKS:
         r = results.get(task)
@@ -238,6 +238,323 @@ def cmd_soak(args):
     return 0 if status == "PASS" else 1
 
 
+# ---- identity: prove the relay under test is the installed RC15 candidate ----------------
+def hash_file(path):
+    import hashlib
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def check_installed_identity(install_dir, zip_path, host_name="com.agentrelay.host.rc15"):
+    """Compare an installed directory with the candidate ZIP file by file.
+
+    Returns {"ok": bool, "problems": [...], "checked": n}. Runtime state
+    (orchestrator/state, __pycache__, test outputs) is ignored; every shipped
+    file must exist unchanged. An RC14 directory, a source checkout, or an
+    edited install all fail. Pure file I/O, so it runs anywhere."""
+    import zipfile
+    problems = []
+    with zipfile.ZipFile(zip_path) as zf:
+        manifest = json.loads(zf.read("MANIFEST.json").decode("utf-8"))
+        zip_manifest_sha = __import__("hashlib").sha256(zf.read("MANIFEST.json")).hexdigest()
+    files = manifest.get("files", {})
+    for rel, want in sorted(files.items()):
+        path = os.path.join(install_dir, *rel.split("/"))
+        if not os.path.isfile(path):
+            problems.append("missing:" + rel)
+        elif hash_file(path) != want:
+            problems.append("modified:" + rel)
+    installed_manifest = os.path.join(install_dir, "MANIFEST.json")
+    if not os.path.isfile(installed_manifest):
+        problems.append("missing:MANIFEST.json")
+    elif hash_file(installed_manifest) != zip_manifest_sha:
+        problems.append("manifest_differs_from_candidate")
+    record = os.path.join(install_dir, "install-manifest.json")
+    try:
+        with open(record, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        if data.get("host_name") != host_name:
+            problems.append("host_name_is_%s" % str(data.get("host_name"))[:40])
+        if os.path.normcase(os.path.abspath(data.get("dest_dir", ""))) != \
+                os.path.normcase(os.path.abspath(install_dir)):
+            problems.append("install_record_points_elsewhere")
+    except (OSError, ValueError):
+        problems.append("missing_or_unreadable:install-manifest.json")
+    for forbidden in (".git", "experimental"):
+        if os.path.exists(os.path.join(install_dir, forbidden)):
+            problems.append("must_not_exist:" + forbidden)
+    return {"ok": not problems, "problems": problems[:20], "checked": len(files)}
+
+
+def cmd_ident(args):
+    result = check_installed_identity(args.install_dir, args.zip, args.host_name)
+    checks = dict(result, install_dir_is_candidate_not_rc14=(
+        os.path.normcase(os.path.abspath(args.install_dir)) != os.path.normcase(
+            os.path.abspath(os.path.join(os.path.expanduser("~"), "agent-relay-skill")))))
+    ok = result["ok"] and checks["install_dir_is_candidate_not_rc14"]
+    label = environment_label(args.simulate)
+    path = os.path.join(task_dir(args.root, "W0"), "identity-%s.json" % datetime.datetime.now().strftime("%H%M%S"))
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        json.dump({"environment": label, "identity": "PASS" if ok else "FAIL", "checks": checks},
+                  handle, indent=2, sort_keys=True)
+    print(json.dumps({"identity": "PASS" if ok else "FAIL", "checks": checks}))
+    return 0 if ok else 1
+
+
+# ---- W6: quantified MCP accuracy against independent ground truth --------------------------
+W6_MIN_SAMPLES = 30
+W6_MIN_PER_STATE = 10
+W6_THRESHOLDS = {"composer_detection": 0.95, "generation_state": 0.90, "stable_vs_completion": 0.90}
+
+
+def score_w6(pairs):
+    """pairs: [{"diag": {...}, "truth": {...}}]. Ground truth comes from sources that are NOT
+    the MCP: the content script's health reply (composer_found, streaming) and the Native
+    Host receipt (completed). Returns metrics and a PASS/FAIL verdict. Thresholds are
+    acceptance criteria proposed by the harness author; the owner may tighten them."""
+    ready = [p for p in pairs if p["truth"].get("ready")]
+    composer_hits = sum(1 for p in ready if (p["diag"].get("composer_count") or 0) >= 1)
+    gen = [p for p in pairs if p["truth"].get("streaming") is not None and p["diag"].get("reply_state")
+           in ("streaming", "idle")]
+    gen_hits = sum(1 for p in gen if (p["diag"]["reply_state"] == "streaming") == bool(p["truth"]["streaming"]))
+    streaming_n = sum(1 for p in gen if p["truth"]["streaming"])
+    idle_n = len(gen) - streaming_n
+    stable = [p for p in pairs if p["diag"].get("stability") == "stable" and p["truth"].get("completed") is not None]
+    stable_hits = sum(1 for p in stable if p["truth"]["completed"])
+    false_stable = sum(1 for p in stable if not p["truth"]["completed"])
+
+    def rate(hits, total):
+        return round(hits / total, 4) if total else None
+    metrics = {"samples": len(pairs), "ready_samples": len(ready),
+               "composer_detection": rate(composer_hits, len(ready)),
+               "generation_samples": len(gen), "streaming_samples": streaming_n, "idle_samples": idle_n,
+               "generation_state": rate(gen_hits, len(gen)),
+               "stable_samples": len(stable), "stable_vs_completion": rate(stable_hits, len(stable)),
+               "false_stable": false_stable}
+    reasons = []
+    if len(pairs) < W6_MIN_SAMPLES:
+        reasons.append("too_few_samples")
+    if streaming_n < W6_MIN_PER_STATE or idle_n < W6_MIN_PER_STATE:
+        reasons.append("not_enough_samples_per_generation_state")
+    for name, minimum in W6_THRESHOLDS.items():
+        value = metrics[name]
+        if value is None or value < minimum:
+            reasons.append("%s_below_%s" % (name, minimum))
+    if false_stable:
+        reasons.append("false_stable_means_diagnostics_would_have_called_an_unfinished_reply_done")
+    return {"status": "PASS" if not reasons else "FAIL", "metrics": metrics, "reasons": reasons,
+            "authority": "none", "note": "accuracy of observation only; completion is decided by receipts"}
+
+
+# ---- W6 data collection: MCP observation vs independent truth, one sample at a time -----------
+def find_health_truth(obj):
+    """Pull composer_found / streaming out of an adapter `health` reply (any nesting)."""
+    found = {}
+
+    def walk(node):
+        if isinstance(node, dict):
+            for key in ("composer_found", "streaming"):
+                if key in node and isinstance(node[key], bool):
+                    found.setdefault(key, node[key])
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+    walk(obj)
+    return found
+
+
+def collect_w6_sample(session, own_extension_id, site, health_truth, now_iso, sleep=None):
+    """One paired sample. ``health_truth`` is the content script's own view (adapter health):
+    it does not come from the MCP, so it is a fair referee. Returns None when the site page is
+    not visible to the diagnostics (counted by the caller as a missed observation)."""
+    import time as _time
+    from devtools_diagnostics import _snapshot, check_dom, observe_reply_stability
+    from devtools_redact import origin_class
+    pages, _workers = _snapshot(session)
+    ids = [i for i, url in pages if origin_class(url, own_extension_id) == site]
+    if not ids:
+        return None
+    dom = check_dom(session, ids[0], site)
+    stab = observe_reply_stability(session, ids[0], site, samples=2, interval=0.5,
+                                   sleep=sleep or _time.sleep)
+    if dom.get("status") != "pass":
+        return None
+    return {"t": now_iso, "site": site,
+            "diag": {"composer_count": dom["dom"]["composer_count"], "reply_state": dom["reply_state"],
+                     "stability": stab.get("stability") if stab.get("status") == "pass" else None},
+            "truth": {"ready": bool(health_truth.get("composer_found")),
+                      "streaming": health_truth.get("streaming"), "completed": None}}
+
+
+def parse_outbox_events(lines):
+    """[(iso_ts, 'sent'|'complete')] from Native Host outbox lines. A send is a send_result with
+    ok:true; a completion is a reply_complete message. Matching is structural (any nesting)."""
+    events = []
+
+    def kinds(node):
+        if isinstance(node, dict):
+            if node.get("type") == "reply_complete":
+                yield "complete"
+            if node.get("type") == "send_result" and node.get("ok") is True:
+                yield "sent"
+            for value in node.values():
+                for k in kinds(value):
+                    yield k
+        elif isinstance(node, list):
+            for value in node:
+                for k in kinds(value):
+                    yield k
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        ts = record.get("ts") if isinstance(record, dict) else None
+        if not ts:
+            continue
+        for kind in set(kinds(record)):
+            events.append((ts, kind))
+    return sorted(events)
+
+
+def annotate_completed(samples, events):
+    """truth.completed = a receipt-reported completion exists after the latest send that precedes
+    the sample. Samples before any send stay None (excluded from scoring)."""
+    out = []
+    for s in samples:
+        t = s["t"]
+        last_sent = None
+        completed = False
+        for ts, kind in events:
+            if ts > t:
+                break
+            if kind == "sent":
+                last_sent, completed = ts, False
+            elif kind == "complete" and last_sent is not None:
+                completed = True
+        s = dict(s, truth=dict(s["truth"], completed=completed if last_sent is not None else None))
+        out.append(s)
+    return out
+
+
+def cmd_w6_annotate(args):
+    with open(args.samples, "r", encoding="utf-8") as handle:
+        samples = [json.loads(line) for line in handle if line.strip()]
+    with open(args.outbox, "r", encoding="utf-8") as handle:
+        events = parse_outbox_events(handle.read().splitlines())
+    annotated = annotate_completed(samples, events)
+    with open(args.samples + ".annotated", "w", encoding="utf-8", newline="\n") as handle:
+        for s in annotated:
+            handle.write(json.dumps(s, sort_keys=True) + "\n")
+    print(json.dumps({"samples": len(annotated), "events": len(events),
+                      "with_completion_truth": sum(1 for s in annotated if s["truth"]["completed"] is not None)}))
+    return 0
+
+
+def cmd_w6_run(args):
+    """Bounded collection loop (default 10 minutes). Run it while the operator drives real RC14 sends."""
+    import time as _time
+    from devtools_session import DevToolsSession, DevToolsUnavailable
+    environment_label(args.simulate)
+    adapter = os.path.join(args.skill_root, "transport", "adapter.py")
+    deadline = _time.monotonic() + min(args.minutes, 30) * 60
+    taken = missed = 0
+    try:
+        session = DevToolsSession(args.node, args.entry, dedicated_profile=args.profile, headless=False)
+        session.start()
+    except DevToolsUnavailable as error:
+        print(json.dumps({"W6": "FAIL", "reason": error.reason}))
+        return 1
+    try:
+        with open(args.samples, "a", encoding="utf-8", newline="\n") as out:
+            while _time.monotonic() < deadline:
+                code, text = run([sys.executable, adapter, "--skill-root", args.skill_root, "health",
+                                  "--site", args.site], timeout=60)
+                try:
+                    truth = find_health_truth(json.loads(text[text.index("{"):]))
+                except ValueError:
+                    truth = {}
+                now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                try:
+                    sample = collect_w6_sample(session, args.extension_id, args.site, truth, now)
+                except Exception:
+                    sample = None
+                if sample is None or truth.get("streaming") is None:
+                    missed += 1
+                else:
+                    out.write(json.dumps(sample, sort_keys=True) + "\n")
+                    out.flush()
+                    taken += 1
+                _time.sleep(args.interval)
+    finally:
+        session.close()
+    print(json.dumps({"samples_taken": taken, "missed": missed, "file": args.samples}))
+    return 0
+
+
+def cmd_w6_score(args):
+    pairs = []
+    with open(args.samples, "r", encoding="utf-8") as handle:
+        for line in handle:
+            if line.strip():
+                pairs.append(json.loads(line))
+    result = score_w6(pairs)
+    write_result(args.root, "W6", result["status"], {"w6": result["metrics"], "reasons": result["reasons"]},
+                 "quantified against content-script health and Native Host receipts", args.simulate)
+    print(json.dumps(result))
+    return 0 if result["status"] == "PASS" else 1
+
+
+# ---- W14: two hours of REAL continuous relay, scored on its own ----------------------------
+W14_MIN_ROUNDS = 20
+W14_MIN_SUCCESS = 0.95
+
+
+def evaluate_relay_run(rounds, span_seconds):
+    """rounds: [{"round":n,"sent":bool,"reply":bool,"uncertain":bool,"duplicate":bool,
+                 "resent":bool,"stopped_safely":bool}]. Passing W12 (diagnostics stability) can
+    never stand in for this: it scores the relay itself."""
+    total = len(rounds)
+    ok = sum(1 for r in rounds if r.get("sent") and r.get("reply") and not r.get("uncertain")
+             and not r.get("duplicate") and not r.get("resent"))
+    duplicates = sum(1 for r in rounds if r.get("duplicate"))
+    resends = sum(1 for r in rounds if r.get("resent"))
+    uncertain = sum(1 for r in rounds if r.get("uncertain"))
+    unsafe = sum(1 for r in rounds if not (r.get("sent") and r.get("reply")) and not r.get("stopped_safely"))
+    checks = {"rounds": total, "ok_rounds": ok, "success_rate": round(ok / total, 4) if total else None,
+              "duplicates": duplicates, "resends": resends, "uncertain": uncertain,
+              "failures_not_stopped_safely": unsafe, "span_seconds": span_seconds}
+    reasons = []
+    if span_seconds < 7200:
+        reasons.append("shorter_than_two_hours")
+    if total < W14_MIN_ROUNDS:
+        reasons.append("too_few_rounds")
+    if checks["success_rate"] is None or checks["success_rate"] < W14_MIN_SUCCESS:
+        reasons.append("success_rate_below_%s" % W14_MIN_SUCCESS)
+    for name in ("duplicates", "resends", "failures_not_stopped_safely"):
+        if checks[name]:
+            reasons.append("%s_must_be_zero" % name)
+    return {"status": "PASS" if not reasons else "FAIL", "checks": checks, "reasons": reasons}
+
+
+def cmd_w14_score(args):
+    rounds = []
+    with open(args.rounds, "r", encoding="utf-8") as handle:
+        for line in handle:
+            if line.strip():
+                rounds.append(json.loads(line))
+    result = evaluate_relay_run(rounds, args.span_seconds)
+    write_result(args.root, "W14", result["status"], dict(result["checks"], reasons=result["reasons"]), "",
+                 args.simulate)
+    print(json.dumps(result))
+    return 0 if result["status"] == "PASS" else 1
+
+
 def cmd_record(args):
     path = write_result(args.root, args.task, args.status, {"operator_recorded": True},
                         args.note, args.simulate)
@@ -297,6 +614,33 @@ def build_parser():
     p.add_argument("--hours", type=float, default=2.0)
     p.add_argument("--interval", type=float, default=60.0)
     p.set_defaults(fn=cmd_soak)
+    p = sub.add_parser("ident")
+    p.add_argument("--install-dir", required=True)
+    p.add_argument("--zip", required=True)
+    p.add_argument("--host-name", default="com.agentrelay.host.rc15")
+    p.set_defaults(fn=cmd_ident)
+    p = sub.add_parser("w6-run")
+    p.add_argument("--node", required=True)
+    p.add_argument("--entry", required=True)
+    p.add_argument("--profile", required=True)
+    p.add_argument("--skill-root", required=True, help="the INSTALLED candidate directory, not the source tree")
+    p.add_argument("--site", required=True, choices=("chatgpt", "muse"))
+    p.add_argument("--samples", required=True)
+    p.add_argument("--extension-id", default="jeelmedmciafjnfdpnjgbgipplcddhka")
+    p.add_argument("--minutes", type=float, default=10.0)
+    p.add_argument("--interval", type=float, default=3.0)
+    p.set_defaults(fn=cmd_w6_run)
+    p = sub.add_parser("w6-annotate")
+    p.add_argument("--samples", required=True)
+    p.add_argument("--outbox", required=True, help="<installed>\\orchestrator\\state\\native_host\\outbox.jsonl")
+    p.set_defaults(fn=cmd_w6_annotate)
+    p = sub.add_parser("w6-score")
+    p.add_argument("--samples", required=True)
+    p.set_defaults(fn=cmd_w6_score)
+    p = sub.add_parser("w14-score")
+    p.add_argument("--rounds", required=True)
+    p.add_argument("--span-seconds", type=float, required=True)
+    p.set_defaults(fn=cmd_w14_score)
     p = sub.add_parser("record")
     p.add_argument("--task", required=True, choices=TASKS)
     p.add_argument("--status", required=True, choices=STATUSES)

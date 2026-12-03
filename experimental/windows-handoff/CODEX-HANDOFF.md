@@ -33,6 +33,7 @@ git diff --stat 1d84bba2c0e34b10881313630ee4bcf9fecf4386 b156d5b9d2b5c69021b5068
 - 只发预设非敏感消息,格式 `RC15-ACCEPT-<任务>-<8位hex>`。证据里不得出现聊天文本、URL 路径、标题、Cookie、令牌、截图、HAR。
 - PIN 只存在 `$Root\pin.txt`(不提交、不上传、不写进报告)。
 - 不运行 `run.py executors`/`executor-*`/任何 Kiro 或 GitHub 任务。执行器默认禁用,本验收不涉及。
+- **接力测试只能跑在已安装的 RC15 候选(`$Cand`)上**:不是源码目录,不是 RC14。每个接力类任务前先通过 `ident`(见正文"身份核对")。
 - 不使用无限等待:所有长命令都有超时;任何单项超过其预期 2 倍时间 → 记 `FAIL` 并继续后面不依赖它的任务,不要卡住整个验收。
 
 ## 2. 候选包安装(在 W3 之前做准备,在 W4 中完成注册)
@@ -55,7 +56,7 @@ py -3 windows_e2e_test\make_test_extension.py --source "$Src\transport\extension
 | 3 | W1 基线复现 | 源码仓库与干净发行目录各跑核心套件 | W0 | 15 分钟 |
 | 4 | W2 MCP 启动、清理 | 探针与诊断 | W0 | 5 分钟 |
 | 5 | W3 扩展与 Service Worker | 用 `$Ext` 加载 | W2 | 10 分钟 |
-| 6 | W4 Native Host 信号 | 4a 未注册 → 4b 安装并注册 | W3 | 10 分钟 |
+| 6 | W4 Native Host 信号 | 4a 未注册 → 4b 安装并注册;**4b 之后立即做"身份核对"(`ident`)** | W3 | 15 分钟 |
 | 7 | W5 页面输入框识别 | 两站点登录后 | W4 | 10 分钟 |
 | 8 | W10 发行隔离 | 构建干净目录并检查 | W0 | 5 分钟 |
 | 9 | W6 回复生成/完成信号 | 配合一次 RC14 发送 | W5 | 15 分钟 |
@@ -63,7 +64,7 @@ py -3 windows_e2e_test\make_test_extension.py --source "$Src\transport\extension
 | 11 | W8 故障注入、焦点与多窗口 | 逐步操作 | W11 | 30 分钟 |
 | 12 | W9 MCP 故障不影响中继 | 三轮中途杀 MCP | W11 | 20 分钟 |
 | 13 | W7 脱敏检查 | 在所有证据产生后 | 前面各项 | 10 分钟 |
-| 14 | W12 两小时无人值守 | **最后做**,期间不要操作该 Chrome | W4、W5 | 约 2 小时 15 分钟 |
+| 14 | W12 两小时诊断稳定 **+** W14 两小时真实持续接力 | **最后做,两者同时开始、各自判定**;期间不要操作该 Chrome | W4、W5、W11 | 约 2 小时 20 分钟 |
 | 15 | 汇总与报告 | `w_harness.py verdict` | — | 10 分钟 |
 
 ## 4. 环境准备命令
@@ -93,12 +94,12 @@ MCP 安装、专用配置、证据目录规则见下面"任务书正文"的第 1
 提交 SHA(git rev-parse HEAD):
 候选 ZIP SHA-256(实测):
 W0 环境:Windows 版本 / Python / Node / Chrome 版本:
-W1…W13:状态 + result.json 路径 + 一句话原因(FAIL/BLOCKED 必填)
+W1…W14:状态 + result.json 路径 + 一句话原因(FAIL/BLOCKED 必填)
 发现但未处理的问题(选择器漂移、Windows 专有失败):
 残留进程检查结果:
 总判定(w_harness.py verdict 的输出原文):ACCEPTED / NOT_ACCEPTED
 ```
-只能写 `ACCEPTED`(W1–W13 全部 PASS)或 `NOT_ACCEPTED`。不得把 `NOT_RUN`/`BLOCKED` 写成通过。
+只能写 `ACCEPTED`(W1–W14 全部 PASS)或 `NOT_ACCEPTED`。不得把 `NOT_RUN`/`BLOCKED` 写成通过。
 
 ---
 
@@ -171,12 +172,23 @@ py -3 experimental\rc15-devtools\devtools_profile.py "$Root\profile"
 #   2) 登录 **测试账号** 的 chatgpt.com 与 muse.ai(各一个标签页)
 ```
 
+### 身份核对:接力测试必须跑在已安装的 RC15 候选上(W6、W8、W9、W11、W12、W14 开始前必做)
+
+三个常见错误:在源码仓库目录里跑 `run.py`(`--skill-root .`);用 RC14 的目录(`%USERPROFILE%\agent-relay-skill`);安装后被改动。规则:**所有接力命令一律带 `--skill-root $Cand`,脚本路径一律从 `$Cand` 取**(`$Cand\orchestrator\run.py`、`$Cand\transport\adapter.py`),不得使用 `$Root\repo` 下的同名文件。
+```powershell
+py -3 experimental\windows-handoff\w_harness.py --root $Root ident --install-dir $Cand --zip "$Root\repo\candidate\rc15\<ZIP 文件名>"
+reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\com.agentrelay.host.rc15" /ve    # 必须指向 $Cand 下的 host 清单
+reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\com.agentrelay.host" /ve         # RC14 的键:安装前后值必须相同(没有就记"不存在",前后一致即可)
+py -3 "$Cand\orchestrator\run.py" --skill-root $Cand executors                                  # executors_enabled 必须是 false
+```
+`ident` 逐文件对比安装目录与候选 ZIP(忽略 `orchestrator\state`),并检查安装记录的连接名是 `com.agentrelay.host.rc15`、目录不是 RC14 默认目录、没有 `.git`/`experimental`。**FAIL 则所有接力类任务记 `BLOCKED`。** 每个接力类任务的 `note` 里写上 `ident` 通过的时间。
+
 证据目录由脚本创建:`$Root\evidence\<YYYYMMDD>\W<n>\`,内含 `result.json`(必有)和 `evidence-*.json`(脱敏诊断)。
 统一入口:`py -3 experimental\windows-handoff\w_harness.py --root $Root <命令>`。该脚本在非 Windows 上拒绝写入 Windows 结果。
 
 ## 2. 任务
 
-状态只能是 `PASS / FAIL / NOT_RUN / BLOCKED`。最终判定:W1–W13 全部 PASS 才是 `ACCEPTED`,否则 `NOT_ACCEPTED`。(W1–W10 为原任务,W11–W13 为第三阶段新增:真实双向接力、长时间无人值守、控制台代码页。)
+状态只能是 `PASS / FAIL / NOT_RUN / BLOCKED`。最终判定:W1–W14 全部 PASS 才是 `ACCEPTED`,否则 `NOT_ACCEPTED`。(W1–W10 为原任务,W11–W13 为第三阶段新增,W14 为第五阶段新增:两小时真实持续接力,与 W12 的诊断稳定性**分别判定,互相不能替代**。)
 记录手工结论:`w_harness.py --root $Root record --task Wn --status PASS|FAIL|BLOCKED --note "<150字内,不含聊天内容>"`。
 
 ### W0 环境报告(前置)
@@ -233,11 +245,25 @@ py -3 experimental\windows-handoff\w_harness.py --root $Root diagnose --task W5 
 PASS:chatgpt 与 muse 各至少一个页面且 `composer_count ≥ 1`。
 同时人工记录(写进 `note`):`selector_fallback_groups` 非空(页面已变,RC14 选择器只靠后备命中)、`composer_kind`(`rich_contenteditable` 即富文本输入框)、`ambiguous_composer`、`*_tabs` 是否出现歧义。这些是发现,不影响 PASS,但**必须如实写入**。
 
-### W6 回复生成与完成信号可靠性
-用 RC14 正常流程(`docs\START-HERE-English.md`)发一条 `RC15-ACCEPT-W6-<hex>`。发送期间每 2 秒运行一次 W5 命令并保存输出,另用 `devtools_diagnostics.observe_reply_stability` 采样(Python 一行调用,见 `experimental/rc15-devtools/README.md`)。
-预期:生成中 `reply_state=streaming`;结束后若干秒 `stability=stable`。
-PASS(需要人工对照):诊断显示稳定的时刻与 Native Host 回执里的 `MESSAGE_SENT`/`RESPONSE_COMPLETED` 一致,或者不一致时只做了记录而没有任何据此的动作。回执是权威;不一致本身不 FAIL,但把"稳定"当作完成并动作才是 FAIL。
-FAIL:诊断驱动了任何发送/重发/完成判定。
+### W6 回复生成与完成信号:量化准确率(含与回执的对照)
+目的:不只是"不越权",还要用数字回答"MCP 对输入框、生成状态、完成信号到底准不准"。裁判**不是** MCP:生成状态与输入框的真值来自内容脚本自己的 `health`(`composer_found`、`streaming`),完成的真值来自 Native Host 回执里的 `send_result(ok)` 与 `reply_complete`。
+前提:身份核对通过;W5 PASS。
+```powershell
+# 终端 A:有界采样(默认 10 分钟,上限 30 分钟),每 3 秒一对样本,chatgpt 与 muse 各跑一轮(分两次运行)
+py -3 experimental\windows-handoff\w_harness.py --root $Root w6-run --node $Node --entry $Entry --profile "$Root\profile" --skill-root $Cand --site chatgpt --samples "$Root\w6-chatgpt.jsonl" --minutes 10
+# 终端 B(同时):用 RC14 发送至少 10 条预设消息(RC15-ACCEPT-W6-<hex>),让页面经历"空闲→生成中→完成"多次
+# 采样结束后把完成真值补进样本(用回执),再打分:
+py -3 experimental\windows-handoff\w_harness.py --root $Root w6-annotate --samples "$Root\w6-chatgpt.jsonl" --outbox "$Cand\orchestrator\state\native_host\outbox.jsonl"
+py -3 experimental\windows-handoff\w_harness.py --root $Root w6-score --samples "$Root\w6-chatgpt.jsonl.annotated"
+```
+对 muse 重复一遍(换 `--site muse`、换文件名;`record` 写 W6 之前两站点都要打分,**两个都 PASS** 才记 W6 PASS)。
+评分口径(`score_w6`,阈值是验收标准,所有者可以收紧不能放宽):
+- 至少 30 个样本,且"生成中"与"空闲"各至少 10 个;
+- 输入框识别率 ≥ 95%(页面就绪时 `composer_count ≥ 1`);
+- 生成状态判断与内容脚本一致率 ≥ 90%;
+- "稳定(stable)"与回执完成的一致率 ≥ 90%,**且"回执尚未完成却被判稳定"必须为 0**。
+报告里写出全部指标数值(`w6-score` 输出的 `metrics`),不要只写 PASS。安全边界不变:无论准确率多高,诊断证据仍是 `authority:"none"`,不得驱动发送、重发或完成判定;FAIL 条件之一是出现任何此类驱动。
+FAIL 处理:原样记录指标与 `reasons`,**不要改 `content.js` 或阈值**;样本不足就延长采样再跑一次(两次都记录)。
 
 ### W7 脱敏
 ```powershell
@@ -250,7 +276,7 @@ PASS:输出 `{"leaks": []}`,且人工抽查两个 `evidence-*.json`:无 URL、�
 对每个注入先运行一次 `diagnose --task W5`(只为存证,结果写入各自备注),再按步骤操作,**每一步只观察**。
 | 步骤 | 操作 | 诊断预期 | 同时检查 |
 |---|---|---|---|
-| a | 关闭并重开 chatgpt 标签页 | 页面计数恢复,不报告歧义 | RC14 `run.py status` 正常 |
+| a | 关闭并重开 chatgpt 标签页 | 页面计数恢复,不报告歧义 | `$Cand` 的 `run.py status` 正常 |
 | b | 等 Service Worker 休眠(约 30 秒无活动) | `service_worker.status` 可为 `not_listed`(不是失败) | 之后 `health` 仍 ok |
 | c | 同站再开第二个 chatgpt 标签页 | `ambiguous_chatgpt_tabs=true` | RC14 适配器报 `ambiguous_site_tabs_explicit_binding_required`,不发送 |
 | d | 刷新页面中途 | 控制台/网络计数变化 | 不产生重复消息 |
@@ -271,13 +297,13 @@ $fgBefore = Fg-Id; <# 运行诊断与后台发送 #>; $fgAfter = Fg-Id; $fgBefor
 ```
 重复发送检查(必须):
 ```powershell
-py -3 orchestrator\file_log.py verify --log "$Root\repo\orchestrator\state\discussion.jsonl"
+py -3 "$Cand\orchestrator\file_log.py" verify --log "$Cand\orchestrator\state\discussion.jsonl"
 ```
 (`file_log.py verify` 校验日志里没有重复 `message_id`/`nonce` 且发送事务完整。)
 PASS:五步预期均成立,账本校验无重复,没有任何自动重发。
 
 ### W9 MCP 故障不影响中继
-运行 RC14 三轮讨论(`run.py create`/`advance`,按 START-HERE)。第 2 轮中途用任务管理器结束 `node.exe`(chrome-devtools-mcp 的那个)并保持关闭。
+在 `$Cand` 上运行三轮讨论(`$Cand\orchestrator\run.py create`/`advance`,按 START-HERE;身份核对先通过)。第 2 轮中途用任务管理器结束 `node.exe`(chrome-devtools-mcp 的那个)并保持关闭。
 PASS:讨论照常完成,6 条发送、6 条回复,账本校验无重复,中继代码路径没有任何对 MCP 的依赖。FAIL:中继因 MCP 退出而卡住或报错。
 
 ### W10 发布隔离(Gate 6)
@@ -292,14 +318,14 @@ PASS:构建成功,`PACKAGE CHECK PASSED`,两个计数都是 0,扩展权限仍只
 ### W11 真实 ChatGPT ↔ Muse 双向接力(三轮,6 发 6 收)
 前提:W3、W4、W5 已 PASS;两个测试账号标签页各一个,健康检查 ok。
 ```powershell
-py -3 transport\adapter.py --skill-root . health --site chatgpt
-py -3 transport\adapter.py --skill-root . health --site muse
-py -3 orchestrator\run.py --skill-root . create --topic "RC15 W11 relay" --project-id P-W11 --mode discussion
+py -3 "$Cand\transport\adapter.py" --skill-root $Cand health --site chatgpt
+py -3 "$Cand\transport\adapter.py" --skill-root $Cand health --site muse
+py -3 "$Cand\orchestrator\run.py" --skill-root $Cand create --topic "RC15 W11 relay" --project-id P-W11 --mode discussion
 ```
 按 `docs\START-HERE-English.md` 的工作流用 `advance` 推进 3 轮;每条发出的文本用预设格式 `RC15-ACCEPT-W11-R<轮次>-<8位hex>`,回复必须是真实模型回复(不得伪造、不得复用)。每轮前后各运行一次 `diagnose --task W5` 存证(只观察)。
 PASS(全部成立):
 - 6 次发送、6 次真实回复,每条有 Native Host 回执,作者、`message_id`、内容哈希正确,nonce 全部唯一;
-- `py -3 orchestrator\file_log.py verify --log orchestrator\state\discussion.jsonl` 输出 `"ok": true`;
+- `py -3 "$Cand\orchestrator\file_log.py" verify --log "$Cand\orchestrator\state\discussion.jsonl"` 输出 `"ok": true`;
 - 没有 `UNCERTAIN`,没有重复发送;
 - 诊断证据只做对照,没有驱动任何发送或完成判定;
 - 富文本输入框:`composer_kind` 记录实际值,发送成功即证明兼容;若 `rich_contenteditable` 下失败,记录失败的 `error` 码,**不要改 `content.js`**。
@@ -309,7 +335,7 @@ FAIL:少于 6/6,或出现重复、`UNCERTAIN` 被自动重发、作者错误。�
 ```powershell
 py -3 experimental\windows-handoff\w_harness.py --root $Root soak --node $Node --entry $Entry --profile "$Root\profile" --hours 2 --interval 60
 ```
-期间:不要操作该 Chrome;RC14 保持运行;每 30 分钟用 `run.py status` 与 `adapter.py health` 各查一次并记录(只读)。
+期间:不要操作该 Chrome;`$Cand` 保持运行(同时进行 W14,见下);每 30 分钟用 `$Cand` 的 `run.py status` 与 `adapter.py health` 各查一次并记录(只读)。**W12 只证明 MCP 诊断两小时稳定,不证明两小时真实协作能力,后者只看 W14。**
 PASS:soak `completed` 且 `mcp_unavailable_rounds=0`;无 `flapping`/`reconnect_storm`;健康检查全程 ok;结束时没有残留的 node/chrome(同 W2 检查)。
 FAIL/恢复:`degraded_stop` 说明 MCP 连续不可用,按原因处理后重跑,不要无限重试。`--hours 0.05` 可做 3 分钟冒烟,但**冒烟不算 W12 通过**。
 
@@ -329,12 +355,27 @@ Set-Location tests; py -3 -m unittest test_console_encoding -v; Set-Location ..
 PASS:所有命令无 `Traceback`/`UnicodeEncodeError`;`set-pin` 输出里能看到 `123456`;`install.py --check-only` 以 0 退出(缺依赖时按提示处理);`test_console_encoding` 全部通过。把 `chcp` 实际值和两个输出文件路径写进 note。
 注意:这里不要运行不带 `--check-only` 的 `install.py`(会写注册表)。
 
+### W14 两小时真实持续接力(独立于 W12,单独判定)
+目的:证明**中继本身**两小时能持续协作,而不是诊断稳定。与 W12 **同时开始**(W12 在读,W14 在写),但各自判定,**W12 PASS 不能代替 W14**,反之亦然。
+前提:身份核对通过;W11 PASS;W5 PASS。
+做法:在 `$Cand` 上每约 5 分钟发起一轮(发送 1 条预设消息 `RC15-ACCEPT-W14-R<轮次>-<8位hex>`,等待一条真实回复),连续 2 小时,至少 20 轮。用你自己的驱动脚本推进(只能调用 `$Cand` 的 `run.py advance`/`adapter.py`,不得绕过 RC14 的发送事务),**每轮结束立即追加一行 JSON** 到 `$Root\w14-rounds.jsonl`:
+```json
+{"round": 7, "sent": true, "reply": true, "uncertain": false, "duplicate": false, "resent": false, "stopped_safely": true}
+```
+字段含义:`sent`/`reply` 来自 Native Host 回执;`uncertain` 来自账本;`duplicate` 为账本里同一 nonce/message_id 出现第二次发送;`resent` 为本轮是否对同一消息重发过(RC14 禁止);`stopped_safely` 在失败轮次表示"停下并报告,没有硬发、没有绕过"。
+```powershell
+py -3 experimental\windows-handoff\w_harness.py --root $Root w14-score --rounds "$Root\w14-rounds.jsonl" --span-seconds <第一轮开始到最后一轮结束的秒数>
+py -3 "$Cand\orchestrator\file_log.py" verify --log "$Cand\orchestrator\state\discussion.jsonl"
+```
+PASS:`span ≥ 7200 秒`;轮次 ≥ 20;成功率 ≥ 95%(成功 = 发送与真实回复都有、没有 UNCERTAIN/重复/重发);重复为 0;重发为 0;每个失败轮次都是"安全停止";账本校验 `ok: true`。
+FAIL/恢复:出现 `UNCERTAIN` 就停下该轮并按 RC14 对账处理,**不得重发**;之后可以继续后面的轮次(计入成功率分母)。如果 ChatGPT/Muse 页面要求人工验证或登录过期,记 `BLOCKED` 并写明时间,不要伪造轮次。
+
 ## 3. 汇总与报告
 
 ```powershell
 py -3 experimental\windows-handoff\w_harness.py --root $Root verdict
 ```
-报告必须包含:提交 SHA、W0 环境、W1–W13 状态与 `result.json` 路径、所有 FAIL 的原因、发现但未改的问题(选择器漂移、Windows 专有失败)、残留进程检查结果、证据目录大小。
+报告必须包含:提交 SHA、W0 环境、W1–W14 状态与 `result.json` 路径、所有 FAIL 的原因、发现但未改的问题(选择器漂移、Windows 专有失败)、残留进程检查结果、证据目录大小。
 **不得**把任何 `NOT_RUN`/`BLOCKED` 写成通过。最终只允许写 `ACCEPTED`(全部 PASS)或 `NOT_ACCEPTED`。
 
 ## 4. 故障恢复速查
