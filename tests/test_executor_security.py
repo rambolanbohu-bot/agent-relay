@@ -52,14 +52,14 @@ class ConcurrencyTests(Base):
 
         def worker(n):
             ex = self.make()
-            barrier.wait()
+            barrier.wait(30)
             try:
                 ex.submit(spec("T%d" % n))
                 results.append("ok")
             except ExecutorError as error:
                 results.append(error.reason)
 
-        threads = [threading.Thread(target=worker, args=(n,)) for n in range(6)]
+        threads = [threading.Thread(target=worker, args=(n,), daemon=True) for n in range(6)]
         for t in threads:
             t.start()
         for t in threads:
@@ -73,14 +73,14 @@ class ConcurrencyTests(Base):
 
         def worker():
             ex = self.make(max_open_per_repo=10)
-            barrier.wait()
+            barrier.wait(30)
             try:
                 ex.submit(spec("SAME"))
                 results.append("ok")
             except ExecutorError as error:
                 results.append(error.reason)
 
-        threads = [threading.Thread(target=worker) for _ in range(4)]
+        threads = [threading.Thread(target=worker, daemon=True) for _ in range(4)]
         for t in threads:
             t.start()
         for t in threads:
@@ -105,10 +105,10 @@ class ConcurrencyTests(Base):
         outcomes, barrier = [], threading.Barrier(8)
 
         def racer():
-            barrier.wait()
+            barrier.wait(30)
             outcomes.append(auth(s))
 
-        threads = [threading.Thread(target=racer) for _ in range(8)]
+        threads = [threading.Thread(target=racer, daemon=True) for _ in range(8)]
         for t in threads:
             t.start()
         for t in threads:
@@ -119,10 +119,14 @@ class ConcurrencyTests(Base):
         stop, errors = threading.Event(), []
 
         def writer():
-            for n in range(150):
-                file_log.append_record(self.ledger, {"kind": "executor_state", "message_id": "exec-W%d" % n,
-                                                     "state": "SUBMITTED", "repo": "o/r", "t": 1.0})
-            stop.set()
+            try:
+                for n in range(150):
+                    file_log.append_record(self.ledger, {"kind": "executor_state", "message_id": "exec-W%d" % n,
+                                                         "state": "SUBMITTED", "repo": "o/r", "t": 1.0})
+            except Exception as error:  # e.g. a lock timeout: report it, never leave readers spinning
+                errors.append("writer:" + type(error).__name__)
+            finally:
+                stop.set()
 
         def reader():
             while not stop.is_set():
@@ -137,11 +141,13 @@ class ConcurrencyTests(Base):
                 # writer on a loaded Windows runner (61/150 appends in 60 s, CI run 47212151088).
                 time.sleep(0.001)
 
-        threads = [threading.Thread(target=writer)] + [threading.Thread(target=reader) for _ in range(3)]
+        threads = [threading.Thread(target=writer, daemon=True)] + \
+            [threading.Thread(target=reader, daemon=True) for _ in range(3)]
         for t in threads:
             t.start()
         for t in threads:
             t.join(60)
+        stop.set()  # bound: a stuck writer cannot keep the readers (and the process) alive
         self.assertEqual(errors, [])
         self.assertEqual(len(task_states(self.ledger)), 150)
 
