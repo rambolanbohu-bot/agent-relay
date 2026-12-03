@@ -52,7 +52,7 @@ BATCHES = {
     "2": ["test_approvals", "test_local_page", "test_run"],
     "3": ["test_native_host", "test_extension_syntax", "test_install",
           "test_check_package", "test_adapter_nonce", "test_content_js",
-          "test_background_js", "test_background_reconnect", "test_background_reconnect_real", "test_verify_manifest",
+          "test_background_js", "test_background_reconnect", "test_background_reconnect_real", "test_health_read_only", "test_verify_manifest",
           "test_author_boundary",
           "test_e2e", "test_release_gate",
           # HOTFIX 5 (P1/P2): BAT CMD-parse safety + adapter
