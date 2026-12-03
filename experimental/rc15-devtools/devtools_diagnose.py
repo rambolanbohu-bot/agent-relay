@@ -31,7 +31,8 @@ def run(args, session_factory=DevToolsSession, out=sys.stdout):
             kwargs["headless"] = not getattr(args, "headed", False)
         session = session_factory(str(args.node), str(args.entry), **kwargs)
         session.start()
-        report = collect(session, args.extension_id, args.environment)
+        report = collect(session, args.extension_id, args.environment,
+                         settle_seconds=getattr(args, "settle_seconds", 0) or 0)
     except DevToolsUnavailable as error:
         print(json.dumps({"status": "unavailable", "reason": error.reason,
                           "authority": "none"}), file=out)
@@ -70,6 +71,9 @@ def build_parser():
                              "(test accounts only); default is a temporary isolated profile")
     parser.add_argument("--headed", action="store_true",
                         help="show Chrome; only allowed with --dedicated-profile")
+    parser.add_argument("--settle-seconds", type=float, default=0,
+                        help="bounded wait (max 120) for the browser this run launched to list "
+                             "the extension service worker before checks run; 0 = single sample")
     return parser
 
 

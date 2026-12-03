@@ -438,5 +438,142 @@ class EvidenceRegressionTests(unittest.TestCase):
             self.assertEqual(w.main(["--root", root, "leakscan"]), 0)
 
 
+class PersistentSessionTests(unittest.TestCase):
+    """W3 lifecycle fix: one MCP session (= one MCP-launched Chrome) serves every
+    observation; W3 criteria are unchanged and simulated runs never PASS."""
+
+    def setUp(self):
+        sys.path.insert(0, os.path.join(w.REPO, "experimental", "rc15-devtools"))
+        import fake_mcp
+        self.fake = fake_mcp
+        self.made, self.sessions = [], []
+
+    def factory(self, pages_bodies):
+        from devtools_session import DevToolsSession
+        state = {"n": 0}
+
+        def list_pages(arguments):
+            body = pages_bodies[min(state["n"], len(pages_bodies) - 1)]
+            state["n"] += 1
+            return self.fake.text(body, error=body.startswith("The browser is already running"))
+
+        def make(node, entry, **kwargs):
+            self.made.append(kwargs)
+            client = self.fake.FakeClient(responses={"list_pages": list_pages})
+            session = DevToolsSession(node, entry, client_factory=lambda: client, sleep=lambda s: None)
+            closes = []
+            original = session.close
+            session.close = lambda: (closes.append(1), original())
+            session.closes = closes
+            self.sessions.append(session)
+            return session
+        return make
+
+    def args(self, root, pages_bodies, **over):
+        import argparse
+        base = dict(root=root, simulate=True, node="node", entry="entry", profile="/p", headed=True,
+                    extension_id=self.fake.EXT_ID, extension_dir=None, skill_root=None,
+                    settle_seconds=5.0, max_minutes=5.0, control_file=None,
+                    session_factory=self.factory(pages_bodies))
+        now = [0.0]
+        base["clock"] = lambda: now[0]
+        base["sleep"] = lambda seconds: now.__setitem__(0, now[0] + seconds)
+        base.update(over)
+        return argparse.Namespace(**base)
+
+    def run_session(self, args, commands):
+        import io
+        from contextlib import redirect_stdout
+        out = io.StringIO()
+        with patch.object(w.sys, "stdin", io.StringIO(commands)), redirect_stdout(out):
+            code = w.cmd_session(args)
+        return code, [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+
+    SW = "## Extension Service Workers\nsw-1: chrome-extension://jeelmedmciafjnfdpnjgbgipplcddhka/background.js"
+    BLANK = "## Pages\n1: about:blank [selected]"
+
+    def test_one_browser_for_all_commands_and_closed_once(self):
+        with tempfile.TemporaryDirectory() as root:
+            code, lines = self.run_session(self.args(root, [self.BLANK + "\n" + self.SW]),
+                                           "pages\nw3\nw4 native_host_not_registered\nw5\nstatus\nquit\n")
+            self.assertEqual(code, 0)
+            self.assertEqual(len(self.made), 1)
+            self.assertEqual(self.made[0]["dedicated_profile"], "/p")
+            self.assertEqual(self.sessions[0].closes, [1])
+            self.assertEqual(lines[0]["session"], "ready")
+            self.assertEqual(lines[1]["pages"]["page_kinds"]["browser_internal"], 1)
+            self.assertTrue(lines[1]["pages"]["only_internal_pages"])
+            # Simulated evidence can never be a W3 PASS, even with the worker listed.
+            self.assertEqual(lines[2]["W3"], "FAIL")
+            self.assertEqual(lines[2]["checks"]["reason"], "evidence_not_labelled_windows")
+            self.assertEqual(lines[2]["checks"]["worker_state"], "active")
+            self.assertEqual(lines[-1], {"session": "closed", "commands": 5})
+            evidence = [f for f in os.listdir(w.task_dir(root, "W3")) if f.startswith("evidence-")]
+            self.assertEqual(len(evidence), 1)
+
+    def test_w3_attempts_are_capped_and_hint_is_the_real_wake_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            code, lines = self.run_session(self.args(root, [self.BLANK]), "w3\nw3\nw3\nw3\nquit\n")
+            self.assertEqual(lines[0]["readiness"]["worker_state"], "not_observed")
+            attempts = [l for l in lines if "W3" in l]
+            self.assertEqual([a["W3"] for a in attempts], ["FAIL", "FAIL", "FAIL", "refused"])
+            self.assertIn("chrome://extensions", attempts[0]["next"])
+            self.assertIn("do not loop", attempts[2]["next"])
+            self.assertEqual(attempts[3]["reason"], "w3_attempts_exhausted")
+            self.assertEqual(len(self.made), 1)  # retries never relaunch Chrome
+
+    def test_profile_in_use_stops_without_retry(self):
+        busy = "The browser is already running for C:\\Users\\x\\profile. Use --isolated."
+        with tempfile.TemporaryDirectory() as root:
+            code, lines = self.run_session(self.args(root, [busy]), "w3\nquit\n")
+            self.assertEqual(code, 2)
+            self.assertEqual(lines[0]["readiness"]["reason"], "profile_in_use")
+            self.assertIn("close ONLY", lines[1]["next"])
+            self.assertEqual(self.sessions[0].closes, [1])
+            self.assertNotIn("Users", json.dumps(lines))
+
+    def test_unknown_commands_are_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            _, lines = self.run_session(self.args(root, [self.BLANK + "\n" + self.SW]),
+                                        "navigate https://chatgpt.com\nw4 anything\nquit\n")
+            self.assertEqual(lines[1]["error"], "unknown_command")
+            self.assertEqual(lines[2]["error"], "usage")
+
+    def test_session_is_bounded(self):
+        self.assertEqual(w.SESSION_MAX_MINUTES, 300)
+        ticks = iter([0.0, 0.0] + [10 ** 6] * 100)
+        with tempfile.TemporaryDirectory() as root:
+            args = self.args(root, [self.BLANK + "\n" + self.SW], clock=lambda: next(ticks))
+            _, lines = self.run_session(args, "")
+            self.assertIn({"session": "deadline_reached", "max_minutes": 5.0}, lines)
+
+    def test_diagnose_passes_a_bounded_settle_window(self):
+        args = w.build_parser().parse_args(["--root", "r", "diagnose", "--task", "W3", "--node", "n",
+                                            "--entry", "e"])
+        self.assertEqual(args.settle_seconds, 30.0)
+
+    def test_control_file_ignores_commands_from_an_earlier_session(self):
+        import threading
+        import time as _time
+        with tempfile.TemporaryDirectory() as root:
+            control = os.path.join(root, "control.txt")
+            with open(control, "w", encoding="utf-8") as handle:
+                handle.write("w3\nw3\n")  # stale lines
+            args = self.args(root, [self.BLANK + "\n" + self.SW], control_file=control)
+            stop = threading.Event()
+            lines = w._command_source(args, stop)
+            with open(control, "a", encoding="utf-8") as handle:
+                handle.write("pages\n")
+            got = lines.get(timeout=5)
+            stop.set()
+            self.assertEqual(got, "pages")
+
+    def test_w3_criteria_unchanged_for_new_worker_states(self):
+        for state in ("not_observed", "suspended", "listed_unresponsive", "unavailable"):
+            rep = report()
+            rep["checks"]["service_worker"] = {"status": "not_listed", "worker_state": state}
+            self.assertEqual(w.evaluate_diagnosis("W3", rep)[0], "FAIL")
+
+
 if __name__ == "__main__":
     unittest.main()

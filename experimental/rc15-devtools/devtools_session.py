@@ -125,6 +125,11 @@ def build_flags(extra_flags=(), dedicated_profile=None, headless=True):
             raise DevToolsUnavailable("unlisted_flag")
         if name == "--chromearg" and any(bad in text for bad in FORBIDDEN_CHROME_SWITCHES):
             raise DevToolsUnavailable("forbidden_chrome_switch")
+        # A non-switch value is a URL Chrome would open at launch (Puppeteer
+        # only adds about:blank when every arg is a switch). Diagnostics never
+        # navigate, so a launch URL is refused too.
+        if name == "--chromearg" and not str(flag).split("=", 1)[-1].startswith("--"):
+            raise DevToolsUnavailable("chrome_arg_not_a_switch")
     flags = list(BASE_FLAGS)
     if dedicated_profile is not None:
         profile = check_dedicated_profile(dedicated_profile)
@@ -157,6 +162,9 @@ class DevToolsSession:
         self.restarts = 0
         self.tools = frozenset()
         self.last_reason = None
+        # Set by devtools_diagnostics.observe_service_worker once this browser
+        # listed the extension worker; a new server/browser starts unknown.
+        self.worker_seen = False
 
     def _default_factory(self):
         return StdioClient(self._node, self._entry, self._timeout, self.flags)
@@ -177,6 +185,7 @@ class DevToolsSession:
         self._client = client
         self.state = "ready"
         self.last_reason = None
+        self.worker_seen = False
 
     @staticmethod
     def _discard(client):

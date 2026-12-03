@@ -178,3 +178,7 @@
 - **Kiro Web 真实 PoC**:`BLOCKED`,需要账户所有者授权和一次性私有测试仓库(运行手册 `experimental/kiro-poc/POC-RUNBOOK.md`)。没有创建任何仓库、issue、评论,也没有产生 credits 消耗。
 - **harness 原始版本**:`BLOCKED`,需要原始发行 ZIP。
 - **CI 实跑**:需要把分支推到会触发 Actions 的位置并查看结果。
+
+## 8. W3 阻塞修复(分支 `kiro/fix-devtools-session`)
+
+Codex 报告 W3 FAIL(`not_listed`)。查明两个 Agent Relay 自身缺陷:诊断只在启动浏览器的那一次 `list_pages` 采样一次;解析器不认识带标题的页面行。另有两项上游行为:`about:blank` 覆盖启动页设置,以及专用配置只能被一个浏览器独占。修复限于诊断层与验收工具,扩展和 Native Host 未改。根因、证据、恢复命令见 `rc15-devtools/W3-LIFECYCLE.md`。云端真实 Chrome 证据见 `rc15-devtools/results/w3-lifecycle-cloud-20261203.json`(**不是 Windows 证据**)。W3 仍需在 Windows 上用持久会话重跑。

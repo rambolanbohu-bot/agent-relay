@@ -98,7 +98,13 @@ INT_LIMITS = {"last_len": 10000000, "last_hash": 2 ** 32 - 1}
 SW_KEYS = {"runtime_id_present": bool, "native_api": bool}
 
 # --- parsers (measured upstream layout) -----------------------------------
-PAGE_RE = re.compile(r"^(\d+): (\S+)(?: \[selected\])?\s*$")
+# Upstream 1.15.0 McpResponse.formatPage: "<id>: <url>" for untitled pages,
+# "<id>: <title> (<url>)" for titled ones, then optional " [selected]",
+# " isolatedContext=<name>" and " webauthn=<label>". The title is page
+# content: it is parsed past and never returned.
+PAGE_LINE_RE = re.compile(r"^(\d+): (.+?)\s*$")
+PAGE_LABELS_RE = re.compile(r"(?: \[selected\]| isolatedContext=\S+| webauthn=\S+)+$")
+URL_TOKEN_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:\S*$")
 SW_RE = re.compile(r"^(sw-\d+): (\S+)\s*$")
 EXT_RE = re.compile(r'^id=(\S+) "(.*)" v(\S+) (Enabled|Disabled)\s*$')
 CONSOLE_RE = re.compile(r"^msgid=(\d+) \[([A-Za-z]+)\] (.*)$")
@@ -117,23 +123,47 @@ def _section_lines(text):
     return rows
 
 
+def _page_line(line):
+    """-> (id, url). Titles are skipped; anything that is not one of the
+    measured layouts is rejected, never guessed."""
+    m = PAGE_LINE_RE.match(line)
+    if not m:
+        raise ValueError("unparseable")
+    rest = PAGE_LABELS_RE.sub("", m.group(2))
+    if rest.endswith(")") and " (" in rest:
+        url = rest[rest.rfind(" (") + 2:-1]  # URLs never contain spaces
+    else:
+        url = rest
+    if not URL_TOKEN_RE.match(url):
+        raise ValueError("unparseable")
+    return int(m.group(1)), url
+
+
 def parse_pages(text):
-    """-> (pages [(id:int, url)], service_workers [(sw_id, url)])"""
+    """-> (pages [(id:int, url)], service_workers [(sw_id, url)]).
+    Extension pages (upstream "## Extension Pages") are included in pages;
+    origin_class() tells them apart from web and browser-internal pages."""
     sections = _section_lines(text)
     pages, workers = [], []
-    for line in sections.get("Pages", []):
-        m = PAGE_RE.match(line)
-        if not m:
-            raise ValueError("unparseable")
-        pages.append((int(m.group(1)), m.group(2)))
+    for line in sections.get("Pages", []) + sections.get("Extension Pages", []):
+        pages.append(_page_line(line))
     for line in sections.get("Extension Service Workers", []):
         m = SW_RE.match(line)
         if not m:
             raise ValueError("unparseable")
         workers.append((m.group(1), m.group(2)))
-    if "Pages" not in sections:
+    if "Pages" not in sections and "Extension Pages" not in sections:
         raise ValueError("unparseable")
     return pages, workers
+
+
+# Kind of each listed target, so evidence never mixes them up.
+PAGE_KIND = {"browser_internal": "browser_internal", "extension_own": "extension_page",
+             "extension_other": "extension_page"}
+
+
+def page_kind(origin):
+    return PAGE_KIND.get(origin, "web_page")
 
 
 def parse_extensions(text):
@@ -219,11 +249,29 @@ def _guard(fn):
 
 
 # --- checks ----------------------------------------------------------------
+# list_pages is the call that makes upstream launch Chrome, so its tool
+# errors are launch failures. Only a fixed reason leaves this module; the
+# upstream text (it contains the profile path) is never copied.
+LAUNCH_ERRORS = (("already running", "profile_in_use"),
+                 ("target closed", "browser_launch_failed"),
+                 ("failed to launch", "browser_launch_failed"),
+                 ("could not find", "browser_not_found"))
+
+
+def classify_tool_error(text):
+    low = (text or "").lower()
+    for needle, reason in LAUNCH_ERRORS:
+        if needle in low:
+            return reason
+    return "browser_tool_error"
+
+
 def _snapshot(session):
-    """One list_pages call parsed to (pages, workers). Raises like a check."""
+    """One list_pages call parsed to (pages, workers). Raises like a check:
+    a tool error is DevToolsUnavailable(<fixed reason>), not 'unparseable'."""
     result = session.call("list_pages")
     if result["is_error"]:
-        raise ValueError("tool_error")
+        raise DevToolsUnavailable(classify_tool_error(result["text"]))
     return parse_pages(result["text"])
 
 
@@ -236,7 +284,15 @@ def check_pages(session, own_extension_id, snapshot=None):
         counts[cls] = counts.get(cls, 0) + 1
     own_workers = [w for w, url in workers
                    if origin_class(url, own_extension_id) == "extension_own"]
+    kinds = {"browser_internal": 0, "web_page": 0, "extension_page": 0}
+    for cls, n in counts.items():
+        kinds[page_kind(cls)] += n
     return {"status": "pass", "page_count": len(pages), "origin_classes": counts,
+            "page_kinds": kinds,
+            "service_workers": {"own": len(own_workers), "other": len(workers) - len(own_workers)},
+            # Only browser-internal pages (e.g. the about:blank upstream opens
+            # at launch) means no test site tab is open in this browser.
+            "only_internal_pages": kinds["web_page"] == 0 and kinds["extension_page"] == 0,
             # Mirrors the adapter's ambiguous_site_tabs rule: more than one
             # tab per site means the relay needs an explicit binding.
             "ambiguous_chatgpt_tabs": counts.get("chatgpt", 0) > 1,
@@ -272,9 +328,10 @@ def check_service_worker(session, own_extension_id, snapshot=None):
     own = [w for w, url in workers
            if origin_class(url, own_extension_id) == "extension_own"]
     if not own:
-        return {"status": "not_listed"}
+        # One sample cannot tell "not started" from "asleep" or "failed".
+        return {"status": "not_listed", "worker_state": "not_observed"}
     page_id = pages[0][0] if pages else None
-    out = {"status": "pass", "worker_listed": True}
+    out = {"status": "pass", "worker_listed": True, "worker_state": "listed_unresponsive"}
     # Upstream only accepts sw-N ids it has just listed (measured).
     if page_id is not None:
         script = session.call_fixed_script(FIXED_SCRIPTS["sw_runtime_state"],
@@ -283,6 +340,8 @@ def check_service_worker(session, own_extension_id, snapshot=None):
             out["runtime_state"] = "unreadable"
         else:
             out["runtime_state"] = parse_script_result(script["text"], SW_KEYS)
+            if out["runtime_state"]["runtime_id_present"]:
+                out["worker_state"] = "active"
         console = session.call("list_console_messages",
                                {"pageId": page_id, "serviceWorkerId": own[0]})
         if console["is_error"]:
@@ -422,6 +481,72 @@ def watch_service_worker(session, own_extension_id, samples=5, interval=1.0, sle
             "last_host_signal": signals[-1] if signals else "worker_never_listed"}
 
 
+MAX_SETTLE_SECONDS = 120
+WORKER_STATES = ("active", "listed_unresponsive", "suspended", "not_observed", "unavailable")
+
+
+def observe_service_worker(session, own_extension_id, window_seconds, interval=1.0,
+                           sleep=time.sleep, clock=time.monotonic):
+    """Bounded readiness wait plus worker-state observation in ONE session.
+
+    The first list_pages of a session is the call that launches Chrome, so a
+    single sample taken then races the extension start (measured: cloud
+    Chrome 151 missed the worker on the first call of a fresh profile). This
+    polls until the own worker is listed or ``window_seconds`` (capped) ran
+    out, then reports exactly one state:
+
+      active              listed and the fixed runtime script answered
+      listed_unresponsive listed, but the runtime script could not run
+      suspended           listed earlier by THIS browser session, not listed now (MV3 sleep)
+      not_observed        never listed in the window (not started, asleep or failed:
+                          this layer cannot tell which, so it does not guess)
+      unavailable         the MCP server / browser could not be queried
+
+    Returns (summary, last_snapshot_or_None). Never raises."""
+    window = max(0.0, min(float(window_seconds), MAX_SETTLE_SECONDS))
+    interval = max(0.25, float(interval))
+    start = clock()
+    polls, first_seen, snapshot, listed = 0, None, None, False
+    ever_listed = bool(getattr(session, "worker_seen", False))
+    reason = None
+    while True:
+        polls += 1
+        try:
+            snapshot = _snapshot(session)
+            reason = None
+        except DevToolsUnavailable as error:
+            snapshot, reason = None, error.reason
+        except ValueError:
+            snapshot, reason = None, "unparseable"
+        if snapshot is not None:
+            listed = any(origin_class(url, own_extension_id) == "extension_own"
+                         for _, url in snapshot[1])
+            if listed and first_seen is None:
+                first_seen = round(clock() - start, 1)
+                ever_listed = True
+                try:
+                    session.worker_seen = True  # reset by the session when it spawns a new browser
+                except AttributeError:
+                    pass
+        if (listed and snapshot is not None) or clock() - start + interval > window \
+                or reason in ("profile_in_use", "circuit_open"):
+            break
+        sleep(interval)
+    summary = {"status": "pass", "window_seconds": window, "polls": polls,
+               "waited_seconds": round(clock() - start, 1),
+               "first_listed_after_seconds": first_seen}
+    if snapshot is None:
+        summary.update(status="unavailable", worker_state="unavailable",
+                       reason=reason or "no_snapshot")
+        return summary, None
+    if listed:
+        state = check_service_worker(session, own_extension_id, snapshot)
+        summary["worker_state"] = state.get("worker_state", "listed_unresponsive")
+    else:
+        summary["worker_state"] = "suspended" if ever_listed else "not_observed"
+    return summary, snapshot
+
+
 def soak(session, own_extension_id, samples, interval, sleep=time.sleep, max_consecutive_failures=3):
     """Long unattended observation with safe degradation. Each round calls
     only read-only checks. After ``max_consecutive_failures`` rounds in which
@@ -448,18 +573,29 @@ def soak(session, own_extension_id, samples, interval, sleep=time.sleep, max_con
             "worst_consecutive_failures": worst, "relay_affected": False, "authority": "none"}
 
 
-def collect(session, own_extension_id, environment, sites=("chatgpt", "muse")):
-    """Run all read-only checks. Never raises DevToolsUnavailable."""
+def collect(session, own_extension_id, environment, sites=("chatgpt", "muse"),
+            settle_seconds=0, sleep=time.sleep, clock=time.monotonic):
+    """Run all read-only checks. Never raises DevToolsUnavailable.
+
+    ``settle_seconds`` > 0 first runs the bounded worker observation
+    (observe_service_worker) and uses its last snapshot, so a browser that
+    the first call just launched is not judged before it finished starting."""
     if environment not in ENVIRONMENTS:
         raise ValueError("environment must be one of " + ", ".join(sorted(ENVIRONMENTS)))
     report = {"schema": SCHEMA, "scope": "observe_only", "authority": "none",
               "environment": environment, "checks": {}}
     # One page snapshot feeds every check so they cannot disagree about
     # whether the service worker was listed (it can appear late).
-    try:
-        snapshot = _snapshot(session)
-    except (DevToolsUnavailable, ValueError):
-        snapshot = None
+    snapshot = None
+    if settle_seconds:
+        readiness, snapshot = observe_service_worker(
+            session, own_extension_id, settle_seconds, sleep=sleep, clock=clock)
+        report["checks"]["readiness"] = readiness
+    else:
+        try:
+            snapshot = _snapshot(session)
+        except (DevToolsUnavailable, ValueError):
+            snapshot = None
     pages = check_pages(session, own_extension_id, snapshot) if snapshot else \
         check_pages(session, own_extension_id)
     report["checks"]["pages"] = pages
@@ -467,6 +603,10 @@ def collect(session, own_extension_id, environment, sites=("chatgpt", "muse")):
     report["checks"]["service_worker"] = check_service_worker(
         session, own_extension_id, snapshot) if snapshot else \
         check_service_worker(session, own_extension_id)
+    readiness = report["checks"].get("readiness")
+    if readiness and report["checks"]["service_worker"].get("status") == "not_listed":
+        # The window saw more than this one sample did (e.g. listed then asleep).
+        report["checks"]["service_worker"]["worker_state"] = readiness["worker_state"]
     if snapshot:
         for page_id, url in snapshot[0]:
             site = origin_class(url, own_extension_id)

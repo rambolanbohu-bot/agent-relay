@@ -43,3 +43,7 @@ py -3 tests\check_package.py --dir build\cand2-dist --zip candidate\rc15\rc15-ca
 ## 不做的事
 
 不在冻结期构建;不改 `main`;不合并、不发布、不部署;不重新生成或伪造 RC14 历史发行证据;不把候选 2 描述为发布版。
+
+## 待决定:扩展重连上限不生效(W3 排查中发现,未修改)
+
+`transport/extension/background.js` 的 `connectHost()` 在 `connectNative()` 同步返回后就把 `reconnects` 置 0,断开却是异步的,所以 `MAX_RECONNECTS=5` 不会生效。Native Host 不可用时,扩展每约 1 秒重连一次,不会停止(云端实测 124 次,见 `rc15-devtools/results/w3-lifecycle-cloud-20261203.json`)。这属于包内组件,需要单独批准后才能修改;修改后候选 2 必须重跑 W4、W8、W12。W3 诊断修复(`rc15-devtools/*`、`windows-handoff/*`)不在包内,不需要重新打包。
