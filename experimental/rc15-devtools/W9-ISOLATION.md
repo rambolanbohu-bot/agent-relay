@@ -71,7 +71,7 @@ Chrome 可执行文件(`verify_chrome`):文件名必须是 `chrome.exe`/`chrome`
 | Linux 真实 Chrome(云端无头 Chrome for Testing 151 + MCP 1.15.0) | 8 项真实测试:结束/强杀 MCP 后浏览器身份不变、标签页保留、MCP 重启不产生第二个浏览器;错误身份、端口被他人占用、0.0.0.0 监听、旧端口文件、外来 Chrome(且 `stop` 不杀它)、符号链接、伪造日常路径、任意端点全部拒绝 | `test_real_browser_lifecycle.py` |
 | Linux 真实 Chrome,完整 W9 流程演练 | 通过真实 harness 命令:`browser-smoke` PASS;四个快照 PID/创建时间/会话摘要一致;MCP 停止期间 `mcp_clients=0`、账本 4→8→12;MCP 重启后 `mcp_clients=1`、`browser_processes=1`、两个测试标签页保留、账本仍为 12;门禁只因"不是 Windows"FAIL | `windows-handoff/w9_cloud_rehearsal.py`、`results/w9-controlled-browser-cloud-20261203.json` |
 | CI(windows-latest 与 ubuntu-latest,真实 Chrome 稳定版) | `test_real_browser_lifecycle.py`,包括 Windows 上的 `mklink /J` 联接点与 PowerShell 事实来源 | `.github/workflows/ci.yml` 的 `controlled-browser` 作业 |
-| Windows 真机 | W2 `browser-smoke`、W9 十二步流程 | **待 Codex**(CODEX-HANDOFF-2.md) |
+| Windows 真机 | W2 `browser-smoke`、W9 十二步流程 | **待 Codex**(CODEX-HANDOFF-3.md,Candidate 3) |
 
 ## 5. 历史:为什么旧架构做不到(保留原测量)
 

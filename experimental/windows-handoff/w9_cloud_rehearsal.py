@@ -18,7 +18,7 @@ NODE, ENTRY, CHROME = (os.environ[k] for k in ("RC15_REAL_NODE", "RC15_REAL_ENTR
 SANDBOX = ["--no-sandbox"] if "--no-sandbox" in sys.argv else []
 env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
 sys.path.insert(0, os.path.dirname(H)); import w_harness as w
-w.set_context("2", None); w.new_batch(ROOT)
+w.set_context(w.CURRENT_CANDIDATE, None); w.new_batch(ROOT)
 subprocess.run([sys.executable, REPO + "/experimental/rc15-devtools/devtools_profile.py", PROF], check=True,
                capture_output=True)
 out = {}
@@ -113,7 +113,7 @@ failures = [name for name, ok in (
     ("ledger", [r["ledger"]["ledger_records"] for r in snaps] == [4, 8, 12, 12]),
     ("killed_one", out["kill"][1].get("killed") == 1),
     ("second_start_refused", out["second_start_refused"][1].get("reason") == "browser_already_running"),
-    ("needs_connect", "candidate_2_session_needs_connect" in out["session_without_connect"]),
+    ("needs_connect", "_session_needs_connect" in out["session_without_connect"]),
     ("browser_survives_quit", out["after_quit_status"].get("verified") is True
      and out["after_quit_status"].get("mcp_clients") == 0),
     ("stopped", out["stop"][1].get("stopped") is True and out["after_stop"].get("reason") == "no_browser_lease"),

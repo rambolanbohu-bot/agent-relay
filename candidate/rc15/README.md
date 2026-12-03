@@ -15,3 +15,12 @@
 - `DIFF-1-TO-2.txt`: file-by-file difference to candidate 1 (10 added, 0 removed, 20 changed).
 - `BUILD-INFO-2.json`: build commit and tree, merged fix branches, test and CI results, extension identity (1.0.3, `nativeMessaging`/`storage`/`tabs`), software versions.
 - Still HOLD: not a release, not Windows-accepted. Executors disabled, `poc_verified=false`. Acceptance task book: `experimental/windows-handoff/CODEX-HANDOFF-2.md`.
+
+## Candidate 3 (supersedes candidate 2 for acceptance; candidates 1 and 2 are kept unchanged)
+
+- `rc15-candidate-3-2ae459d.zip`: built twice from the fixed commit `2ae459dd64e0eb122ca5931075e8de10877a7522` (branch `kiro/rc15-candidate-3`); both builds were byte-identical.
+- `rc15-candidate-3-2ae459d.zip.sha256`: `3784b11b84f05dc7443caf371ed3c754357ad05c4ab1947bff5064eca511b915`.
+- `MANIFEST-3.json`: byte-for-byte copy of the MANIFEST.json inside the ZIP. `FILE-LIST-3.txt`: every file with SHA-256 and size.
+- `DIFF-2-TO-3.txt`: 5 changed files, nothing added or removed: `install.py`, `uninstall.py` (help text only), `tests/test_console_encoding.py`, `tests/test_health_read_only.py`, `tests/test_executor_supervision.py`. Extension 1.0.3 and the Native Host are byte-identical to candidate 2.
+- `BUILD-INFO-3.json`: build commit and tree, fixes, test and CI results, extension identity, connection name `com.agentrelay.host.rc15c`.
+- Still HOLD: not a release, not Windows-accepted. Executors disabled, `poc_verified=false`. Acceptance task book: `experimental/windows-handoff/CODEX-HANDOFF-3.md`.

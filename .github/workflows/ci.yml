@@ -181,3 +181,27 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: python w9_cloud_rehearsal.py ${{ matrix.sandbox }}
+
+  repeat-candidate-3-fixes:
+    # Candidate 3 fixes W13 (WinError 10054 traceback) and the D19 timing flakes in TEST code. Prove
+    # it by repetition under load, with nothing filtered: any failure or any traceback text fails.
+    # The positive control runs candidate 2's ORIGINAL test and must still show the reset, so a
+    # clean result cannot come from a detector that sees nothing on this runner.
+    name: repeat W13/D19 tests under load (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: positive control - candidate 2 test_console_encoding still shows the reset
+        run: python experimental/repeat_tests.py --rounds 40 --parallel 3 --from-zip candidate/rc15/rc15-candidate-2-b032ad3.zip --expect-bad test_console_encoding
+      - name: working tree - 30 rounds, 3 in parallel
+        run: python experimental/repeat_tests.py --rounds 30 --parallel 3 test_console_encoding test_health_read_only test_executor_supervision
+      - name: candidate 3 ZIP (what Codex runs) - 15 rounds, 3 in parallel
+        run: python experimental/repeat_tests.py --rounds 15 --parallel 3 --from-zip candidate/rc15/rc15-candidate-3-2ae459d.zip test_console_encoding test_health_read_only test_executor_supervision

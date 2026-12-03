@@ -1,7 +1,7 @@
 # RC15 Windows 真机验收任务书(可由 Codex 或其他有本地 Windows 权限的 Agent 直接执行)
 
-分支:`kiro/rc15-candidate-2`(Candidate 2)。执行者必须在报告里写下 `git rev-parse HEAD` 的结果,与 Kiro 报告里的"最新提交 SHA"逐字比对;不一致就停止。
-本任务书针对 **Candidate 2**,其中每项初始为 `NOT_RUN`。Candidate 1 的历史结果(W0、W2、W3、W10、W13 PASS;W1 FAIL)只作参考,**不能**记成 Candidate 2 的结果;可以复用环境配置、测试方法和基线证据。云端结果(模拟、云端 Linux 无头真实 Chrome)不能顶替这里的任何一项。
+分支:`kiro/rc15-candidate-3`(Candidate 3)。执行者必须在报告里写下 `git rev-parse HEAD` 的结果,与 Kiro 报告里的"固定验收工具提交"逐字比对;不一致就停止。
+本任务书针对 **Candidate 3**,其中每项初始为 `NOT_RUN`。Candidate 1、Candidate 2 的历史结果只作参考,**不能**记成 Candidate 3 的结果(Candidate 2:W0、W1、W2、W10 PASS,W13 FAIL,接力类任务因 Cloudflare 人工验证 BLOCKED);可以复用环境配置、测试方法和基线证据。云端结果(模拟、云端 Linux 无头真实 Chrome、GitHub Actions)不能顶替这里的任何一项。
 
 ## 0. 安全边界(违反任一条立即停止并报告)
 
@@ -11,7 +11,8 @@
 4. 出现 `UNCERTAIN`:停止,对照回执与聊天历史,**不得重发**同一 nonce。
 5. 不得运行 `run.py executors`、`executor-*` 或任何 Kiro/GitHub 任务。执行器默认禁用,本任务书不涉及。
 6. 不得修改任何源码、`MANIFEST.json`、扩展 `content.js`/`background.js` 来让测试通过。发现选择器漂移只记录。
-7. 不得把证据目录提交到 Git,不得上传到任何服务。专用配置目录 `$Root\profile` 经用户授权保留(Candidate 1 也用它),结束时不删除;只清理本次测试创建的资源(见 CODEX-HANDOFF-2 第 5 节)。
+7. 不得把证据目录提交到 Git,不得上传到任何服务。专用配置目录 `$Root\profile` 经用户授权保留(Candidate 1、2 也用它),结束时不删除;只清理本次测试创建的资源(见 CODEX-HANDOFF-3 第 5 节)。
+8. **Cloudflare 等人工验证是外部阻塞。** 页面出现真人验证时,由用户本人在受控浏览器窗口里手工完成。不得用脚本或工具点击验证码,不得修改浏览器指纹,不得伪装或隐藏自动化环境,不得反复刷新页面去"刷过"验证。验证无法完成时,依赖它的任务记 `BLOCKED` 并写明时间,不伪造轮次。
 
 ## 1. 环境准备
 
@@ -20,8 +21,8 @@
 ```powershell
 $Root = "$env:USERPROFILE\agent-relay-acceptance"
 New-Item -ItemType Directory -Force $Root | Out-Null
-git clone https://github.com/rambolanbohu-bot/agent-relay.git "$Root\repo2"
-Set-Location "$Root\repo2"
+git clone https://github.com/rambolanbohu-bot/agent-relay.git "$Root\repo3"
+Set-Location "$Root\repo3"
 git checkout kiro/rc15-candidate-2
 git rev-parse HEAD          # 记录,与报告里的 SHA 比对
 $env:PYTHONUTF8 = "1"
@@ -48,12 +49,12 @@ Test-Path $Entry            # 必须是 True
 启动参数由代码固定(`devtools_session.build_flags`、`connect_flags`),用下面命令打印并存档,不要手写:
 
 ```powershell
-Set-Location "$Root\repo2"
+Set-Location "$Root\repo3"
 py -3 -c "import sys; sys.path.insert(0,'experimental/rc15-devtools'); import devtools_session as s; print(s.build_flags()); print(s.connect_flags('<profile>'))"
 ```
 
 默认(临时隔离配置):`--isolated --headless --categoryExtensions --no-usage-statistics --no-performance-crux --redactNetworkHeaders`。
-连接模式(Candidate 2 的全部会话):`--autoConnect --userDataDir=<已核实的专用配置> --categoryExtensions --no-usage-statistics --no-performance-crux --redactNetworkHeaders`,只在受控浏览器通过身份核实后由代码生成。`--categoryExtensions` 打开 `list_extensions`;只读白名单之外的工具(点击、输入、导航、安装扩展、select_page、new_page 等)在代码里无法调用。
+连接模式(Candidate 3 的全部会话):`--autoConnect --userDataDir=<已核实的专用配置> --categoryExtensions --no-usage-statistics --no-performance-crux --redactNetworkHeaders`,只在受控浏览器通过身份核实后由代码生成。`--categoryExtensions` 打开 `list_extensions`;只读白名单之外的工具(点击、输入、导航、安装扩展、select_page、new_page 等)在代码里无法调用。
 
 **受控测试浏览器**(W9 方案 A):接力用的 Chrome 由 `browser-start` 启动,生命周期**独立于 MCP**。MCP 启动、断开、崩溃、被结束、重启,都不会关闭它;关闭它只能用 `browser-stop`(或在 W8e 中手工关闭窗口)。
 ```powershell
@@ -71,23 +72,23 @@ py -3 experimental\rc15-devtools\devtools_profile.py "$Root\profile"          # 
 # 先确认没有任何 Chrome 窗口在使用 $Root\profile,然后用受控浏览器打开它:
 py -3 experimental\windows-handoff\w_harness.py --root $Root browser-start --chrome $Chrome --profile "$Root\profile"
 # 在弹出的窗口里手工完成两件事:
-#   1) chrome://extensions → 开发者模式 → 移除 Candidate 1 的扩展($Root\cand-ext)→ 加载已解压的扩展 → "$Root\cand2-ext"(候选专用扩展,见"候选包安装",不是仓库里的 transport\extension)
+#   1) chrome://extensions → 开发者模式 → 移除已加载的旧候选扩展(Candidate 2 或 Candidate 1 的已解压扩展)→ 加载已解压的扩展 → "$Root\cand3-ext"(候选专用扩展,见"候选包安装",不是仓库里的 transport\extension)
 #   2) 登录 **测试账号** 的 chatgpt.com 与 muse.ai(各一个标签页)
 py -3 experimental\windows-handoff\w_harness.py --root $Root browser-stop --profile "$Root\profile"
 ```
 
 ### 身份核对:接力测试必须跑在已安装的 RC15 候选上(W6、W8、W9、W11、W12、W14 开始前必做)
 
-三个常见错误:在源码仓库目录里跑 `run.py`(`--skill-root .`);用 RC14 的目录(`%USERPROFILE%\agent-relay-skill`);安装后被改动。规则:**所有接力命令一律带 `--skill-root $Cand`,脚本路径一律从 `$Cand` 取**(`$Cand\orchestrator\run.py`、`$Cand\transport\adapter.py`),不得使用 `$Root\repo2` 下的同名文件。
+三个常见错误:在源码仓库目录里跑 `run.py`(`--skill-root .`);用 RC14 的目录(`%USERPROFILE%\agent-relay-skill`);安装后被改动。规则:**所有接力命令一律带 `--skill-root $Cand`,脚本路径一律从 `$Cand` 取**(`$Cand\orchestrator\run.py`、`$Cand\transport\adapter.py`),不得使用 `$Root\repo3` 下的同名文件。
 ```powershell
-py -3 experimental\windows-handoff\w_harness.py --root $Root ident --install-dir $Cand --ext-dir $Ext --zip "$Root\repo2\candidate\rc15\rc15-candidate-2-b032ad3.zip"
-reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\com.agentrelay.host.rc15b" /ve    # 必须指向 $Cand 下的 host 清单
+py -3 experimental\windows-handoff\w_harness.py --root $Root ident --install-dir $Cand --ext-dir $Ext --zip "$Root\repo3\candidate\rc15\rc15-candidate-3-2ae459d.zip"
+reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\com.agentrelay.host.rc15c" /ve    # 必须指向 $Cand 下的 host 清单
 reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\com.agentrelay.host" /ve         # RC14 的键:安装前后值必须相同(没有就记"不存在",前后一致即可)
 py -3 "$Cand\orchestrator\run.py" --skill-root $Cand executors                                  # executors_enabled 必须是 false
 ```
-`ident` 逐文件对比安装目录与候选 ZIP(忽略 `orchestrator\state`),并检查安装记录的连接名是 `com.agentrelay.host.rc15b`、目录不是 RC14 默认目录、没有 `.git`/`experimental`;还检查安装目录和 Chrome 实际加载的 `$Ext` 里的扩展:版本 `1.0.3`,权限恰好是 `nativeMessaging`、`storage`、`tabs`,站点权限只有 chatgpt.com 与 muse.ai,`$Ext\manifest.json` 与候选 ZIP 中的逐字节一致。**FAIL 则所有接力类任务记 `BLOCKED`。** 每个接力类任务的 `note` 里写上 `ident` 通过的时间。
+`ident` 逐文件对比安装目录与候选 ZIP(忽略 `orchestrator\state`),并检查安装记录的连接名是 `com.agentrelay.host.rc15c`、目录不是 RC14 默认目录、没有 `.git`/`experimental`;还检查安装目录和 Chrome 实际加载的 `$Ext` 里的扩展:版本 `1.0.3`,权限恰好是 `nativeMessaging`、`storage`、`tabs`,站点权限只有 chatgpt.com 与 muse.ai,`$Ext\manifest.json` 与候选 ZIP 中的逐字节一致。**FAIL 则所有接力类任务记 `BLOCKED`。** 每个接力类任务的 `note` 里写上 `ident` 通过的时间。
 
-证据目录由脚本创建:`$Batch\W<n>\`(`$Root\evidence\c2\<批次>\W<n>\`,批次由 W0 创建),内含 `result.json`(最新一次)、每次尝试的 `attempt-*.json` 和 `evidence-*.json`(脱敏诊断)。
+证据目录由脚本创建:`$Batch\W<n>\`(`$Root\evidence\c3\<批次>\W<n>\`,批次由 W0 创建),内含 `result.json`(最新一次)、每次尝试的 `attempt-*.json` 和 `evidence-*.json`(脱敏诊断)。
 统一入口:`py -3 experimental\windows-handoff\w_harness.py --root $Root <命令>`。该脚本在非 Windows 上拒绝写入 Windows 结果。
 
 ## 2. 任务
@@ -100,26 +101,26 @@ py -3 "$Cand\orchestrator\run.py" --skill-root $Cand executors                  
 py -3 experimental\windows-handoff\w_harness.py --root $Root env
 $Batch = (py -3 experimental\windows-handoff\w_harness.py --root $Root batch | ConvertFrom-Json).dir
 ```
-`env` 新建一个 Candidate 2 验收批次 `$Root\evidence\c2\c2-<UTC 时间>\`,并把候选身份(ZIP 名、SHA-256 `3ff3a452…fadb83`、构建提交 `b032ad3…`)写进 `batch.json`。之后的所有命令都写入、读取这个批次(`evidence\c2\CURRENT` 指向它),跨日期、隔天恢复都不变;要显式指定时加 `--batch c2-…`。新开 PowerShell 窗口后,要用上面第二行重新取得 `$Batch`。Candidate 1 的历史证据在 `$Root\evidence\<日期>\`,不会被读写。W0 重跑:`py -3 … --root $Root --batch <同一批次> env`。
-**批次绑定修复(提交 `b81b266` 之后):** 修复前,除 `env` 以外的命令虽然写进了 `CURRENT` 指向的目录,记录里的 `batch` 却是空值。现在每个进程第一次解析出的批次都会写进它的每条记录;同一进程不会因为别处运行了 `env` 而换批次。修复前写下的记录原样保留,`verdict` 把它们标为 `UNBOUND_BATCH_RERUN`(不算 PASS)。处理方法:在**同一批次**里重跑这些任务(例如 `c2-20261203T102710Z` 中的 W1、W2、W10、W13),新结果成为 `result.json`,旧尝试文件不删除。
+`env` 新建一个 Candidate 3 验收批次 `$Root\evidence\c3\c3-<UTC 时间>\`,并把候选身份(ZIP 名、SHA-256 `3784b11b…b915`、构建提交 `2ae459d…`)写进 `batch.json`。之后的所有命令都写入、读取这个批次(`evidence\c3\CURRENT` 指向它),跨日期、隔天恢复都不变;要显式指定时加 `--batch c3-…`。每个命令进程第一次解析出的批次会写进它的每条记录,同一进程不会因为别处运行了 `env` 而换批次。新开 PowerShell 窗口后,要用上面第二行重新取得 `$Batch`。W0 重跑:`py -3 … --root $Root --batch <同一批次> env`。
+历史证据只读:Candidate 1 在 `$Root\evidence\<日期>\`,Candidate 2 在 `$Root\evidence\c2\`(批次 `c2-20261203T102710Z`)。harness 不再向它们写入任何内容;需要复核时用 `--candidate 2 verdict`(修复前未绑定批次的记录显示为 `UNBOUND_BATCH_RERUN`)。
 
-PASS:平台 win32;工作树干净(`git_dirty=false`);本地提交 SHA 可核实;`candidate2_zip_sha256_ok`、`candidate1_zip_unchanged`、`build_commit_in_history`、`package_unchanged_since_build` 全部为 `true`。
+PASS:平台 win32;工作树干净(`git_dirty=false`);本地提交 SHA 可核实;`candidate3_zip_sha256_ok`、`candidate2_zip_unchanged`、`candidate1_zip_unchanged`、`build_commit_in_history`、`package_unchanged_since_build` 全部为 `true`。
 
 ### W1 复现 RC14 基线与 RC15 核心测试
 ```powershell
 py -3 experimental\windows-handoff\w_harness.py --root $Root w1 --dist
 ```
-预期:核心套件在源码仓库和在 `build_dist` 生成的干净发行目录里都 `failures=0 errors=0`。参考值见 CODEX-HANDOFF-2 第 0 节(Windows CI 单进程、Python 3.12.10、带值为空的 Git 配置时也为零失败)。Candidate 1 的 W1 FAIL 根因已修复(`experimental/P0C-W1-STATUS.md`),Windows 环境不需要改。
+预期:核心套件在源码仓库和在 `build_dist` 生成的干净发行目录里都 `failures=0 errors=0`。参考值见 CODEX-HANDOFF-3 第 0 节(Windows CI 单进程、带值为空的 Git 配置时也为零失败;核心测试 426 项,比 Candidate 2 多 1 项 `--help` 回归测试)。
 PASS:两次都零失败零错误。FAIL:任何失败;记录失败测试名,**不要改测试**。Windows 专有失败(如路径、换行、BAT)是重要发现,原样记录。
-失败时(P0-C):`result.json` 的 `core_failing_tests` / `dist_failing_tests` 记录失败测试的编号,完整输出保存在同目录的 `w1-core-output.txt` / `w1-dist-output.txt`。把这三个文件和每个失败测试的单独复现结果一起交回(单独复现的输出是未脱敏的原始文本,只写在 `$Root\c2\`,交回前先把用户名路径替换掉):
+失败时(P0-C):`result.json` 的 `core_failing_tests` / `dist_failing_tests` 记录失败测试的编号,完整输出保存在同目录的 `w1-core-output.txt` / `w1-dist-output.txt`。把这三个文件和每个失败测试的单独复现结果一起交回(单独复现的输出是未脱敏的原始文本,只写在 `$Root\c3\`,交回前先把用户名路径替换掉):
 ```powershell
-Set-Location "$Root\repo2"
-py -3 -m unittest -v <失败测试编号,例如 tests.test_install.TestX.test_y> 2>&1 | Tee-Object "$Root\c2\w1-repro-src.txt"
-Set-Location (Get-ChildItem "$Root\c2\dist-c2-*" | Select-Object -Last 1).FullName
-py -3 -m unittest -v <同一编号> 2>&1 | Tee-Object "$Root\c2\w1-repro-dist.txt"
+Set-Location "$Root\repo3"
+py -3 -m unittest -v <失败测试编号,例如 tests.test_install.TestX.test_y> 2>&1 | Tee-Object "$Root\c3\w1-repro-src.txt"
+Set-Location (Get-ChildItem "$Root\c3\dist-c3-*" | Select-Object -Last 1).FullName
+py -3 -m unittest -v <同一编号> 2>&1 | Tee-Object "$Root\c3\w1-repro-dist.txt"
 ```
-旧的 W1 失败如果没有这些文件:`$Root\repo2\tests\test-output-rc4.txt`(源码运行)和 `$Root\c2\dist-<批次>\tests\test-output-rc4.txt`(发行目录运行)是 `run_tests.py` 自己写的原始日志,用 `Select-String -Path <文件> -Pattern '^(FAIL|ERROR):'` 取出测试名。
-恢复:删除 `$Root\c2\dist-<批次>` 后重跑。
+旧的 W1 失败如果没有这些文件:`$Root\repo3\tests\test-output-rc4.txt`(源码运行)和 `$Root\c3\dist-<批次>\tests\test-output-rc4.txt`(发行目录运行)是 `run_tests.py` 自己写的原始日志,用 `Select-String -Path <文件> -Pattern '^(FAIL|ERROR):'` 取出测试名。
+恢复:删除 `$Root\c3\dist-<批次>` 后重跑。
 
 ### W2 上游 MCP 启动、清理、探针,受控浏览器冒烟
 只统计**本次测试创建的**进程:Chrome 命令行里带临时配置 `puppeteer_dev_chrome_profile-`(探针、诊断用的隔离配置)、带受控浏览器的会话标记 `--agent-relay-session=`,或带专用配置 `$Root\profile`;node 进程命令行里带 `chrome-devtools-mcp`。日常 Chrome 不带这些,不会被统计或结束。
@@ -130,7 +131,7 @@ function Test-Owned { Get-CimInstance Win32_Process | Where-Object {
 (Test-Owned | Measure-Object).Count            # 开始前:必须是 0(此时没有会话、没有受控浏览器在运行)
 py -3 experimental\rc15-devtools\devtools_probe.py --node $Node --entry $Entry
 py -3 experimental\rc15-devtools\devtools_diagnose.py --node $Node --entry $Entry --extension-id jeelmedmciafjnfdpnjgbgipplcddhka --environment windows_real_chrome
-# 受控浏览器冒烟:在 $Root\c2\ 下临时新建一次性配置(不碰 $Root\profile),无头启动 → MCP 连接 → 强制结束 MCP →
+# 受控浏览器冒烟:在 $Root\c3\ 下临时新建一次性配置(不碰 $Root\profile),无头启动 → MCP 连接 → 强制结束 MCP →
 # 核实同一浏览器 → MCP 重新连接 → 正常退出 MCP → 浏览器仍在 → browser-stop → 删除这个临时配置
 py -3 experimental\windows-handoff\w_harness.py --root $Root browser-smoke --chrome $Chrome --node $Node --entry $Entry
 Start-Sleep 5
@@ -142,64 +143,64 @@ PASS:以上全部成立,且每条命令都在 120 秒内结束。FAIL:探针非 
 记录:`record --task W2 --status ...`。
 
 ### W3 扩展与 Service Worker(受控浏览器,专用配置,持久会话)
-W3–W14 的所有真实浏览器观察都在**受控浏览器**里做,MCP 只以连接模式(`session --connect`)接入(根因与证据:`experimental/rc15-devtools/W3-LIFECYCLE.md`、`W9-ISOLATION.md`)。Candidate 2 的 harness 拒绝不带 `--connect` 的会话(`candidate_2_session_needs_connect`),也拒绝 `diagnose`、`soak`、`w6-run`(它们会自己启动 Chrome)。
+W3–W14 的所有真实浏览器观察都在**受控浏览器**里做,MCP 只以连接模式(`session --connect`)接入(根因与证据:`experimental/rc15-devtools/W3-LIFECYCLE.md`、`W9-ISOLATION.md`)。harness 拒绝不带 `--connect` 的会话(`candidate_3_session_needs_connect`),也拒绝 `diagnose`、`soak`、`w6-run`(它们会自己启动 Chrome)。
 ```powershell
 # 先只关闭使用 "$Root\profile" 的 Chrome 窗口(若有),然后启动受控浏览器(有窗口)
 py -3 experimental\windows-handoff\w_harness.py --root $Root browser-start --chrome $Chrome --profile "$Root\profile"
-New-Item -ItemType File -Force "$Root\c2\s1.txt" | Out-Null
-py -3 experimental\windows-handoff\w_harness.py --root $Root session --connect --node $Node --entry $Entry --profile "$Root\profile" --control-file "$Root\c2\s1.txt"
+New-Item -ItemType File -Force "$Root\c3\s1.txt" | Out-Null
+py -3 experimental\windows-handoff\w_harness.py --root $Root session --connect --node $Node --entry $Entry --profile "$Root\profile" --control-file "$Root\c3\s1.txt"
 # 另一个 PowerShell 窗口(等第一个窗口输出 "session": "ready" 之后):
-Add-Content "$Root\c2\s1.txt" "pages"
-Add-Content "$Root\c2\s1.txt" "w3"
+Add-Content "$Root\c3\s1.txt" "pages"
+Add-Content "$Root\c3\s1.txt" "w3"
 ```
 PASS:`extension=pass`,`service_worker=pass` 且 `worker_listed=true`(判定没有改)。
 未列出时:在**受控浏览器窗口**打开 `chrome://extensions`,重新加载 "Agent Relay Browser Adapter"(触发 `onInstalled`,Worker 随之启动),然后再输入 `w3`;同一浏览器内最多 3 次。3 次都未列出才 FAIL(`not_listed`,并记下 `worker_state`)。刷新聊天页**不会**唤醒 Worker:`content.js` 只在一条回复完成时才给它发消息。
 `browser-start` 报告 `browser_exited_at_start(profile_in_use?)`:还有别的 Chrome 窗口在使用测试配置,只关闭它,再运行一次 `browser-start`,不要循环重试。会话报告 `browser_identity_unverified:<原因>`:受控浏览器没有运行或无法核实,先 `browser-status --label check` 看原因,必要时 `browser-stop` 后重新 `browser-start`。
 
-### W4 Native Host 信号与重连熔断(候选包,连接名 `com.agentrelay.host.rc15b`)
-候选包的解压目录记作 `$Src`,安装目录 `$Cand`,候选专用扩展目录 `$Root\cand2-ext`(见 CODEX-HANDOFF-2 的"候选包安装")。顺序固定:先**未注册**(4a 与熔断检查),再**注册**(4b 与真实通信)。
+### W4 Native Host 信号与重连熔断(候选包,连接名 `com.agentrelay.host.rc15c`)
+候选包的解压目录记作 `$Src`,安装目录 `$Cand`,候选专用扩展目录 `$Root\cand3-ext`(见 CODEX-HANDOFF-3 的"候选包安装")。顺序固定:先**未注册**(4a 与熔断检查),再**注册**(4b 与真实通信)。
 
-Candidate 2 的扩展(1.0.3)只有在 host **真的发来一条消息**之后,才记录 "native host connected"。打开端口不算连上。重连最多 5 次(退避 1/2/4/8/16 秒),然后熔断,不再重试。熔断状态保存在 `chrome.storage.session`:Service Worker 重启后仍然保留;只有重新加载扩展或重启浏览器才会解除。下面每个 `c2` 检查都在会话里读取扩展自己保存的计数(只读,只有数字),结果写入 `W4\c2-<检查>-*.json`。S1 与 S2 之间**重启受控浏览器**(`browser-stop` → 安装 → `browser-start`),所以 S2 看到的是新浏览器、新的 Worker 控制台。
+Candidate 3 的扩展(1.0.3,与 Candidate 2 逐字节相同)只有在 host **真的发来一条消息**之后,才记录 "native host connected"。打开端口不算连上。重连最多 5 次(退避 1/2/4/8/16 秒),然后熔断,不再重试。熔断状态保存在 `chrome.storage.session`:Service Worker 重启后仍然保留;只有重新加载扩展或重启浏览器才会解除。下面每个 `c2` 检查(名称沿用 Candidate 2 引入时的叫法)都在会话里读取扩展自己保存的计数(只读,只有数字),结果写入 `W4\c2-<检查>-*.json`。S1 与 S2 之间**重启受控浏览器**(`browser-stop` → 安装 → `browser-start`),所以 S2 看到的是新浏览器、新的 Worker 控制台。
 
 ```powershell
-# 4a 未注册(仍在 W3 的会话 S1 中;扩展已按 cand2-ext 加载,还没运行 install.py)
-Add-Content "$Root\c2\s1.txt" "w4 native_host_not_registered"
+# 4a 未注册(仍在 W3 的会话 S1 中;扩展已按 cand3-ext 加载,还没运行 install.py)
+Add-Content "$Root\c3\s1.txt" "w4 native_host_not_registered"
 # C2-1 熔断:S1 启动至少 40 秒后
-Add-Content "$Root\c2\s1.txt" "c2 breaker_open"
+Add-Content "$Root\c3\s1.txt" "c2 breaker_open"
 # C2-2 不再重连:再等至少 120 秒,什么都不动
-Add-Content "$Root\c2\s1.txt" "c2 still_quiet"
+Add-Content "$Root\c3\s1.txt" "c2 still_quiet"
 # C2-3 Worker 重启后熔断仍在:在受控浏览器窗口打开 chrome://serviceworker-internals,找到 chrome-extension://jeelmedmciafjnfdpnjgbgipplcddhka/,
 #      先按 Stop,确认状态变成 STOPPED,再按 Start(不要重新加载扩展)
-Add-Content "$Root\c2\s1.txt" "c2 breaker_kept"
+Add-Content "$Root\c3\s1.txt" "c2 breaker_kept"
 # C2-4 重新加载解除熔断:在受控浏览器窗口 chrome://extensions 里对 "Agent Relay Browser Adapter" 按重新加载,20 秒内运行
-Add-Content "$Root\c2\s1.txt" "c2 breaker_reset"
-Add-Content "$Root\c2\s1.txt" "quit"
+Add-Content "$Root\c3\s1.txt" "c2 breaker_reset"
+Add-Content "$Root\c3\s1.txt" "quit"
 # 结束 S1 只结束 MCP;浏览器要单独关闭(安装后的扩展需要一个新浏览器才会重新连接 Native Host)
 py -3 experimental\windows-handoff\w_harness.py --root $Root browser-stop --profile "$Root\profile"
-# 4b 注册:在 $Src 里安装(并存,不覆盖 RC14 和 Candidate 1)
+# 4b 注册:在 $Src 里安装(并存,不覆盖 RC14、Candidate 1 和 Candidate 2)
 Set-Location $Src
-py -3 install.py --dest $Cand --host-name com.agentrelay.host.rc15b      # 记下一次性 PIN,只写入 $Root\c2\pin.txt(Candidate 2 专用;不提交、不上传,不覆盖 Candidate 1 的 $Root\pin.txt)
-Set-Location "$Root\repo2"
+py -3 install.py --dest $Cand --host-name com.agentrelay.host.rc15c      # 记下一次性 PIN,只写入 $Root\c3\pin.txt(Candidate 3 专用;不提交、不上传,不覆盖 Candidate 1 的 $Root\pin.txt 和 Candidate 2 的 $Root\c2\pin.txt)
+Set-Location "$Root\repo3"
 # 新的受控浏览器 + 新会话 S2(控制台日志从零开始);W5 至 W14 都用这个浏览器和 S2
 py -3 experimental\windows-handoff\w_harness.py --root $Root browser-start --chrome $Chrome --profile "$Root\profile"
-New-Item -ItemType File -Force "$Root\c2\s2.txt" | Out-Null
-py -3 experimental\windows-handoff\w_harness.py --root $Root session --connect --node $Node --entry $Entry --profile "$Root\profile" --skill-root $Cand --max-minutes 480 --control-file "$Root\c2\s2.txt"
+New-Item -ItemType File -Force "$Root\c3\s2.txt" | Out-Null
+py -3 experimental\windows-handoff\w_harness.py --root $Root session --connect --node $Node --entry $Entry --profile "$Root\profile" --skill-root $Cand --max-minutes 480 --control-file "$Root\c3\s2.txt"
 # 等 S2 输出 "session": "ready"。在另一个窗口建立真实通信(只读:不发送、不重发、不改变任何消息状态):
 py -3 "$Cand\transport\adapter.py" --skill-root $Cand health --site chatgpt
-Add-Content "$Root\c2\s2.txt" "w4 native_host_connected"
+Add-Content "$Root\c3\s2.txt" "w4 native_host_connected"
 # C2-5 真实通信确认:host 发来过消息,计数为 0,熔断未打开
-Add-Content "$Root\c2\s2.txt" "c2 link_confirmed"
+Add-Content "$Root\c3\s2.txt" "c2 link_confirmed"
 # W4 最终判定(读取当天全部 c2 结果)
 py -3 experimental\windows-handoff\w_harness.py --root $Root w4-gate
 ```
 `health` 在 `adapter.py` 里只写一条 `health` 命令和一条 `adapter_op` 记录;扩展的 `doHealth` 只读取页面。回归测试 `tests/test_health_read_only.py` 证明它不会发送、重发或改变 UNCERTAIN 状态。`health` 需要受控浏览器里有一个 chatgpt.com 标签页,没有就返回失败,这是正常的:先打开并登录测试账号再运行。
 PASS:4a、4b 的期望都成立,4b 重连次数 ≤ 1,并且 `w4-gate` 输出 `"W4": "PASS"`(五个 `c2` 检查当天在 Windows 上都 PASS)。某个 `c2` 失败时,输出里有 `when`,说明它应在什么条件下运行;按说明重做该项,最多 3 次。
-恢复:`py -3 "$Cand\uninstall.py" --dest $Cand`(只删 Candidate 2 自己的注册表项和文件,RC14 与 Candidate 1 不受影响)。
+恢复:`py -3 "$Cand\uninstall.py" --dest $Cand`(只删 Candidate 3 自己的注册表项和文件,RC14、Candidate 1、Candidate 2 不受影响)。
 
 ### W5 真实页面输入框识别(不发消息)
 在受控浏览器里打开并登录测试账号的 chatgpt.com 与 muse.ai(各一个标签页),然后:
 ```powershell
-Add-Content "$Root\c2\s2.txt" "w5"
+Add-Content "$Root\c3\s2.txt" "w5"
 ```
 PASS:chatgpt 与 muse 各至少一个页面且 `composer_count ≥ 1`。
 同时人工记录(写进 `note`):`selector_fallback_groups` 非空(页面已变,RC14 选择器只靠后备命中)、`composer_kind`(`rich_contenteditable` 即富文本输入框)、`ambiguous_composer`、`*_tabs` 是否出现歧义。这些是发现,不影响 PASS,但**必须如实写入**。
@@ -210,7 +211,7 @@ PASS:chatgpt 与 muse 各至少一个页面且 `composer_count ≥ 1`。
 ```powershell
 # 在会话 S2 中采样(不另开浏览器):有界(上限 30 分钟),每 3 秒一对样本;chatgpt 与 muse 各跑一轮
 New-Item -ItemType Directory -Force "$Batch\W6" | Out-Null
-Add-Content "$Root\c2\s2.txt" "w6 chatgpt 10 $Batch\W6\w6-chatgpt.jsonl"
+Add-Content "$Root\c3\s2.txt" "w6 chatgpt 10 $Batch\W6\w6-chatgpt.jsonl"
 # 终端 B(同时):用已安装的 RC15 候选（`$Cand`）发送至少 10 条预设消息(RC15-ACCEPT-W6-<hex>),让页面经历"空闲→生成中→完成"多次
 # 采样结束后把完成真值补进样本(用回执),再打分:
 # 等 S2 输出 {"W6_collection": ...} 之后:
@@ -234,7 +235,7 @@ py -3 experimental\windows-handoff\w_harness.py --root $Root leakscan
 PASS:输出 `{"leaks": []}`,且人工抽查两个 `evidence-*.json`:无 URL、标题、邮箱、令牌、聊天文本。FAIL:任何命中;命中的文件立即删除并报告。`verdict` 会再完整扫描一次,有命中就判 `NOT_ACCEPTED`。
 
 ### W8 故障注入(Gate 5)
-对每个注入先在会话 S2 运行一次 `w5`(`Add-Content "$Root\c2\s2.txt" "w5"`,只为存证,结果写入各自备注),再按步骤操作,**每一步只观察**。不要另开 `diagnose`:Candidate 2 的 harness 会拒绝它。
+对每个注入先在会话 S2 运行一次 `w5`(`Add-Content "$Root\c3\s2.txt" "w5"`,只为存证,结果写入各自备注),再按步骤操作,**每一步只观察**。不要另开 `diagnose`:harness 会拒绝它。
 | 步骤 | 操作 | 诊断预期 | 同时检查 |
 |---|---|---|---|
 | a | 关闭并重开 chatgpt 标签页 | 页面计数恢复,不报告歧义 | `$Cand` 的 `run.py status` 正常 |
@@ -271,7 +272,7 @@ PASS:表中八步预期均成立,账本校验无重复,没有任何自动重发,
 # 1–4. 受控浏览器已在运行(W4 4b 或 W8e 的 browser-start)、两个测试账号已登录、Native Host 已连接(health ok)、S2 已连接
 py -3 "$Cand\transport\adapter.py" --skill-root $Cand health --site chatgpt
 py -3 "$Cand\transport\adapter.py" --skill-root $Cand health --site muse
-Add-Content "$Root\c2\s2.txt" "browser w9-before"      # S2 记录:浏览器身份、MCP 已连接(mcp_clients=1)、标签页计数、账本计数
+Add-Content "$Root\c3\s2.txt" "browser w9-before"      # S2 记录:浏览器身份、MCP 已连接(mcp_clients=1)、标签页计数、账本计数
 py -3 "$Cand\orchestrator\run.py" --skill-root $Cand create --topic "RC15 W9 relay" --project-id P-W9 --mode discussion
 # 5. 开始三轮真实接力(与 W11 相同的 advance 工作流,消息格式 RC15-ACCEPT-W9-R<轮次>-<8位hex>)
 # 6. 第 2 轮的发送已开始、回复尚未完成时,在另一个窗口强制结束 MCP:
@@ -281,7 +282,7 @@ py -3 experimental\windows-handoff\w_harness.py --root $Root browser-status --pr
 py -3 experimental\windows-handoff\w_harness.py --root $Root browser-status --profile "$Root\profile" --label w9-after-relay --skill-root $Cand
 py -3 "$Cand\orchestrator\file_log.py" verify --log "$Cand\orchestrator\state\discussion.jsonl"
 # 11. 重启 MCP:S2 的下一条命令会启动新的 MCP,先重新核实浏览器身份,再连回同一个 Chrome
-Add-Content "$Root\c2\s2.txt" "browser w9-after-mcp-restart"
+Add-Content "$Root\c3\s2.txt" "browser w9-after-mcp-restart"
 # 9、10、11 的判定(读取本批次的四个快照、mcp-kill 记录和账本数字;--sent/--replied 取自 Native Host 回执)
 py -3 experimental\windows-handoff\w_harness.py --root $Root w9-gate --sent 6 --replied 6
 ```
@@ -299,10 +300,10 @@ py -3 experimental\windows-handoff\w_harness.py --root $Root w9-gate --sent 6 --
 
 ### W10 发布隔离(Gate 6)
 ```powershell
-py -3 tests\build_dist.py --out "$Root\c2\dist-w10"
-py -3 tests\check_package.py --dir "$Root\c2\dist-w10"
-Get-ChildItem "$Root\c2\dist-w10" -Recurse -Force | Where-Object { $_.FullName -match '\\(\.git|\.github|experimental|cws-review|distribution)(\\|$)' } | Measure-Object | Select-Object -ExpandProperty Count
-Select-String -Path "$Root\c2\dist-w10\transport\extension\manifest.json" -Pattern "debugger|devtools" | Measure-Object | Select-Object -ExpandProperty Count
+py -3 tests\build_dist.py --out "$Root\c3\dist-w10"
+py -3 tests\check_package.py --dir "$Root\c3\dist-w10"
+Get-ChildItem "$Root\c3\dist-w10" -Recurse -Force | Where-Object { $_.FullName -match '\\(\.git|\.github|experimental|cws-review|distribution)(\\|$)' } | Measure-Object | Select-Object -ExpandProperty Count
+Select-String -Path "$Root\c3\dist-w10\transport\extension\manifest.json" -Pattern "debugger|devtools" | Measure-Object | Select-Object -ExpandProperty Count
 ```
 PASS:构建成功,`PACKAGE CHECK PASSED`,两个计数都是 0,扩展版本 `1.0.3`,权限恰好是 `nativeMessaging`、`storage`、`tabs`(`storage` 只用于 session 区的重连熔断状态,安装时无提示)。
 
@@ -324,7 +325,7 @@ FAIL:少于 6/6,或出现重复、`UNCERTAIN` 被自动重发、作者错误。�
 
 ### W12 长时间无人值守(默认 2 小时)
 ```powershell
-Add-Content "$Root\c2\s2.txt" "soak 2 60"      # 在会话 S2 中运行,W14 的接力跑在同一个受控浏览器里
+Add-Content "$Root\c3\s2.txt" "soak 2 60"      # 在会话 S2 中运行,W14 的接力跑在同一个受控浏览器里
 ```
 长时间诊断不会阻塞接力:接力只经过扩展、Native Host 和编排器,MCP 只读;即使 S2 的 MCP 在 soak 中失败,受控浏览器和接力都不受影响(W9 已证明)。
 期间:不要操作该 Chrome;`$Cand` 保持运行(同时进行 W14,见下);每 30 分钟用 `$Cand` 的 `run.py status` 与 `adapter.py health` 各查一次并记录(只读)。**W12 只证明 MCP 诊断两小时稳定,不证明两小时真实协作能力,后者只看 W14。**
@@ -332,21 +333,28 @@ PASS:soak `completed` 且 `mcp_unavailable_rounds=0`;无 `flapping`/`reconnect_s
 FAIL/恢复:`degraded_stop` 说明 MCP 连续不可用,按原因处理后重跑,不要无限重试。`--hours 0.05` 可做 3 分钟冒烟,但**冒烟不算 W12 通过**。
 
 ### W13 Windows 控制台代码页(cp437 / cp1252)实测
-目的:验证 CI 里发现并修复的 `UnicodeEncodeError`(安装器、卸载器、审批页)在真实 Windows 控制台不再出现。
+目的:验证 CI 里发现并修复的 `UnicodeEncodeError`(安装器、卸载器、审批页)在真实 Windows 控制台不再出现;Candidate 2 真机发现的 `WinError 10054` traceback(测试客户端未读完响应就关闭连接)不再出现;`install.py`/`uninstall.py` 的 `--help` 不再崩溃。
 ```powershell
-New-Item -ItemType Directory -Force "$Batch\W13", "$Root\c2" | Out-Null
+New-Item -ItemType Directory -Force "$Batch\W13", "$Root\c3" | Out-Null
 chcp                              # 记录当前代码页(中文系统常见 936)
 foreach ($cp in 437, 1252) {
   chcp $cp | Out-Null
   $env:PYTHONIOENCODING = "cp$cp"
-  py -3 "$Src\install.py" --check-only --dest "$Root\c2\w13-install" 2>&1 | Tee-Object "$Batch\W13\w13-install-$cp.txt"
-  py -3 "$Src\approvals\local_approval_page.py" set-pin --pin-file "$Root\c2\w13-pin-$cp.json" --pin 123456 2>&1 | Tee-Object "$Root\c2\w13-pin-$cp.txt"
+  py -3 "$Src\install.py" --check-only --dest "$Root\c3\w13-install" 2>&1 | Tee-Object "$Batch\W13\w13-install-$cp.txt"
+  py -3 "$Src\install.py" --help 2>&1 | Tee-Object "$Batch\W13\w13-install-help-$cp.txt"
+  py -3 "$Src\uninstall.py" --help 2>&1 | Tee-Object "$Batch\W13\w13-uninstall-help-$cp.txt"
+  py -3 "$Src\approvals\local_approval_page.py" set-pin --pin-file "$Root\c3\w13-pin-$cp.json" --pin 123456 2>&1 | Tee-Object "$Root\c3\w13-pin-$cp.txt"
 }
 Remove-Item Env:PYTHONIOENCODING; chcp 65001 | Out-Null
-Set-Location "$Src\tests"; py -3 -m unittest test_console_encoding -v; Set-Location "$Root\repo2"
+Set-Location "$Src\tests"
+# 单测重复 10 次,stdout 与 stderr 全部保存(不屏蔽、不过滤)
+1..10 | ForEach-Object { py -3 -m unittest test_console_encoding -v 2>&1 } | Tee-Object "$Batch\W13\w13-unittest-x10.txt"
+(Select-String -Path "$Batch\W13\w13-unittest-x10.txt" -Pattern "Traceback|WinError 10054|Exception occurred").Count   # 必须是 0
+(Select-String -Path "$Batch\W13\w13-unittest-x10.txt" -Pattern "^OK$").Count                                       # 必须是 10
+Set-Location "$Root\repo3"
 ```
-PASS:所有命令无 `Traceback`/`UnicodeEncodeError`;`set-pin` 输出里能看到 `123456`;`install.py --check-only` 以 0 退出(缺依赖时按提示处理);`test_console_encoding` 全部通过。在 note 中记录实际代码页和简短结论，完整输出路径记在验收报告中。
-注意:W13 在正式安装**之前**进行,只使用解压目录 `$Src`(不依赖尚不存在的安装目录);不要运行不带 `--check-only` 的 `install.py`(会写注册表)。`set-pin` 的测试 PIN 文件和它的输出(含 PIN)只写在 `$Root\c2\`,不放进证据目录;证据目录只放 `install --check-only` 的输出。
+PASS:所有命令无 `Traceback`/`UnicodeEncodeError`/`WinError 10054`;两个 `--help` 以 0 退出并显示 `%USERPROFILE%\agent-relay-skill`;`set-pin` 输出里能看到 `123456`;`install.py --check-only` 以 0 退出(缺依赖时按提示处理);`test_console_encoding` 10 次全部通过(每次 4 项)。在 note 中记录实际代码页和简短结论,完整输出路径记在验收报告中。
+注意:W13 在正式安装**之前**进行,只使用解压目录 `$Src`(不依赖尚不存在的安装目录);不要运行不带 `--check-only` 的 `install.py`(会写注册表;`--help` 只打印帮助)。`set-pin` 的测试 PIN 文件和它的输出(含 PIN)只写在 `$Root\c3\`,不放进证据目录;证据目录只放 `install --check-only`、`--help` 与单测的输出。
 
 ### W14 两小时真实持续接力(独立于 W12,单独判定)
 目的:证明**中继本身**两小时能持续协作,而不是诊断稳定。与 W12 **同时开始**(W12 在读,W14 在写),但各自判定,**W12 PASS 不能代替 W14**,反之亦然。
@@ -367,7 +375,7 @@ FAIL/恢复:出现 `UNCERTAIN` 就停下该轮并按 RC14 对账处理,**不得�
 
 ```powershell
 py -3 experimental\windows-handoff\w_harness.py --root $Root leakscan     # W7(最后一次完整扫描)
-py -3 experimental\windows-handoff\w_harness.py --root $Root verdict      # 再扫一次;要求 W0 与 W1–W14 全部 PASS,且全部属于同一批次与 Candidate 2
+py -3 experimental\windows-handoff\w_harness.py --root $Root verdict      # 再扫一次;要求 W0 与 W1–W14 全部 PASS,且全部属于同一批次与 Candidate 3
 ```
 报告必须包含:提交 SHA、W0 环境、W1–W14 状态与 `result.json` 路径、所有 FAIL 的原因、发现但未改的问题(选择器漂移、Windows 专有失败)、残留进程检查结果、证据目录大小。
 **不得**把任何 `NOT_RUN`/`BLOCKED` 写成通过。最终只允许写 `ACCEPTED`(全部 PASS)或 `NOT_ACCEPTED`。
@@ -380,7 +388,7 @@ py -3 experimental\windows-handoff\w_harness.py --root $Root verdict      # 再�
 | `forbidden_flag` / `profile_not_dedicated` | 这是安全守卫生效,不是故障;用 `devtools_profile.py` 重新创建专用目录 |
 | `browser_exited_at_start(profile_in_use?)` | 只关闭使用测试配置的 Chrome 窗口,再 `browser-start`;W3–W14 期间只保留一个受控浏览器和一个会话 |
 | `browser_identity_unverified:<原因>` / `verified=false` | 受控浏览器不是本次启动的、已退出或无法核实。不要绕过;`browser-stop`(只会结束能核实的那个)后重新 `browser-start`,在会话里输入 `reset` |
-| `candidate_2_session_needs_connect` | 会话必须带 `--connect`,并先 `browser-start` |
+| `candidate_3_session_needs_connect` | 会话必须带 `--connect`,并先 `browser-start` |
 | `chrome_not_installed_copy` | `$Chrome` 必须是 `Program Files` 或 `%LOCALAPPDATA%` 下 `Google\Chrome\Application\chrome.exe` |
 | 只看到 `about:blank` / `only_internal_pages=true` | 在受控浏览器窗口里手动打开测试站点 |
 | `worker_state=not_observed` | 在受控浏览器窗口 `chrome://extensions` 重新加载扩展后再 `w3`(最多 3 次);不要刷新聊天页代替 |

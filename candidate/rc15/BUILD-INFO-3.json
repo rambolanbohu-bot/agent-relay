@@ -1,0 +1,78 @@
+{
+  "branch": "kiro/rc15-candidate-3",
+  "ci_for_build_commit": {
+    "core_and_dist_jobs": "13/13 success (Linux + Windows, incl. single-process empty-valued Git config)",
+    "experimental_jobs": "failed by design at this commit: candidate-2 freeze guards detect the approved change; the acceptance-tools commit replaces them",
+    "note": "GitHub Actions; not a user-machine acceptance",
+    "run": 47100778407
+  },
+  "core_tests_inside_built_directory": {
+    "errors": 0,
+    "failures": 0,
+    "run": 426,
+    "skip_reason": "8 need a Git checkout (.git); 5 are opt-in real-Chrome tests",
+    "skipped": 13,
+    "tracebacks_in_output": 0
+  },
+  "deterministic_rebuild_identical": true,
+  "diff_from_candidate_2": {
+    "added": 0,
+    "changed": 5,
+    "file": "DIFF-2-TO-3.txt",
+    "removed": 0
+  },
+  "executors_default": "disabled",
+  "extension": {
+    "id": "jeelmedmciafjnfdpnjgbgipplcddhka",
+    "permissions": [
+      "nativeMessaging",
+      "storage",
+      "tabs"
+    ],
+    "version": "1.0.3"
+  },
+  "extension_unchanged_from_candidate_2": true,
+  "fixes": [
+    "W13 (D17): tests/test_console_encoding.py reads the whole HTTP response before closing (client RST -> WinError 10054 traceback)",
+    "D19: tests/test_health_read_only.py fake extension keeps serving through idle read timeouts",
+    "D19: tests/test_executor_supervision.py success-path polls no longer race a 0.3 s wall clock; timeout path tested separately",
+    "D15: install.py / uninstall.py --help text escapes % for argparse; regression test"
+  ],
+  "freeze_commit": "2ae459dd64e0eb122ca5931075e8de10877a7522",
+  "host_exe_sha256": "0e6a9748685d48e435a7f07775bdb9ba020f1348661a154b9276e3bc37bf36de",
+  "host_exe_unchanged_from_candidate_2": true,
+  "manifest_copy": "MANIFEST-3.json",
+  "manifest_file_count": 130,
+  "manifest_total_bytes": 1923557,
+  "mcp_evidence_authority": "none",
+  "native_host_name_for_acceptance": "com.agentrelay.host.rc15c",
+  "not_in_package": [
+    "experimental/",
+    "candidate/",
+    ".git",
+    ".github",
+    ".gitattributes",
+    ".gitignore"
+  ],
+  "parent_commit": "52b1e354eb8fbfe84a93f52cd16f38ec82a95031",
+  "poc_verified": false,
+  "product_behaviour_changes": "none (help text only)",
+  "software": {
+    "chrome_devtools_mcp": "1.15.0 (integrity pinned in w_harness)",
+    "node": "^20.19.0 || ^22.12.0 || >=23 (MCP diagnostics, JS tests)",
+    "python": "3.11+",
+    "third_party_python_packages": "none"
+  },
+  "source_commit": "2ae459dd64e0eb122ca5931075e8de10877a7522",
+  "source_tree": "448beb949e1f35224bf33c52db09b2c207204644",
+  "status": "RC15 CANDIDATE 3 - HOLD - NOT A RELEASE - NOT WINDOWS-ACCEPTED",
+  "supersedes": {
+    "kept": true,
+    "zip_name": "rc15-candidate-2-b032ad3.zip",
+    "zip_sha256": "3ff3a4525a56ef0ec70585059fa7329d28a7d756391f38f596248c85bbfadb83"
+  },
+  "zip_bytes": 630784,
+  "zip_entries": 131,
+  "zip_name": "rc15-candidate-3-2ae459d.zip",
+  "zip_sha256": "3784b11b84f05dc7443caf371ed3c754357ad05c4ab1947bff5064eca511b915"
+}

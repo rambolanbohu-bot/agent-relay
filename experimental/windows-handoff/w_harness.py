@@ -36,7 +36,12 @@ CANDIDATES = {
     "2": {"zip": "rc15-candidate-2-b032ad3.zip",
           "sha256": "3ff3a4525a56ef0ec70585059fa7329d28a7d756391f38f596248c85bbfadb83",
           "build_commit": "b032ad3b6e17150f56525dfa425f2f830e2f4501", "host_name": "com.agentrelay.host.rc15b"},
+    "3": {"zip": "rc15-candidate-3-2ae459d.zip",
+          "sha256": "3784b11b84f05dc7443caf371ed3c754357ad05c4ab1947bff5064eca511b915",
+          "build_commit": "2ae459dd64e0eb122ca5931075e8de10877a7522", "host_name": "com.agentrelay.host.rc15c"},
 }
+CURRENT_CANDIDATE = "3"            # the only candidate this harness writes evidence for
+BATCHED = ("2", "3")               # candidates whose evidence lives in acceptance batches
 CANDIDATE_ZIP = CANDIDATES["1"]["zip"]          # candidate 1 (historical) names kept for older callers
 CANDIDATE_SHA256 = CANDIDATES["1"]["sha256"]
 # Paths whose content is the package; must be unchanged since the candidate's build commit.
@@ -44,8 +49,11 @@ PACKAGE_PATHS = ("executors", "orchestrator", "approvals", "transport", "install
                  "install.bat", "uninstall.bat", "protocol", "windows_e2e_test", "tests", "docs",
                  "README.md", "SKILL.md", "LICENSE", "MANIFEST.json")
 # Which candidate and acceptance batch every read/write of this process belongs to (set by main()).
-ACTIVE = {"candidate": "2", "batch": None}
-BATCH_RE = re.compile(r"^c2-\d{8}T\d{6}Z$")
+ACTIVE = {"candidate": CURRENT_CANDIDATE, "batch": None}
+
+
+def batch_re(candidate=None):
+    return re.compile(r"^c%s-\d{8}T\d{6}Z$" % (candidate or ACTIVE["candidate"]))
 PINNED_MCP = "chrome-devtools-mcp@1.15.0"
 PINNED_INTEGRITY = "sha512-aTzn91oqq4e/uHE8NJvXF21yGS4svisILdBisKJ1jx1BZEuxRbuZTokCAYe2cD7KimB3MY/PTJH4gkIPMu67Pw=="
 
@@ -66,26 +74,39 @@ def today():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d")
 
 
-def set_context(candidate="2", batch=None):
+def set_context(candidate=CURRENT_CANDIDATE, batch=None):
     if candidate not in CANDIDATES:
         raise HarnessError("unknown_candidate")
-    if batch is not None and not BATCH_RE.match(batch):
+    if batch is not None and (candidate not in BATCHED or not batch_re(candidate).match(batch)):
         raise HarnessError("bad_batch_id")
     ACTIVE.update(candidate=candidate, batch=batch)
 
 
+def require_current_candidate():
+    """Evidence of superseded candidates is history: readable (verdict, leakscan), never written."""
+    if ACTIVE["candidate"] != CURRENT_CANDIDATE:
+        raise HarnessError("candidate_%s_evidence_is_historical_read_only" % ACTIVE["candidate"])
+
+
 def batches_dir(root):
-    return os.path.join(root, "evidence", "c2")
+    return os.path.join(root, "evidence", "c" + ACTIVE["candidate"])
+
+
+def work_dir(root):
+    """Operator work files of the active candidate ($Root\\c3\\): never evidence."""
+    return os.path.join(root, "c" + ACTIVE["candidate"])
 
 
 def new_batch(root, now=None):
-    """W0 starts a candidate-2 acceptance batch and binds the candidate identity to it."""
-    stamp = (now or datetime.datetime.now(datetime.timezone.utc)).strftime("c2-%Y%m%dT%H%M%SZ")
+    """W0 starts an acceptance batch of the current candidate and binds the candidate identity to it."""
+    require_current_candidate()
+    cand = ACTIVE["candidate"]
+    stamp = (now or datetime.datetime.now(datetime.timezone.utc)).strftime("c" + cand + "-%Y%m%dT%H%M%SZ")
     path = os.path.join(batches_dir(root), stamp)
     os.makedirs(path, exist_ok=False)
-    ident = CANDIDATES["2"]
+    ident = CANDIDATES[cand]
     with open(os.path.join(path, "batch.json"), "w", encoding="utf-8", newline="\n") as handle:
-        json.dump({"batch": stamp, "candidate": "2", "zip_name": ident["zip"], "zip_sha256": ident["sha256"],
+        json.dump({"batch": stamp, "candidate": cand, "zip_name": ident["zip"], "zip_sha256": ident["sha256"],
                    "build_commit": ident["build_commit"],
                    "created_utc": datetime.datetime.now(datetime.timezone.utc).isoformat()},
                   handle, indent=2, sort_keys=True)
@@ -129,7 +150,7 @@ def _read_current(root):
 
 
 def current_batch(root):
-    """The batch this process works in: --batch, else evidence/c2/CURRENT. Identity re-checked.
+    """The batch this process works in: --batch, else evidence/c<N>/CURRENT. Identity re-checked.
 
     The resolved id is BOUND to the process (ACTIVE["batch"]) on first use: identity_fields()
     stamps it into every record, and a later `env` in another process that moves CURRENT cannot
@@ -137,16 +158,17 @@ def current_batch(root):
     batch = ACTIVE.get("batch")
     if batch is None:
         batch = _read_current(root)
-    if not BATCH_RE.match(batch or ""):
+    if not batch_re().match(batch or ""):
         raise HarnessError("bad_batch_id")
     try:
         with open(os.path.join(batches_dir(root), batch, "batch.json"), encoding="utf-8") as handle:
             info = json.load(handle)
     except (OSError, ValueError):
         raise HarnessError("batch_identity_missing") from None
-    ident = CANDIDATES["2"]
+    cand = ACTIVE["candidate"]
+    ident = CANDIDATES[cand]
     if (info.get("batch"), info.get("candidate"), info.get("zip_sha256"), info.get("build_commit")) != \
-            (batch, "2", ident["sha256"], ident["build_commit"]):
+            (batch, cand, ident["sha256"], ident["build_commit"]):
         raise HarnessError("batch_identity_mismatch")
     ACTIVE["batch"] = batch
     return batch
@@ -161,7 +183,7 @@ def evidence_base(root, date=None):
 def identity_fields():
     ident = CANDIDATES[ACTIVE["candidate"]]
     fields = {"candidate": ACTIVE["candidate"], "zip_sha256": ident["sha256"]}
-    if ACTIVE["candidate"] == "2":
+    if ACTIVE["candidate"] in BATCHED:
         if ACTIVE["batch"] is None:
             # Never stamp "batch": null; callers resolve the batch (current_batch) first.
             raise HarnessError("batch_not_bound")
@@ -277,8 +299,8 @@ def write_result(root, task, status, checks=None, notes="", simulate=False, date
     """result.json is the LATEST attempt; every attempt is also kept as attempt-<utc>.json."""
     if status not in STATUSES:
         raise HarnessError("bad_status")
-    if ACTIVE["candidate"] == "1" and not simulate:
-        raise HarnessError("candidate_1_evidence_is_historical_read_only")
+    if not simulate:
+        require_current_candidate()
     label = environment_label(simulate)
     base = task_dir(root, task, date)
     body = dict({"task": task, "status": status, "environment": label,
@@ -380,30 +402,43 @@ def _git_ok(*args):
         return False
 
 
+def candidate_check_keys(candidate=None):
+    cand = candidate or ACTIVE["candidate"]
+    return (["candidate%s_zip_sha256_ok" % cand] +
+            ["candidate%s_zip_unchanged" % c for c in sorted(CANDIDATES) if c < cand] +
+            ["build_commit_in_history", "package_unchanged_since_build"])
+
+
 def candidate_checks():
-    """Candidate 2 identity facts for W0: its ZIP, candidate 1 untouched, build commit, package paths."""
-    c1, c2 = CANDIDATES["1"], CANDIDATES["2"]
+    """W0 identity facts: this candidate's ZIP, every earlier candidate ZIP untouched, the build
+    commit is in history and the package paths are unchanged since it."""
+    cand = ACTIVE["candidate"]
     out = {}
-    for key, ident in (("candidate2_zip_sha256_ok", c2), ("candidate1_zip_unchanged", c1)):
+    for c in sorted(CANDIDATES):
+        if c > cand:
+            continue
+        key = "candidate%s_zip_sha256_ok" % c if c == cand else "candidate%s_zip_unchanged" % c
         try:
-            out[key] = hash_file(os.path.join(REPO, "candidate", "rc15", ident["zip"])) == ident["sha256"]
+            out[key] = hash_file(os.path.join(REPO, "candidate", "rc15", CANDIDATES[c]["zip"])) == \
+                CANDIDATES[c]["sha256"]
         except OSError:
             out[key] = False
-    out["build_commit_in_history"] = _git_ok("merge-base", "--is-ancestor", c2["build_commit"], "HEAD")
+    build = CANDIDATES[cand]["build_commit"]
+    out["build_commit_in_history"] = _git_ok("merge-base", "--is-ancestor", build, "HEAD")
     out["package_unchanged_since_build"] = out["build_commit_in_history"] and _git_ok(
-        "diff", "--quiet", c2["build_commit"], "HEAD", "--", *PACKAGE_PATHS)
+        "diff", "--quiet", build, "HEAD", "--", *PACKAGE_PATHS)
     return out
 
 
 def cmd_env(args):
-    if ACTIVE["candidate"] != "2":
-        raise HarnessError("candidate_1_evidence_is_historical_read_only")
+    require_current_candidate()
     if ACTIVE["batch"] is None:
         new_batch(args.root)  # a fresh acceptance batch; --batch <id> re-runs W0 inside an existing one
     else:
         current_batch(args.root)
     info = {"platform": sys.platform, "python": sys.version.split()[0],
-            "git_sha": local_commit("HEAD") or "unavailable", "candidate": "2", "batch": ACTIVE["batch"]}
+            "git_sha": local_commit("HEAD") or "unavailable", "candidate": ACTIVE["candidate"],
+            "batch": ACTIVE["batch"]}
     info.update(candidate_checks())
     for name, cmd in (("node", ["node", "--version"]), ("npm", ["npm", "--version"]),
                       ("git_branch", ["git", "-C", REPO, "branch", "--show-current"]),
@@ -416,8 +451,7 @@ def cmd_env(args):
     info["pinned_mcp"] = PINNED_MCP
     ok = (sys.platform == "win32" and not args.simulate and info["git_dirty"] is False
           and info["git_sha"] != "unavailable"
-          and all(info[k] is True for k in ("candidate2_zip_sha256_ok", "candidate1_zip_unchanged",
-                                            "build_commit_in_history", "package_unchanged_since_build")))
+          and all(info[k] is True for k in candidate_check_keys()))
     status = "PASS" if ok else "FAIL"
     path = write_result(args.root, "W0", status, info, "environment report", args.simulate)
     print(json.dumps({"W0": status, "batch": ACTIVE["batch"], "file": path}))
@@ -428,7 +462,7 @@ def cmd_batch(args):
     """Print the current batch id and directory (for PowerShell: ConvertFrom-Json)."""
     batch = current_batch(args.root)
     print(json.dumps({"batch": batch, "dir": os.path.join(batches_dir(args.root), batch),
-                      "candidate": "2", "zip_sha256": CANDIDATES["2"]["sha256"]}))
+                      "candidate": ACTIVE["candidate"], "zip_sha256": CANDIDATES[ACTIVE["candidate"]]["sha256"]}))
     return 0
 
 
@@ -463,7 +497,7 @@ def cmd_w1(args):
     ok = code == 0 and counts and counts["failures"] == 0 and counts["errors"] == 0
     if args.dist:
         dcode, dout = run([sys.executable, os.path.join(REPO, "tests", "build_dist.py"), "--out",
-                           os.path.join(args.root, "c2", "dist-%s" % current_batch(args.root)), "--verify"], REPO)
+                           os.path.join(work_dir(args.root), "dist-%s" % current_batch(args.root)), "--verify"], REPO)
         checks["dist_verify_exit"] = dcode
         checks["dist_counts"] = parse_unittest_counts(dout)
         checks["dist_failing_tests"] = failing_tests(dout)
@@ -534,6 +568,8 @@ W4_PHASE = {"native_host_not_registered": "4a", "native_host_connected": "4b", N
 
 def store_attempt(root, task, kind, status, result, simulate=False):
     """One attempt record (never overwritten) for gated tasks."""
+    if not simulate:
+        require_current_candidate()
     base = task_dir(root, task)  # resolves and binds the batch before identity_fields()
     body = dict({"kind": kind, "status": status, "environment": environment_label(simulate),
                  "recorded_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -554,7 +590,7 @@ def load_attempts(root, task, prefix):
     return out
 
 
-# ---- candidate 2 (P0-A) breaker checks, run inside the persistent session ------------------
+# ---- P0-A breaker checks ("c2" = introduced in candidate 2; same extension 1.0.3 in candidate 3) ------------------
 C2_CHECKS = ("breaker_open", "still_quiet", "breaker_kept", "breaker_reset", "link_confirmed")
 C2_HELP = {
     "breaker_open": "S1, host NOT registered, at least 40 s after the session started",
@@ -667,7 +703,7 @@ def cmd_w4_gate(args):
     for c in C2_CHECKS:
         attempts["c2-" + c] = load_attempts(args.root, "W4", "c2-" + c)
     status, checks = evaluate_w4_gate(attempts, identity_fields())
-    write_result(args.root, "W4", status, checks, "candidate 2 W4 gate", args.simulate)
+    write_result(args.root, "W4", status, checks, "W4 gate", args.simulate)
     print(json.dumps({"W4": status, "checks": checks}))
     return 0 if status == "PASS" else 1
 
@@ -970,7 +1006,7 @@ def check_installed_identity(install_dir, zip_path, host_name="com.agentrelay.ho
     return {"ok": not problems, "problems": problems[:20], "checked": len(files)}
 
 
-# Candidate 2 extension identity (P0-A: bounded reconnects need chrome.storage.session).
+# Extension identity for candidates 2 and 3 (P0-A: bounded reconnects need chrome.storage.session).
 EXPECTED_EXTENSION_VERSION = "1.0.3"
 EXPECTED_EXTENSION_PERMISSIONS = ("nativeMessaging", "storage", "tabs")
 EXPECTED_HOST_PERMISSIONS = ("https://chatgpt.com/*", "https://muse.ai/*")
@@ -1009,6 +1045,8 @@ def cmd_ident(args):
         zip_ok = False
     if not zip_ok:
         raise HarnessError("zip_is_not_candidate_%s" % ACTIVE["candidate"])
+    if args.host_name is None:
+        args.host_name = ident["host_name"]
     if args.host_name != ident["host_name"]:
         raise HarnessError("host_name_is_not_candidate_%s" % ACTIVE["candidate"])
     result = check_installed_identity(args.install_dir, args.zip, args.host_name)
@@ -1501,7 +1539,7 @@ def cmd_browser_smoke(args):
     b = _browser()
     environment_label(args.simulate)
     platform = _platform(args)
-    work = os.path.join(args.root, "c2", "smoke-" + stamp())
+    work = os.path.join(work_dir(args.root), "smoke-" + stamp())
     profile = create_dedicated_profile(os.path.join(work, "profile"))
     steps, lease, ok = {}, None, False
     factory = getattr(args, "session_factory", None) or DevToolsSession
@@ -1603,7 +1641,7 @@ def cmd_leakscan(args):
     """W7: full scan of the batch (all JSON, JSONL and text logs). Run it LAST, after W12/W14."""
     bad = scan_evidence(args.root, args.date)
     print(json.dumps({"leaks": bad}))
-    if ACTIVE["candidate"] == "2" and (args.simulate or sys.platform == "win32"):
+    if ACTIVE["candidate"] == CURRENT_CANDIDATE and (args.simulate or sys.platform == "win32"):
         # W7 is recorded from the scan itself (never typed in); off Windows nothing is recorded.
         write_result(args.root, "W7", "FAIL" if bad else "PASS",
                      {"files_with_findings": len({f for f, _ in bad}), "finding_kinds": sorted({k for _, k in bad})},
@@ -1614,7 +1652,7 @@ def cmd_leakscan(args):
 def cmd_verdict(args):
     """Re-scans the whole batch, then requires W0 and W1-W14 PASS with this candidate identity."""
     leaks = scan_evidence(args.root, args.date)
-    identity = identity_fields() if ACTIVE["candidate"] == "2" else None
+    identity = identity_fields() if ACTIVE["candidate"] in BATCHED else None
     overall, rows = verdict(load_results(args.root, args.date), identity, leaks)
     print(json.dumps({"overall": overall, "candidate": ACTIVE["candidate"], "batch": ACTIVE.get("batch"),
                       "tasks": dict(rows), "leaks": leaks[:20]}, indent=2))
@@ -1628,9 +1666,9 @@ def build_parser():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", required=True)
     parser.add_argument("--simulate", action="store_true", help="unit tests only; labels results 'simulated'")
-    parser.add_argument("--candidate", choices=sorted(CANDIDATES), default="2",
-                        help="2 = current acceptance (default); 1 = read historical candidate-1 evidence only")
-    parser.add_argument("--batch", default=None, help="candidate-2 batch id (default: evidence/c2/CURRENT)")
+    parser.add_argument("--candidate", choices=sorted(CANDIDATES), default=CURRENT_CANDIDATE,
+                        help="3 = current acceptance (default); 1 and 2 = read their historical evidence only")
+    parser.add_argument("--batch", default=None, help="batch id, e.g. c3-<UTC> (default: evidence/c<N>/CURRENT)")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("env", help="W0; starts a new candidate-2 batch unless --batch is given").set_defaults(fn=cmd_env)
     sub.add_parser("batch", help="print the current batch id and directory").set_defaults(fn=cmd_batch)
@@ -1663,7 +1701,7 @@ def build_parser():
     p.add_argument("--control-file", default=None,
                    help="read commands appended to this file instead of stdin")
     p.add_argument("--connect", action="store_true",
-                   help="attach to the controlled browser of --profile (browser-start); required for candidate 2")
+                   help="attach to the controlled browser of --profile (browser-start); required for candidates 2 and 3")
     p.set_defaults(fn=cmd_session)
     p = sub.add_parser("browser-start", help="start the controlled test browser (independent of MCP)")
     p.add_argument("--chrome", required=True, help=r"C:\Program Files\Google\Chrome\Application\chrome.exe")
@@ -1692,7 +1730,7 @@ def build_parser():
     p.add_argument("--sent", type=int, required=True, help="sends confirmed by Native Host receipts")
     p.add_argument("--replied", type=int, required=True, help="real replies confirmed by receipts")
     p.set_defaults(fn=cmd_w9_gate)
-    p = sub.add_parser("w4-gate", help="candidate 2: W4 from the five c2 breaker checks")
+    p = sub.add_parser("w4-gate", help="W4 from 4a, 4b and the five c2 breaker checks")
     p.set_defaults(fn=cmd_w4_gate)
     p = sub.add_parser("soak")
     p.add_argument("--node", required=True)
@@ -1705,8 +1743,9 @@ def build_parser():
     p = sub.add_parser("ident")
     p.add_argument("--install-dir", required=True)
     p.add_argument("--zip", required=True)
-    p.add_argument("--host-name", default="com.agentrelay.host.rc15b",
-                   help="candidate 2 connection name (candidate 1 used com.agentrelay.host.rc15)")
+    p.add_argument("--host-name", default=None,
+                   help="connection name; default: the candidate's own (3: com.agentrelay.host.rc15c, "
+                        "2: .rc15b, 1: .rc15)")
     p.add_argument("--ext-dir", default=None, help="the extension directory Chrome loads ($Ext)")
     p.set_defaults(fn=cmd_ident)
     p = sub.add_parser("w6-run")
@@ -1749,14 +1788,14 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
         set_context(args.candidate, args.batch)
-        if args.candidate == "2" and args.cmd in SECOND_BROWSER_COMMANDS and not args.simulate:
+        if args.candidate in BATCHED and args.cmd in SECOND_BROWSER_COMMANDS and not args.simulate:
             # Each of these launches its own Chrome on the dedicated profile: profile_in_use, or it
-            # closes the relay browser when it exits. Candidate 2 uses the persistent `session`.
-            raise HarnessError("use_session_for_candidate_2:%s" % args.cmd)
-        if args.candidate == "2" and args.cmd == "session" and not args.connect and not args.simulate:
-            # The MCP-launched relay browser dies with MCP (W9). Candidate 2 sessions attach to the
-            # controlled browser instead: browser-start first, then session --connect.
-            raise HarnessError("candidate_2_session_needs_connect")
+            # closes the relay browser when it exits. Candidates 2 and 3 use the persistent `session`.
+            raise HarnessError("use_session_for_candidate_%s:%s" % (args.candidate, args.cmd))
+        if args.candidate in BATCHED and args.cmd == "session" and not args.connect and not args.simulate:
+            # The MCP-launched relay browser dies with MCP (W9). Sessions attach to the controlled
+            # browser instead: browser-start first, then session --connect.
+            raise HarnessError("candidate_%s_session_needs_connect" % args.candidate)
         return args.fn(args)
     except HarnessError as error:
         print(json.dumps({"refused": str(error)}))

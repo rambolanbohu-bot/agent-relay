@@ -16,7 +16,7 @@ import w_harness as w  # noqa: E402
 
 def fresh_batch(root):
     """Every candidate-2 write belongs to an acceptance batch; tests start one like W0 does."""
-    w.set_context("2", None)
+    w.set_context(w.CURRENT_CANDIDATE, None)
     return w.new_batch(root)
 
 
@@ -396,8 +396,10 @@ class EvidenceRegressionTests(unittest.TestCase):
             head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=w.REPO, text=True).strip()
             self.assertEqual(evidence["checks"]["git_sha"], head)
             self.assertEqual((evidence["candidate"], evidence["zip_sha256"], evidence["batch"]),
-                             ("2", w.CANDIDATES["2"]["sha256"], report["batch"]))
-            self.assertIs(evidence["checks"]["candidate2_zip_sha256_ok"], True)
+                             ("3", w.CANDIDATES["3"]["sha256"], report["batch"]))
+            self.assertTrue(report["batch"].startswith("c3-"))
+            self.assertIs(evidence["checks"]["candidate3_zip_sha256_ok"], True)
+            self.assertIs(evidence["checks"]["candidate2_zip_unchanged"], True)
             self.assertIs(evidence["checks"]["candidate1_zip_unchanged"], True)
             self.assertEqual(evidence["environment"], "windows_real_chrome" if windows else "simulated")
             self.assertEqual(done.returncode, 0 if report["W0"] == "PASS" else 1)
@@ -416,11 +418,14 @@ class EvidenceRegressionTests(unittest.TestCase):
             self.assertEqual(w.main(["--root", root, "leakscan"]), 0)
 
     def test_write_and_rescan_reject_same_sensitive_values(self):
+        published = {c["build_commit"] for c in w.CANDIDATES.values()}
+        local = next(sha for sha in (w.local_commit(r) for r in ("HEAD", "HEAD~1", "HEAD~2"))
+                     if sha and sha not in published)  # HEAD may itself be a (masked) build commit
         cases = (
             ({"git_sha": "a" * 40}, "", "W0"),
             ({"candidate_zip_sha256": "a" * 64}, "", "W0"),
-            ({"outer": {"git_sha": w.local_commit("HEAD")}}, "", "W0"),
-            ({"git_sha": w.local_commit("HEAD")}, "", "W1"),
+            ({"outer": {"git_sha": local}}, "", "W0"),
+            ({"git_sha": local}, "", "W1"),
             ({}, "fingerprint " + "b" * 64, "W0"),
             ({}, "ghp_" + "q" * 36, "W1"),
             ({}, "Bearer fictitious-1234", "W1"),
@@ -762,12 +767,32 @@ class Candidate2TaskBookTests(unittest.TestCase):
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), name), encoding="utf-8") as handle:
             return handle.read()
 
-    def test_candidate_two_task_book_is_self_consistent(self):
+    def test_candidate_three_task_book_is_self_consistent(self):
         import re
-        text = self.book("HANDOFF-HEADER-2.md.tmpl") + self.book("TASKBOOK.md")
-        self.assertEqual(re.findall(r"host\.rc15(?![b\w])", self.book("TASKBOOK.md")), [])
-        self.assertNotIn("kiro/rc15-devtools-executor", self.book("TASKBOOK.md"))
-        self.assertEqual(re.findall(r"\$Root\\repo(?![2\w])", self.book("TASKBOOK.md")), [])
+        book = self.book("TASKBOOK.md")
+        text = self.book("HANDOFF-HEADER-3.md.tmpl") + book
+        # no candidate-1/2 connection names, checkouts or work directories in the candidate-3 commands
+        self.assertEqual(re.findall(r"--host-name com\.agentrelay\.host\.rc15(?!c)", text), [])
+        self.assertEqual(re.findall(r"\$Root\\repo(?![3\w])", book), [])
+        self.assertEqual(re.findall(r"cand2-(?:ext|install|src)|cand-ext", book), [])
+        for needle in ("com.agentrelay.host.rc15c", "kiro/rc15-candidate-3", "rc15-candidate-3-2ae459d.zip",
+                       "3784b11b", "evidence\\c3\\", "$Root\\c3\\", "cand3-ext", "w4-gate", "w9-gate", "1.0.3",
+                       "candidate3_zip_sha256_ok", "candidate2_zip_unchanged", "WinError 10054", "--help",
+                       "Cloudflare", "BLOCKED"):
+            self.assertIn(needle, text, needle)
+        for check in w.C2_CHECKS:
+            self.assertIn("c2 " + check, text, check)
+        for forbidden in ("自动点击", "绕过验证"):
+            self.assertNotIn(forbidden, text)
+
+    def test_candidate_two_task_book_is_frozen(self):
+        import re
+        import make_handoff
+        self.assertEqual(make_handoff.CANDIDATES["2"]["taskbook"], "TASKBOOK-2.md")
+        text = self.book("HANDOFF-HEADER-2.md.tmpl") + self.book("TASKBOOK-2.md")
+        self.assertEqual(re.findall(r"host\.rc15(?![b\w])", self.book("TASKBOOK-2.md")), [])
+        self.assertNotIn("kiro/rc15-devtools-executor", self.book("TASKBOOK-2.md"))
+        self.assertEqual(re.findall(r"\$Root\\repo(?![2\w])", self.book("TASKBOOK-2.md")), [])
         for needle in ("com.agentrelay.host.rc15b", "kiro/rc15-candidate-2", "w4-gate", "--ext-dir", "1.0.3",
                        "adapter.py\" --skill-root $Cand health", "storage"):
             self.assertIn(needle, text, needle)
@@ -784,15 +809,16 @@ class Candidate2TaskBookTests(unittest.TestCase):
 
 
 
-class Candidate2IntegrityTests(unittest.TestCase):
-    """Candidate 2 artifacts describe each other exactly, and the package still equals the build commit."""
+class _CandidateIntegrity:
+    """Candidate artifacts describe each other exactly; the package matches what was approved."""
+    CAND = FILE_LIST = DIFF = SUPERSEDES_SHA = None
 
     def setUp(self):
         import make_handoff
-        self.info_path = make_handoff.CANDIDATES["2"]["info"]
+        self.info_path = make_handoff.CANDIDATES[self.CAND]["info"]
         self.dir = os.path.dirname(self.info_path)
         if not os.path.exists(self.info_path):
-            self.skipTest("candidate 2 not built yet")
+            self.skipTest("candidate %s not built yet" % self.CAND)
         with open(self.info_path, encoding="utf-8") as handle:
             self.info = json.load(handle)
         self.zip = os.path.join(self.dir, self.info["zip_name"])
@@ -802,15 +828,24 @@ class Candidate2IntegrityTests(unittest.TestCase):
         import zipfile
         return json.loads(zipfile.ZipFile(path).read("MANIFEST.json"))["files"]
 
-    def test_hash_sidecar_and_info_agree(self):
+    def git_ready(self, commit):
+        if not os.path.isdir(os.path.join(w.REPO, ".git")):
+            self.skipTest("needs a Git checkout")
+        present = subprocess.run(["git", "-C", w.REPO, "cat-file", "-e", commit + "^{commit}"], capture_output=True)
+        if present.returncode != 0:
+            self.skipTest("build commit not in this (shallow) clone; CI fetches full history")
+
+    def test_hash_sidecar_info_and_harness_agree(self):
         import hashlib
         with open(self.zip, "rb") as handle:
             digest = hashlib.sha256(handle.read()).hexdigest()
         self.assertEqual(digest, self.info["zip_sha256"])
         with open(self.zip + ".sha256", encoding="utf-8") as handle:
             self.assertEqual(handle.read().split()[0], digest)
-        self.assertEqual(self.info["supersedes"]["zip_sha256"],
-                         "6a1860bad80c42a54740f3a18d165d51faf02e1f641e823177e80a5587338280")
+        self.assertEqual(self.info["supersedes"]["zip_sha256"], self.SUPERSEDES_SHA)
+        self.assertEqual((w.CANDIDATES[self.CAND]["zip"], w.CANDIDATES[self.CAND]["sha256"],
+                          w.CANDIDATES[self.CAND]["build_commit"]),
+                         (self.info["zip_name"], digest, self.info["freeze_commit"]))
 
     def test_package_check_identity_and_no_dev_content(self):
         import zipfile
@@ -824,12 +859,12 @@ class Candidate2IntegrityTests(unittest.TestCase):
 
     def test_file_list_and_diff_match_the_manifests(self):
         files = self.manifest(self.zip)
-        with open(os.path.join(self.dir, "FILE-LIST-2.txt"), encoding="utf-8") as handle:
+        with open(os.path.join(self.dir, self.FILE_LIST), encoding="utf-8") as handle:
             rows = [line.rstrip("\n").split("\t") for line in handle if not line.startswith("#")]
         self.assertEqual({r[0]: r[1] for r in rows}, files)
         self.assertEqual(len(rows), self.info["manifest_file_count"])
         old = self.manifest(os.path.join(self.dir, self.info["supersedes"]["zip_name"]))
-        with open(os.path.join(self.dir, "DIFF-1-TO-2.txt"), encoding="utf-8") as handle:
+        with open(os.path.join(self.dir, self.DIFF), encoding="utf-8") as handle:
             diff = [line.rstrip("\n").split("\t") for line in handle if not line.startswith("#")]
         expect = sorted([("ADDED", p) for p in set(files) - set(old)] + [("REMOVED", p) for p in set(old) - set(files)]
                         + [("CHANGED", p) for p in set(files) & set(old) if files[p] != old[p]])
@@ -842,22 +877,53 @@ class Candidate2IntegrityTests(unittest.TestCase):
         self.assertEqual(self.info["mcp_evidence_authority"], "none")
         self.assertEqual(self.info["core_tests_inside_built_directory"]["failures"], 0)
 
+    def test_handoff_is_current(self):
+        import make_handoff
+        self.assertEqual(make_handoff.main(["--candidate", self.CAND, "--check"]), 0)
+
+
+class Candidate2IntegrityTests(_CandidateIntegrity, unittest.TestCase):
+    CAND, FILE_LIST, DIFF = "2", "FILE-LIST-2.txt", "DIFF-1-TO-2.txt"
+    SUPERSEDES_SHA = "6a1860bad80c42a54740f3a18d165d51faf02e1f641e823177e80a5587338280"
+
+    def test_package_changed_since_candidate_2_only_by_the_approved_candidate_3_fixes(self):
+        import build_dist
+        self.git_ready(self.info["source_commit"])
+        at_build = dict(build_dist.release_paths(w.REPO, self.info["source_commit"]))
+        at_head = dict(build_dist.release_paths(w.REPO, "HEAD"))
+        self.assertEqual(set(at_head), set(at_build))  # nothing added or removed
+        self.assertEqual(sorted(p for p in at_head if at_head[p] != at_build[p]), sorted(CANDIDATE_3_CHANGES))
+
+
+CANDIDATE_3_CHANGES = ("install.py", "uninstall.py", "tests/test_console_encoding.py",
+                       "tests/test_executor_supervision.py", "tests/test_health_read_only.py")
+
+
+class Candidate3IntegrityTests(_CandidateIntegrity, unittest.TestCase):
+    CAND, FILE_LIST, DIFF = "3", "FILE-LIST-3.txt", "DIFF-2-TO-3.txt"
+    SUPERSEDES_SHA = "3ff3a4525a56ef0ec70585059fa7329d28a7d756391f38f596248c85bbfadb83"
+
     def test_package_unchanged_since_the_build_commit(self):
         import build_dist
-        if not os.path.isdir(os.path.join(w.REPO, ".git")):
-            self.skipTest("needs a Git checkout")
-        present = subprocess.run(["git", "-C", w.REPO, "cat-file", "-e", self.info["source_commit"] + "^{commit}"],
-                                 capture_output=True)
-        if present.returncode != 0:
-            self.skipTest("build commit not in this (shallow) clone; CI fetches full history")
-        at_build = build_dist.release_paths(w.REPO, self.info["source_commit"])
-        at_head = build_dist.release_paths(w.REPO, "HEAD")
-        self.assertEqual(at_head, at_build)
+        self.git_ready(self.info["source_commit"])
+        self.assertEqual(build_dist.release_paths(w.REPO, "HEAD"),
+                         build_dist.release_paths(w.REPO, self.info["source_commit"]))
 
-    def test_handoff_two_is_current(self):
-        import make_handoff
-        self.assertEqual(make_handoff.main(["--candidate", "2", "--check"]), 0)
+    def test_only_the_approved_files_differ_from_candidate_2(self):
+        with open(os.path.join(self.dir, self.DIFF), encoding="utf-8") as handle:
+            diff = [line.split("\t")[:2] for line in handle if not line.startswith("#")]
+        self.assertEqual(sorted(p for status, p in diff), sorted(CANDIDATE_3_CHANGES))
+        self.assertEqual({status for status, p in diff}, {"CHANGED"})
 
+    def test_manifest_copy_is_the_one_inside_the_zip(self):
+        import zipfile
+        with open(os.path.join(self.dir, "MANIFEST-3.json"), "rb") as handle:
+            self.assertEqual(handle.read(), zipfile.ZipFile(self.zip).read("MANIFEST.json"))
+
+    def test_connection_name_and_extension_are_candidate_3(self):
+        self.assertEqual(self.info["native_host_name_for_acceptance"], "com.agentrelay.host.rc15c")
+        self.assertEqual(self.info["extension"]["version"], "1.0.3")
+        self.assertTrue(self.info["extension_unchanged_from_candidate_2"])
 
 
 class CandidateIdentityAndBatchTests(unittest.TestCase):
@@ -869,12 +935,23 @@ class CandidateIdentityAndBatchTests(unittest.TestCase):
         self.assertEqual(w.CANDIDATES["1"]["sha256"],
                          "6a1860bad80c42a54740f3a18d165d51faf02e1f641e823177e80a5587338280")
         self.assertEqual(w.CANDIDATES["2"]["build_commit"], "b032ad3b6e17150f56525dfa425f2f830e2f4501")
+        self.assertEqual(w.CANDIDATES["3"]["sha256"],
+                         "3784b11b84f05dc7443caf371ed3c754357ad05c4ab1947bff5064eca511b915")
+        self.assertEqual(w.CANDIDATES["3"]["build_commit"], "2ae459dd64e0eb122ca5931075e8de10877a7522")
+        self.assertEqual(w.CANDIDATES["3"]["host_name"], "com.agentrelay.host.rc15c")
+        self.assertEqual(w.CURRENT_CANDIDATE, "3")
+        self.assertEqual(len({c["host_name"] for c in w.CANDIDATES.values()}), 3)  # separate connection names
 
-    def test_w0_checks_candidate_two_and_candidate_one_separately(self):
+    def test_w0_checks_the_current_candidate_and_every_earlier_one_separately(self):
         facts = w.candidate_checks()
-        self.assertIs(facts["candidate2_zip_sha256_ok"], True)
+        self.assertIs(facts["candidate3_zip_sha256_ok"], True)
+        self.assertIs(facts["candidate2_zip_unchanged"], True)
         self.assertIs(facts["candidate1_zip_unchanged"], True)
-        if w.local_commit(w.CANDIDATES["2"]["build_commit"]):
+        self.assertEqual(sorted(facts), sorted(w.candidate_check_keys()))
+        changed2 = dict(w.CANDIDATES["2"], sha256="0" * 64)
+        with patch.dict(w.CANDIDATES, {"2": changed2}):
+            self.assertIs(w.candidate_checks()["candidate2_zip_unchanged"], False)
+        if w.local_commit(w.CANDIDATES["3"]["build_commit"]):
             self.assertIs(facts["build_commit_in_history"], True)
             self.assertIs(facts["package_unchanged_since_build"], True)
         changed = dict(w.CANDIDATES["1"], sha256="0" * 64)
@@ -884,7 +961,7 @@ class CandidateIdentityAndBatchTests(unittest.TestCase):
     def test_w0_fails_when_candidate_one_original_changed(self):
         changed = dict(w.CANDIDATES["1"], sha256="0" * 64)
         with tempfile.TemporaryDirectory() as root, patch.dict(w.CANDIDATES, {"1": changed}):
-            w.set_context("2", None)
+            w.set_context(w.CURRENT_CANDIDATE, None)
             self.assertEqual(w.main(["--root", root, "--simulate", "env"]), 1)
             result = w.load_results(root)["W0"]
             self.assertEqual(result["status"], "FAIL")
@@ -898,21 +975,60 @@ class CandidateIdentityAndBatchTests(unittest.TestCase):
             attempts = [n for n in os.listdir(w.task_dir(root, "W2")) if n.startswith("attempt-")]
             self.assertEqual(len(attempts), 2)  # both attempts kept; result.json = latest
             self.assertEqual(w.load_results(root)["W2"]["checks"], {"n": 2})
-            w.set_context("2", None)
+            w.set_context(w.CURRENT_CANDIDATE, None)
             second = w.new_batch(root, now=datetime_after(1))
             self.assertNotEqual(first, second)
             self.assertIsNone(w.load_results(root)["W2"])      # a new batch starts empty
-            w.set_context("2", first)
+            w.set_context(w.CURRENT_CANDIDATE, first)
             self.assertEqual(w.load_results(root)["W2"]["batch"], first)
 
     def test_cross_day_resume_reads_the_same_batch(self):
         with tempfile.TemporaryDirectory() as root:
             batch = fresh_batch(root)
             w.write_result(root, "W12", "PASS", simulate=True)
-            w.set_context("2", None)  # a new process on the next day, no --batch
+            w.set_context(w.CURRENT_CANDIDATE, None)  # a new process on the next day, no --batch
             with patch.object(w, "today", return_value="20991231"):
                 self.assertEqual(w.current_batch(root), batch)
                 self.assertEqual(w.load_results(root)["W12"]["batch"], batch)
+
+    def test_candidate_two_evidence_is_read_only_history(self):
+        with tempfile.TemporaryDirectory() as root:
+            w.set_context("2", None)
+            try:
+                for fn in (lambda: w.write_result(root, "W2", "PASS", {}, simulate=False),
+                           lambda: w.store_attempt(root, "W9", "browser-check", "PASS", {}, simulate=False),
+                           lambda: w.new_batch(root)):
+                    with self.assertRaisesRegex(w.HarnessError, "candidate_2_evidence_is_historical_read_only"):
+                        fn()
+            finally:
+                w.set_context(w.CURRENT_CANDIDATE, None)
+            self.assertEqual(w.main(["--root", root, "--candidate", "2", "--simulate", "env"]), 4)
+            self.assertFalse(os.path.exists(os.path.join(root, "evidence", "c2")))
+
+    def test_candidate_two_batch_is_still_readable(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = os.path.join(root, "evidence", "c2", "c2-20261203T102710Z")
+            os.makedirs(os.path.join(base, "W1"))
+            ident = w.CANDIDATES["2"]
+            with open(os.path.join(base, "batch.json"), "w", encoding="utf-8") as handle:
+                json.dump({"batch": "c2-20261203T102710Z", "candidate": "2", "zip_sha256": ident["sha256"],
+                           "build_commit": ident["build_commit"]}, handle)
+            with open(os.path.join(root, "evidence", "c2", "CURRENT"), "w", encoding="utf-8") as handle:
+                handle.write("c2-20261203T102710Z\n")
+            with open(os.path.join(base, "W1", "result.json"), "w", encoding="utf-8") as handle:
+                json.dump({"task": "W1", "status": "PASS", "environment": "windows_real_chrome", "candidate": "2",
+                           "zip_sha256": ident["sha256"], "batch": None}, handle)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(w.main(["--root", root, "--candidate", "2", "verdict"]), 1)
+            doc = json.loads(out.getvalue())
+            self.assertEqual((doc["candidate"], doc["batch"], doc["tasks"]["W1"]),
+                             ("2", "c2-20261203T102710Z", "UNBOUND_BATCH_RERUN"))
+            # a candidate-3 batch id is refused for candidate 2 and vice versa
+            for argv in (["--candidate", "2", "--batch", "c3-20261203T000000Z", "batch"],
+                         ["--batch", "c2-20261203T102710Z", "batch"]):
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(w.main(["--root", root] + argv), 4, argv)
 
     def test_candidate_one_evidence_is_read_only(self):
         with tempfile.TemporaryDirectory() as root:
@@ -921,7 +1037,7 @@ class CandidateIdentityAndBatchTests(unittest.TestCase):
                 with self.assertRaises(w.HarnessError):
                     w.write_result(root, "W2", "PASS", {}, simulate=False)
             finally:
-                w.set_context("2", None)
+                w.set_context(w.CURRENT_CANDIDATE, None)
             self.assertEqual(w.main(["--root", root, "--candidate", "1", "--simulate", "env"]), 4)
 
     def test_tampered_batch_identity_is_refused(self):
@@ -936,12 +1052,12 @@ class CandidateIdentityAndBatchTests(unittest.TestCase):
                 w.write_result(root, "W2", "PASS", simulate=True)
 
     def test_verdict_rejects_results_from_another_candidate_or_batch(self):
-        identity = {"candidate": "2", "batch": "c2-20261203T000000Z", "zip_sha256": w.CANDIDATES["2"]["sha256"]}
+        identity = {"candidate": "3", "batch": "c3-20261203T000000Z", "zip_sha256": w.CANDIDATES["3"]["sha256"]}
         good = dict({"environment": "windows_real_chrome", "status": "PASS"}, **identity)
         results = {t: dict(good) for t in ("W0",) + w.TASKS}
         self.assertEqual(w.verdict(results, identity)[0], "ACCEPTED")
-        for field, value in (("batch", "c2-20261202T000000Z"), ("zip_sha256", w.CANDIDATES["1"]["sha256"]),
-                             ("candidate", "1")):
+        for field, value in (("batch", "c3-20261202T000000Z"), ("zip_sha256", w.CANDIDATES["2"]["sha256"]),
+                             ("candidate", "2")):
             bad = dict(results, W9=dict(good, **{field: value}))
             overall, rows = w.verdict(bad, identity)
             self.assertEqual((overall, dict(rows)["W9"]), ("NOT_ACCEPTED", "WRONG_CANDIDATE_OR_BATCH"))
@@ -954,9 +1070,12 @@ class CandidateIdentityAndBatchTests(unittest.TestCase):
             bogus = os.path.join(root, "x.zip")
             open(bogus, "wb").write(b"not the candidate")
             self.assertEqual(w.main(["--root", root, "--simulate", "ident", "--install-dir", root, "--zip", bogus]), 4)
-            real = os.path.join(w.REPO, "candidate", "rc15", w.CANDIDATES["2"]["zip"])
-            self.assertEqual(w.main(["--root", root, "--simulate", "ident", "--install-dir", root, "--zip", real,
-                                     "--host-name", "com.agentrelay.host.rc15"]), 4)
+            real = os.path.join(w.REPO, "candidate", "rc15", w.CANDIDATES["3"]["zip"])
+            for other in ("com.agentrelay.host.rc15", "com.agentrelay.host.rc15b"):  # candidates 1 and 2
+                self.assertEqual(w.main(["--root", root, "--simulate", "ident", "--install-dir", root, "--zip", real,
+                                         "--host-name", other]), 4)
+            older = os.path.join(w.REPO, "candidate", "rc15", w.CANDIDATES["2"]["zip"])
+            self.assertEqual(w.main(["--root", root, "--simulate", "ident", "--install-dir", root, "--zip", older]), 4)
 
     def test_commands_that_open_a_second_browser_are_refused_for_candidate_two(self):
         with tempfile.TemporaryDirectory() as root:
@@ -968,7 +1087,7 @@ class CandidateIdentityAndBatchTests(unittest.TestCase):
                 out = io.StringIO()
                 with redirect_stdout(out):
                     self.assertEqual(w.main(["--root", root] + argv), 4, argv[0])
-                self.assertIn("use_session_for_candidate_2", out.getvalue())
+                self.assertIn("use_session_for_candidate_3", out.getvalue())
 
     def test_gated_tasks_cannot_be_recorded_as_pass_by_hand(self):
         with tempfile.TemporaryDirectory() as root:
@@ -988,7 +1107,7 @@ def datetime_after(seconds):
 class W4GateTests(unittest.TestCase):
     """Audit item 2: five c2 PASS can never cover a failed or missing 4a/4b."""
 
-    IDENT = {"candidate": "2", "batch": "c2-20261203T000000Z", "zip_sha256": w.CANDIDATES["2"]["sha256"]}
+    IDENT = {"candidate": "3", "batch": "c3-20261203T000000Z", "zip_sha256": w.CANDIDATES["3"]["sha256"]}
 
     def run_(self, status="PASS", **over):
         body = dict({"status": status, "environment": "windows_real_chrome", "result": {}}, **self.IDENT)
@@ -1033,7 +1152,7 @@ class W4GateTests(unittest.TestCase):
 
     def test_evidence_from_another_batch_or_not_windows_fails(self):
         a = self.full()
-        a["c2-breaker_kept"] = [self.run_(batch="c2-20261202T000000Z")]
+        a["c2-breaker_kept"] = [self.run_(batch="c3-20261202T000000Z")]
         self.assertIn("other_candidate_or_batch:c2-breaker_kept", w.evaluate_w4_gate(a, self.IDENT)[1]["problems"])
         a = self.full()
         a["w4-4a"] = [self.run_(environment="simulated")]
@@ -1100,18 +1219,22 @@ class FullScanTests(unittest.TestCase):
 
 
 class HandoffCommandTests(unittest.TestCase):
-    """Audit item 7: every `py -3 <script> ...` command in CODEX-HANDOFF-2 names a real script and
-    only options that script's real --help accepts (scripts from the candidate ZIP or the repo)."""
+    """Audit item 7: every `py -3 <script> ...` command in a handoff names a real script and only
+    options that script's real --help accepts (scripts from that candidate's ZIP or the repo).
+    This class checks CODEX-HANDOFF-2 against the candidate-2 ZIP (historical)."""
+    HANDOFF, CAND = "CODEX-HANDOFF-2.md", "2"
+    # Candidate 2 ships the D15 defect ('%USERPROFILE%' in argparse help); fixed in candidate 3.
+    EXPECTED_HELP_CRASHES = {"install.py", "uninstall.py"}
 
     LINE_RE = __import__("re").compile(r'py -3 (?:-m (\S+)|"?([^"\s]+\.py)"?)(.*)')
 
     def setUp(self):
         import zipfile
         here = os.path.dirname(os.path.abspath(__file__))
-        self.text = Path(here, "CODEX-HANDOFF-2.md").read_text(encoding="utf-8")
+        self.text = Path(here, self.HANDOFF).read_text(encoding="utf-8")
         self.tmp = tempfile.TemporaryDirectory()
         self.src = os.path.join(self.tmp.name, "src")
-        zipfile.ZipFile(os.path.join(w.REPO, "candidate", "rc15", w.CANDIDATES["2"]["zip"])).extractall(self.src)
+        zipfile.ZipFile(os.path.join(w.REPO, "candidate", "rc15", w.CANDIDATES[self.CAND]["zip"])).extractall(self.src)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -1179,8 +1302,12 @@ class HandoffCommandTests(unittest.TestCase):
             checked += 1
         self.assertGreaterEqual(checked, 25)
         self.assertEqual(problems, [])
-        # Reported, not fixed (product frozen): '%USERPROFILE%' in the help text breaks argparse.
-        self.assertEqual(self.help_crashes, {"install.py", "uninstall.py"})
+        self.assertEqual(self.help_crashes, self.EXPECTED_HELP_CRASHES)
+
+
+class Handoff3CommandTests(HandoffCommandTests):
+    """CODEX-HANDOFF-3 against the candidate-3 ZIP: every --help works (D15 fixed)."""
+    HANDOFF, CAND, EXPECTED_HELP_CRASHES = "CODEX-HANDOFF-3.md", "3", set()
 
 
 
@@ -1277,11 +1404,11 @@ class ControlledBrowserHarnessTests(unittest.TestCase):
             code = fn(args)
         return code, json.loads(out.getvalue().splitlines()[-1])
 
-    def test_candidate_2_session_must_connect(self):
+    def test_session_must_connect(self):
         with redirect_stdout(io.StringIO()) as out:
             code = w.main(["--root", self.root, "session", "--node", "n", "--entry", "e", "--profile", self.profile])
         self.assertEqual(code, 4)
-        self.assertIn("candidate_2_session_needs_connect", out.getvalue())
+        self.assertIn("candidate_3_session_needs_connect", out.getvalue())
 
     def test_connect_session_attaches_and_never_owns_the_browser(self):
         code, lines = self.run_session(self.session_args(), "browser w9-before\nbrowser w9-mcp-killed\nquit\n")
@@ -1454,7 +1581,7 @@ class IdentCommandTests(unittest.TestCase):
     def run_ident(self, mutate=None):
         import argparse
         import zipfile
-        zp = os.path.join(w.REPO, "candidate", "rc15", w.CANDIDATES["2"]["zip"])
+        zp = os.path.join(w.REPO, "candidate", "rc15", w.CANDIDATES["3"]["zip"])
         with tempfile.TemporaryDirectory() as tmp:
             root, inst = os.path.join(tmp, "root"), os.path.join(tmp, "cand2-install")
             os.makedirs(root)
@@ -1462,12 +1589,12 @@ class IdentCommandTests(unittest.TestCase):
             with zipfile.ZipFile(zp) as zf:
                 zf.extractall(inst)
             with open(os.path.join(inst, "install-manifest.json"), "w", encoding="utf-8") as handle:
-                json.dump({"host_name": "com.agentrelay.host.rc15b", "dest_dir": inst}, handle)
+                json.dump({"host_name": "com.agentrelay.host.rc15c", "dest_dir": inst}, handle)
             ext = os.path.join(inst, "transport", "extension")
             if mutate:
                 mutate(inst)
             args = argparse.Namespace(root=root, simulate=True, install_dir=inst, zip=zp,
-                                      host_name="com.agentrelay.host.rc15b", ext_dir=ext)
+                                      host_name=None, ext_dir=ext)  # default: the candidate's own name
             with redirect_stdout(io.StringIO()) as out:
                 code = w.cmd_ident(args)
             stored = [f for f in os.listdir(w.task_dir(root, "W0")) if f.startswith("identity-")]
@@ -1506,14 +1633,14 @@ class BatchBindingTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = self.tmp.name
         t0 = datetime.datetime(2026, 12, 3, 10, 0, 0, tzinfo=datetime.timezone.utc)
-        w.set_context("2", None)
+        w.set_context(w.CURRENT_CANDIDATE, None)
         self.a = w.new_batch(self.root, now=t0)
-        w.set_context("2", None)
+        w.set_context(w.CURRENT_CANDIDATE, None)
         self.b = w.new_batch(self.root, now=t0 + datetime.timedelta(seconds=1))  # CURRENT -> b
-        w.set_context("2", None)
+        w.set_context(w.CURRENT_CANDIDATE, None)
 
     def tearDown(self):
-        w.set_context("2", None)
+        w.set_context(w.CURRENT_CANDIDATE, None)
         self.tmp.cleanup()
 
     def cli(self, *args):
@@ -1544,18 +1671,18 @@ class BatchBindingTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual({r["batch"] for _, r in self.records(self.a, "W2")}, {self.a})
         self.assertEqual(self.records(self.b, "W2"), [])
-        code, out = self.cli("--batch", "c2-20990101T000000Z", "record", "--task", "W2", "--status", "FAIL")
+        code, out = self.cli("--batch", "c3-20990101T000000Z", "record", "--task", "W2", "--status", "FAIL")
         self.assertEqual(code, 4)
         self.assertIn("batch_identity_missing", out)
 
     def test_in_process_attempt_and_result_writers_bind_before_stamping(self):
         w.store_attempt(self.root, "W9", "browser-check", "FAIL", {"verified": False}, simulate=True)
         self.assertEqual(w.ACTIVE["batch"], self.b)
-        w.set_context("2", None)
+        w.set_context(w.CURRENT_CANDIDATE, None)
         w.write_result(self.root, "W2", "FAIL", {}, "x", simulate=True)
         self.assertEqual({r["batch"] for _, r in self.records(self.b, "W9") + self.records(self.b, "W2")},
                          {self.b})
-        w.set_context("2", None)
+        w.set_context(w.CURRENT_CANDIDATE, None)
         with self.assertRaises(w.HarnessError) as ctx:
             w.identity_fields()  # never stamps null
         self.assertEqual(str(ctx.exception), "batch_not_bound")
@@ -1613,7 +1740,7 @@ class BatchBindingTests(unittest.TestCase):
 
     def test_recovery_on_a_later_date_uses_the_same_batch(self):
         w.write_result(self.root, "W6", "FAIL", {}, "day 1", simulate=True)
-        w.set_context("2", None)  # a new process on the next day
+        w.set_context(w.CURRENT_CANDIDATE, None)  # a new process on the next day
         with patch.object(w, "today", return_value="20261205"):
             w.write_result(self.root, "W6", "FAIL", {}, "day 3", simulate=True)
             self.assertEqual(w.load_results(self.root)["W6"]["notes"], "day 3")
@@ -1622,12 +1749,12 @@ class BatchBindingTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.root, "evidence", "20261205")))
 
     def test_verdict_checks_the_bound_batch_and_flags_unbound_history(self):
-        good = {"environment": "windows_real_chrome", "status": "PASS", "candidate": "2",
-                "zip_sha256": w.CANDIDATES["2"]["sha256"]}
+        good = {"environment": "windows_real_chrome", "status": "PASS", "candidate": "3",
+                "zip_sha256": w.CANDIDATES["3"]["sha256"]}
         results = {t: dict(good, batch=self.b) for t in ("W0",) + w.TASKS}
         results["W1"] = dict(good, batch=None)        # written before the fix
         results["W2"] = dict(good, batch=self.a)      # another batch's record
-        overall, rows = w.verdict(results, {"candidate": "2", "zip_sha256": good["zip_sha256"], "batch": self.b})
+        overall, rows = w.verdict(results, {"candidate": "3", "zip_sha256": good["zip_sha256"], "batch": self.b})
         rows = dict(rows)
         self.assertEqual(overall, "NOT_ACCEPTED")
         self.assertEqual((rows["W0"], rows["W1"], rows["W2"], rows["W3"]),
