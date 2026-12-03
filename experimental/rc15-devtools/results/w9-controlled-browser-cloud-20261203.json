@@ -1,0 +1,234 @@
+{
+ "environment": "cloud Linux, headless Chrome for Testing 151.0.7922.10, chrome-devtools-mcp 1.15.0 (pinned), node v22.23.4, real orchestrator/file_log.py",
+ "evidence_class": "linux_real_chrome (labelled simulated by the harness; NOT Windows acceptance)",
+ "expected_gate_result": "FAIL, only because nothing here is Windows (not_windows:*, and the kill record is not Windows)",
+ "measured_utc": "2026-12-03T09:39Z",
+ "result": {
+  "after_quit_status": {
+   "browser_processes": 1,
+   "devtools_clients": 0,
+   "identity": {
+    "chrome_sha256_12": "888bc05a6af7",
+    "create_digest": "6259c3759b0a",
+    "pid": 541,
+    "port": 44715,
+    "session_digest": "249d547ee5a8"
+   },
+   "label": "check",
+   "mcp_clients": 0,
+   "source": "cli",
+   "verified": true
+  },
+  "after_relay": {
+   "browser_processes": 1,
+   "devtools_clients": 0,
+   "identity": {
+    "chrome_sha256_12": "888bc05a6af7",
+    "create_digest": "6259c3759b0a",
+    "pid": 541,
+    "port": 44715,
+    "session_digest": "249d547ee5a8"
+   },
+   "label": "w9-after-relay",
+   "ledger": {
+    "ledger_ok": true,
+    "ledger_problems": 0,
+    "ledger_records": 12,
+    "uncertain": 0
+   },
+   "mcp_clients": 0,
+   "source": "cli",
+   "verified": true
+  },
+  "after_restart": {
+   "browser_processes": 1,
+   "devtools_clients": 1,
+   "identity": {
+    "chrome_sha256_12": "888bc05a6af7",
+    "create_digest": "6259c3759b0a",
+    "pid": 541,
+    "port": 44715,
+    "session_digest": "249d547ee5a8"
+   },
+   "label": "w9-after-mcp-restart",
+   "ledger": {
+    "ledger_ok": true,
+    "ledger_problems": 0,
+    "ledger_records": 12,
+    "uncertain": 0
+   },
+   "mcp_clients": 1,
+   "page_kinds": {
+    "browser_internal": 1,
+    "extension_page": 0,
+    "web_page": 2
+   },
+   "session_spawns": 2,
+   "session_state": "ready",
+   "source": "session",
+   "verified": true
+  },
+  "after_stop": {
+   "label": "check",
+   "reason": "no_browser_lease",
+   "source": "cli",
+   "verified": false
+  },
+  "before": {
+   "browser_processes": 1,
+   "devtools_clients": 1,
+   "identity": {
+    "chrome_sha256_12": "888bc05a6af7",
+    "create_digest": "6259c3759b0a",
+    "pid": 541,
+    "port": 44715,
+    "session_digest": "249d547ee5a8"
+   },
+   "label": "w9-before",
+   "ledger": {
+    "ledger_ok": true,
+    "ledger_problems": 0,
+    "ledger_records": 4,
+    "uncertain": 0
+   },
+   "mcp_clients": 1,
+   "page_kinds": {
+    "browser_internal": 1,
+    "extension_page": 0,
+    "web_page": 2
+   },
+   "session_spawns": 1,
+   "session_state": "ready",
+   "source": "session",
+   "verified": true
+  },
+  "gate": [
+   1,
+   {
+    "W9": "FAIL",
+    "checks": {
+     "browser": {
+      "chrome_sha256_12": "888bc05a6af7",
+      "create_digest": "6259c3759b0a",
+      "pid": 541,
+      "port": 44715,
+      "session_digest": "249d547ee5a8"
+     },
+     "ledger_records": [
+      4,
+      8,
+      12,
+      12
+     ],
+     "problems": [
+      "not_windows:w9-before",
+      "not_windows:w9-mcp-killed",
+      "not_windows:w9-after-relay",
+      "not_windows:w9-after-mcp-restart",
+      "mcp_kill_missing"
+     ],
+     "replied": 6,
+     "sent": 6,
+     "unverified": {}
+    }
+   }
+  ],
+  "kill": [
+   0,
+   {
+    "browser_pid": 541,
+    "killed": 1,
+    "mcp_kill": "done"
+   }
+  ],
+  "killed": {
+   "browser_processes": 1,
+   "devtools_clients": 0,
+   "identity": {
+    "chrome_sha256_12": "888bc05a6af7",
+    "create_digest": "6259c3759b0a",
+    "pid": 541,
+    "port": 44715,
+    "session_digest": "249d547ee5a8"
+   },
+   "label": "w9-mcp-killed",
+   "ledger": {
+    "ledger_ok": true,
+    "ledger_problems": 0,
+    "ledger_records": 8,
+    "uncertain": 0
+   },
+   "mcp_clients": 0,
+   "source": "cli",
+   "verified": true
+  },
+  "leakscan": [
+   0,
+   {
+    "leaks": []
+   }
+  ],
+  "s2_ready": "ready",
+  "second_start_refused": [
+   2,
+   {
+    "browser": "refused",
+    "reason": "browser_already_running"
+   }
+  ],
+  "seconds": 28.7,
+  "session_without_connect": "{\"refused\": \"candidate_2_session_needs_connect\"}",
+  "smoke": [
+   0,
+   {
+    "browser_smoke": "PASS",
+    "steps": {
+     "attached_after_kill": {
+      "browser_processes": 1,
+      "devtools_clients": 0,
+      "mcp_clients": 0
+     },
+     "attached_after_reconnect": {
+      "browser_processes": 1,
+      "devtools_clients": 1,
+      "mcp_clients": 1
+     },
+     "attached_before": {
+      "browser_processes": 1,
+      "devtools_clients": 1,
+      "mcp_clients": 1
+     },
+     "connect_pages": true,
+     "reconnect_pages": true,
+     "same_browser_after_kill": true,
+     "same_browser_after_quit": true,
+     "spawns": 2,
+     "stop": true
+    }
+   }
+  ],
+  "start": [
+   0,
+   {
+    "browser": "started",
+    "identity": {
+     "chrome_sha256_12": "888bc05a6af7",
+     "create_digest": "6259c3759b0a",
+     "pid": 541,
+     "port": 44715,
+     "session_digest": "249d547ee5a8"
+    }
+   }
+  ],
+  "stop": [
+   0,
+   {
+    "browser": "stop",
+    "pid": 541,
+    "stopped": true
+   }
+  ]
+ },
+ "stand_ins": "two fixture tabs instead of the logged-in sites; file_log send-intent/send-confirm pairs instead of real relay sends",
+ "what": "W9 option A rehearsal through the real harness commands (experimental/windows-handoff/w9_cloud_rehearsal.py)"
+}

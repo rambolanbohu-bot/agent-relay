@@ -383,14 +383,21 @@ def check_service_worker(session, own_extension_id, snapshot=None):
 
 
 def _host_signal(lines):
-    disconnected = [t for t in lines if "native host disconnected" in t]
-    if any(HOST_NOT_FOUND in t for t in disconnected):
-        return "native_host_not_registered"
-    if disconnected:
-        return "native_host_disconnected"
-    if any("native host connected" in t for t in lines):
+    """The CURRENT link state: the latest connect/disconnect after the last circuit reset.
+
+    In connect mode the relay browser (and its worker console) outlives MCP sessions, so an old
+    "host not found" from before the Native Host was installed must not outvote a later connect."""
+    resets = [i for i, t in enumerate(lines) if "circuit reset" in t]
+    recent = lines[resets[-1] + 1:] if resets else lines
+    events = [t for t in recent if "native host disconnected" in t or "native host connected" in t]
+    if not events:
+        return "no_signal"
+    last = events[-1]
+    if "native host connected" in last:
         return "native_host_connected"
-    return "no_signal"
+    if HOST_NOT_FOUND in last:
+        return "native_host_not_registered"
+    return "native_host_disconnected"
 
 
 @_guard

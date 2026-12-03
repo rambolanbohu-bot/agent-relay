@@ -669,7 +669,7 @@ class ExtensionIdentityTests(unittest.TestCase):
             self.write(tmp, permissions=["nativeMessaging", "tabs", "storage", "debugger"])
             self.assertEqual(w.check_extension_identity(tmp), ["extension_permissions_differ"])
             self.write(tmp, host_permissions=["<all_urls>"])
-            self.assertEqual(w.check_extension_identity(tmp), ["extension_host_permissions_differ"])
+            self.assertEqual(w.check_extension_identity(tmp), ["ext_host_permissions_differ"])
             self.assertEqual(w.check_extension_identity(os.path.join(tmp, "none")),
                              ["extension_manifest_unreadable"])
 
@@ -681,7 +681,7 @@ class ExtensionIdentityTests(unittest.TestCase):
             with zipfile.ZipFile(zp, "w") as zf:
                 zf.writestr("transport/extension/manifest.json", raw + b" ")
             self.assertEqual(w.check_extension_identity(os.path.join(tmp, "ext"), zp),
-                             ["extension_manifest_differs_from_candidate"])
+                             ["ext_manifest_not_candidate"])
 
     def test_repository_extension_is_the_candidate_two_extension(self):
         self.assertEqual(w.check_extension_identity(os.path.join(w.REPO, "transport", "extension")), [])
@@ -1108,7 +1108,7 @@ class HandoffCommandTests(unittest.TestCase):
     def setUp(self):
         import zipfile
         here = os.path.dirname(os.path.abspath(__file__))
-        self.text = open(os.path.join(here, "CODEX-HANDOFF-2.md"), encoding="utf-8").read()
+        self.text = Path(here, "CODEX-HANDOFF-2.md").read_text(encoding="utf-8")
         self.tmp = tempfile.TemporaryDirectory()
         self.src = os.path.join(self.tmp.name, "src")
         zipfile.ZipFile(os.path.join(w.REPO, "candidate", "rc15", w.CANDIDATES["2"]["zip"])).extractall(self.src)
@@ -1203,3 +1203,292 @@ class UniqueEvidenceNameTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ControlledBrowserHarnessTests(unittest.TestCase):
+    """W9 option A in the harness: connect sessions, snapshots, precise MCP kill, W9 gate. SIMULATED."""
+
+    def setUp(self):
+        import argparse
+        import time as _time
+        sys.path.insert(0, os.path.join(w.REPO, "experimental", "rc15-devtools"))
+        import devtools_browser as b
+        import fake_mcp
+        from devtools_session import create_dedicated_profile
+        from test_devtools_browser import CREATE, EXE, PID, PORT, SESSION, WS, FakePlatform, good_probe
+        self.b, self.fake, self.PID = b, fake_mcp, PID
+        self.tmp = tempfile.mkdtemp(prefix="rc15-w9-")
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
+        self.root = os.path.join(self.tmp, "root")
+        os.makedirs(self.root)
+        fresh_batch(self.root)
+        self.profile = b.verify_profile(create_dedicated_profile(os.path.join(self.tmp, "profile")))
+        self.platform = FakePlatform(self.profile)
+        with open(os.path.join(self.profile, b.PORT_FILE), "w", encoding="utf-8") as handle:
+            handle.write("%d\n%s\n" % (PORT, WS))
+        with open(os.path.join(self.profile, b.LEASE_NAME), "w", encoding="utf-8") as handle:
+            json.dump({"schema": b.LEASE_SCHEMA, "session": SESSION, "pid": PID, "create": CREATE,
+                       "exe": os.path.realpath(EXE), "exe_sha256": "f" * 64, "profile": self.profile,
+                       "port": PORT, "ws_path": WS, "started": _time.time() - 5}, handle)
+        self.ledger = {"records": 10}
+        self.ns = argparse.Namespace
+        self.common = dict(root=self.root, simulate=True, profile=self.profile, browser_platform=self.platform,
+                           browser_probe=good_probe, extension_id=fake_mcp.EXT_ID, skill_root=None,
+                           ledger_runner=self.ledger_runner)
+
+    def ledger_runner(self, cmd, timeout=None):
+        if "verify" in cmd:
+            return 0, json.dumps({"records": self.ledger["records"], "problems": [], "ok": True})
+        return 0, json.dumps({"uncertain": []})
+
+    def args(self, **over):
+        return self.ns(**dict(self.common, **over))
+
+    def session_args(self, **over):
+        from devtools_session import DevToolsSession
+        pages = ("## Pages\n1: https://chatgpt.com/c/x [selected]\n2: https://muse.ai/x\n"
+                 "## Extension Service Workers\nsw-1: chrome-extension://%s/background.js" % self.fake.EXT_ID)
+        self.made, self.clients = [], []
+
+        def make(node, entry, **kwargs):
+            self.made.append(kwargs)
+
+            def client():
+                self.clients.append(self.fake.FakeClient(responses={"list_pages": self.fake.text(pages)}))
+                return self.clients[-1]
+            return DevToolsSession(node, entry, client_factory=client, sleep=lambda s: None,
+                                   browser_verify=lambda p: self.b.verify(p, self.platform, self.common["browser_probe"]),
+                                   **kwargs)
+        now = [0.0]
+        base = dict(self.common, node="node", entry="entry", headed=False, extension_dir=None, settle_seconds=5.0,
+                    max_minutes=5.0, control_file=None, connect=True, session_factory=make,
+                    clock=lambda: now[0], sleep=lambda sec: now.__setitem__(0, now[0] + sec))
+        base.update(over)
+        return self.ns(**base)
+
+    def run_session(self, args, commands):
+        out = io.StringIO()
+        with patch.object(w.sys, "stdin", io.StringIO(commands)), redirect_stdout(out):
+            code = w.cmd_session(args)
+        return code, [json.loads(l) for l in out.getvalue().splitlines() if l.strip()]
+
+    def quiet(self, fn, args):
+        with redirect_stdout(io.StringIO()) as out:
+            code = fn(args)
+        return code, json.loads(out.getvalue().splitlines()[-1])
+
+    def test_candidate_2_session_must_connect(self):
+        with redirect_stdout(io.StringIO()) as out:
+            code = w.main(["--root", self.root, "session", "--node", "n", "--entry", "e", "--profile", self.profile])
+        self.assertEqual(code, 4)
+        self.assertIn("candidate_2_session_needs_connect", out.getvalue())
+
+    def test_connect_session_attaches_and_never_owns_the_browser(self):
+        code, lines = self.run_session(self.session_args(), "browser w9-before\nbrowser w9-mcp-killed\nquit\n")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.made, [{"browser_profile": self.profile}])
+        snap = lines[1]
+        self.assertEqual((snap["browser"], snap["status"]), ("w9-before", "PASS"))
+        self.assertEqual(snap["result"]["source"], "session")
+        self.assertEqual(snap["result"]["page_kinds"]["web_page"], 2)
+        self.assertEqual(snap["result"]["identity"]["pid"], self.PID)
+        self.assertEqual(lines[2]["error"], "usage")  # killed/after-relay never come from the session
+        self.assertEqual(self.platform.terminated, [])
+        self.assertEqual(len(w.load_attempts(self.root, "W9", "browser-w9-before")), 1)
+
+    def test_connect_session_refuses_browser_options_and_unverified_browsers(self):
+        code, lines = self.run_session(self.session_args(headed=True), "quit\n")
+        self.assertEqual(code, 2)
+        self.platform.procs[self.PID]["create"] = "other"
+        code, lines = self.run_session(self.session_args(), "quit\n")
+        self.assertEqual(code, 2)
+        self.assertEqual(lines[0]["reason"], "browser_identity_unverified:browser_pid_reused")
+
+    def test_reset_reverifies_a_restarted_browser(self):
+        code, lines = self.run_session(self.session_args(), "pages\nreset\nstatus\nquit\n")
+        self.assertEqual(lines[2]["session_state"], "ready")
+        self.assertEqual(lines[2]["pages"]["page_kinds"]["web_page"], 2)
+        self.assertEqual(len(self.clients), 2)  # reset ended MCP; the next call re-verified and respawned
+        self.assertEqual(self.platform.terminated, [])
+
+    def test_launch_session_has_no_browser_command(self):
+        state = {"args": self.session_args(), "session": None, "connect": False}
+        self.assertEqual(w.run_session_command(state, ["browser", "w9-before"])["refused"],
+                         "browser_snapshot_needs_connect_session")
+
+    def test_browser_status_is_cli_only_for_mcp_down_labels(self):
+        with self.assertRaises(w.HarnessError):
+            w.cmd_browser_status(self.args(label="w9-before"))
+        code, out = self.quiet(w.cmd_browser_status, self.args(label="w9-mcp-killed"))
+        self.assertEqual(code, 0)
+        self.assertEqual(out["result"]["source"], "cli")
+        self.assertEqual(out["result"]["mcp_clients"], 0)
+        self.assertNotIn(self.tmp, json.dumps(out))  # digests and numbers only
+        self.platform.procs[self.PID]["cmdline"] = "chrome --user-data-dir=" + self.profile  # no session switch
+        code, out = self.quiet(w.cmd_browser_status, self.args(label="check"))
+        self.assertEqual((code, out["result"]["reason"]), (1, "browser_session_mismatch"))
+
+    def test_mcp_kill_targets_only_mcp_attached_to_this_browser(self):
+        self.platform.clients = [(501, "node.exe"), (502, "python.exe"), (self.PID, "chrome.exe")]
+        code, out = self.quiet(w.cmd_mcp_kill, self.args())
+        self.assertEqual((code, out["killed"]), (0, 1))
+        self.assertEqual(self.platform.terminated, [501])
+        self.platform.clients = []
+        code, out = self.quiet(w.cmd_mcp_kill, self.args())
+        self.assertEqual((code, out["mcp_kill"]), (1, "no_mcp_attached"))
+        self.platform.procs[self.PID]["create"] = "reused"
+        code, out = self.quiet(w.cmd_mcp_kill, self.args())
+        self.assertEqual((code, out["reason"]), (2, "browser_pid_reused"))
+        self.assertEqual(self.platform.terminated, [501])
+
+    def test_w9_pass_cannot_be_typed_in(self):
+        with self.assertRaises(w.HarnessError):
+            w.cmd_record(self.ns(root=self.root, task="W9", status="PASS", note="", simulate=True))
+
+    # --- the gate, on synthetic attempt bodies (pure function) ---------------------------------
+    def snaps(self, change=None):
+        change = change or {}
+        ident = {"pid": 7, "create_digest": "a" * 12, "session_digest": "b" * 12, "chrome_sha256_12": "c" * 12,
+                 "port": 5}
+        base = dict(w.identity_fields(), environment="windows_real_chrome", status="PASS")
+
+        def snap(t, label, source, mcp, records, **extra):
+            res = dict({"label": label, "source": source, "verified": True, "identity": dict(ident),
+                        "mcp_clients": mcp, "devtools_clients": mcp, "browser_processes": 1,
+                        "ledger": {"ledger_ok": True, "ledger_records": records, "ledger_problems": 0,
+                                   "uncertain": 0}}, **extra)
+            return dict(base, recorded_utc="2026-12-03T10:0%d:00+00:00" % t, result=res)
+        out = {"w9-before": [snap(1, "w9-before", "session", 1, 4, page_kinds={"web_page": 2}, session_spawns=1)],
+               "w9-mcp-killed": [snap(3, "w9-mcp-killed", "cli", 0, 6)],
+               "w9-after-relay": [snap(4, "w9-after-relay", "cli", 0, 16)],
+               "w9-after-mcp-restart": [snap(5, "w9-after-mcp-restart", "session", 1, 16,
+                                             page_kinds={"web_page": 2}, session_spawns=2)]}
+        kills = [dict(base, recorded_utc="2026-12-03T10:02:00+00:00", result={"killed": 1})]
+        for (label, key), value in change.items():
+            if key == "recorded_utc":
+                out[label][-1][key] = value
+            elif key == "identity_pid":
+                out[label][-1]["result"]["identity"]["pid"] = value
+            else:
+                out[label][-1]["result"][key] = value
+        return out, kills
+
+    def gate(self, change=None, sent=6, replied=6, kills=None):
+        snaps, default_kills = self.snaps(change)
+        return w.evaluate_w9(snaps, default_kills if kills is None else kills, w.identity_fields(), sent, replied)
+
+    def test_every_refusal_and_problem_code_passes_the_evidence_scan(self):
+        import re
+        sources = [Path(w.REPO, "experimental", "rc15-devtools", "devtools_browser.py").read_text(encoding="utf-8"),
+                   Path(w.__file__).read_text(encoding="utf-8")]
+        codes = set()
+        for text in sources:
+            codes |= set(re.findall(r'_refuse\("([^"]+)"\)', text))
+            codes |= set(re.findall(r'problems\.append\("([a-z0-9_]+)', text))
+        self.assertGreater(len(codes), 30)
+        for code in codes:
+            self.assertEqual(w.find_evidence_leaks({"reason": code + ":w9-after-mcp-restart"}), [], code)
+
+    def test_w9_gate_passes_only_the_full_procedure(self):
+        status, checks = self.gate()
+        self.assertEqual((status, checks["problems"]), ("PASS", []))
+        self.assertEqual(checks["ledger_records"], [4, 6, 16, 16])
+
+    def test_w9_gate_failures(self):
+        cases = [
+            ({("w9-after-mcp-restart", "identity_pid"): 8}, "browser_identity_changed"),
+            ({("w9-mcp-killed", "mcp_clients"): 1}, "mcp_attached:w9-mcp-killed"),
+            ({("w9-after-relay", "mcp_clients"): 1}, "mcp_attached:w9-after-relay"),
+            ({("w9-before", "mcp_clients"): 0}, "mcp_not_attached_before"),
+            ({("w9-after-mcp-restart", "mcp_clients"): 2}, "mcp_not_reattached_once"),
+            ({("w9-after-mcp-restart", "session_spawns"): 1}, "mcp_not_restarted"),
+            ({("w9-after-mcp-restart", "browser_processes"): 2}, "browser_count_not_1:w9-after-mcp-restart"),
+            ({("w9-after-mcp-restart", "page_kinds"): {"web_page": 1}}, "test_tabs_not_kept"),
+            ({("w9-after-relay", "ledger"): {"ledger_ok": True, "ledger_records": 6, "uncertain": 0}},
+             "relay_stalled_while_mcp_down"),
+            ({("w9-after-mcp-restart", "ledger"): {"ledger_ok": True, "ledger_records": 17, "uncertain": 0}},
+             "ledger_changed_by_mcp_restart"),
+            ({("w9-after-relay", "ledger"): {"ledger_ok": False, "ledger_records": 16, "uncertain": 0}},
+             "ledger_not_clean:w9-after-relay"),
+            ({("w9-after-relay", "ledger"): {"ledger_ok": True, "ledger_records": 16, "uncertain": 1}},
+             "ledger_not_clean:w9-after-relay"),
+            ({("w9-mcp-killed", "source"): "session"}, "wrong_source:w9-mcp-killed"),
+            ({("w9-before", "verified"): False}, "browser_not_verified:w9-before"),
+            ({("w9-before", "recorded_utc"): "2026-12-03T10:09:00+00:00"}, "snapshots_out_of_order"),
+        ]
+        for change, problem in cases:
+            status, checks = self.gate(change)
+            self.assertEqual(status, "FAIL", problem)
+            self.assertIn(problem, checks["problems"])
+        self.assertIn("relay_not_6_sent_6_replied", self.gate(sent=5)[1]["problems"])
+        self.assertIn("mcp_kill_missing", self.gate(kills=[])[1]["problems"])
+        snaps, kills = self.snaps()
+        del snaps["w9-after-relay"]
+        self.assertIn("missing:w9-after-relay", w.evaluate_w9(snaps, kills, w.identity_fields(), 6, 6)[1]["problems"])
+        snaps, kills = self.snaps()
+        snaps["w9-before"][-1]["environment"] = "simulated"
+        self.assertIn("not_windows:w9-before", w.evaluate_w9(snaps, kills, w.identity_fields(), 6, 6)[1]["problems"])
+
+    def test_w9_gate_end_to_end_simulated_is_never_a_pass(self):
+        """Real commands, fake OS: the simulated label alone keeps W9 from passing."""
+        os.makedirs(os.path.join(self.tmp, "orchestrator"), exist_ok=True)
+        Path(self.tmp, "orchestrator", "file_log.py").write_text("", encoding="utf-8")
+        code, _ = self.run_session(self.session_args(skill_root=self.tmp), "browser w9-before\nquit\n")
+        self.assertEqual(code, 0)
+        self.platform.clients = [(501, "node.exe")]
+        self.quiet(w.cmd_mcp_kill, self.args())
+        self.platform.clients = []
+        self.quiet(w.cmd_browser_status, self.args(label="w9-mcp-killed", skill_root=self.tmp))
+        self.ledger["records"] = 22
+        self.quiet(w.cmd_browser_status, self.args(label="w9-after-relay", skill_root=self.tmp))
+        code, out = self.quiet(w.cmd_w9_gate, self.args(sent=6, replied=6))
+        self.assertEqual(out["W9"], "FAIL")
+        self.assertIn("missing:w9-after-mcp-restart", out["checks"]["problems"])
+        self.assertIn("not_windows:w9-before", out["checks"]["problems"])
+
+
+class IdentCommandTests(unittest.TestCase):
+    """`ident` end to end on the real Candidate 2 ZIP: its evidence must pass the leak scan
+    (a 33-character key used to make every real run stop with evidence_leak)."""
+
+    def run_ident(self, mutate=None):
+        import argparse
+        import zipfile
+        zp = os.path.join(w.REPO, "candidate", "rc15", w.CANDIDATES["2"]["zip"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root, inst = os.path.join(tmp, "root"), os.path.join(tmp, "cand2-install")
+            os.makedirs(root)
+            fresh_batch(root)
+            with zipfile.ZipFile(zp) as zf:
+                zf.extractall(inst)
+            with open(os.path.join(inst, "install-manifest.json"), "w", encoding="utf-8") as handle:
+                json.dump({"host_name": "com.agentrelay.host.rc15b", "dest_dir": inst}, handle)
+            ext = os.path.join(inst, "transport", "extension")
+            if mutate:
+                mutate(inst)
+            args = argparse.Namespace(root=root, simulate=True, install_dir=inst, zip=zp,
+                                      host_name="com.agentrelay.host.rc15b", ext_dir=ext)
+            with redirect_stdout(io.StringIO()) as out:
+                code = w.cmd_ident(args)
+            stored = [f for f in os.listdir(w.task_dir(root, "W0")) if f.startswith("identity-")]
+            return code, json.loads(out.getvalue()), stored
+
+    def test_matching_install_passes_and_is_stored(self):
+        code, out, stored = self.run_ident()
+        self.assertEqual((code, out["identity"]), (0, "PASS"), out)
+        self.assertTrue(out["checks"]["install_dir_not_rc14"])
+        self.assertEqual(len(stored), 1)
+
+    def test_failing_install_is_reported_not_refused(self):
+        def mutate(inst):
+            path = os.path.join(inst, "transport", "extension", "manifest.json")
+            with open(path, "rb") as handle:
+                data = json.loads(handle.read())
+            data["host_permissions"] = ["<all_urls>"]
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(data, handle)
+        code, out, stored = self.run_ident(mutate)
+        self.assertEqual((code, out["identity"]), (1, "FAIL"))
+        self.assertIn("ext_host_permissions_differ", out["checks"]["extension_identity_problems"])
+        self.assertIn("loaded:ext_manifest_not_candidate", out["checks"]["extension_identity_problems"])
+        self.assertEqual(len(stored), 1)

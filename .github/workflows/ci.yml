@@ -5,8 +5,10 @@ name: ci
 #   experimental  RC15 DevTools diagnostics under experimental/ (simulated)
 #   dist          builds a clean release directory from the Git tree and runs the
 #                 core suite INSIDE it (a source checkout is not a release)
-# Real-environment tests (real Chrome on Windows, live Kiro) are NOT run here.
-# See experimental/WINDOWS-ACCEPTANCE-TASKS.md. A green run is never Windows
+#   controlled-browser  W9 option A against the runner's real Chrome + pinned MCP
+#                 (fixture pages, no accounts)
+# User-machine tests (logged-in sites, real relay, live Kiro) are NOT run here.
+# See experimental/windows-handoff/CODEX-HANDOFF-2.md. A green run is never Windows
 # acceptance of the browser extension or Native Host.
 
 on:
@@ -114,3 +116,68 @@ jobs:
           node-version: "22"
       - name: build release directory from the Git tree and run core tests inside it
         run: python tests/build_dist.py --out build/dist --verify
+
+  controlled-browser:
+    # W9 option A on REAL Chrome (runner's installed stable) + the pinned chrome-devtools-mcp:
+    # the relay browser's lifetime is independent of MCP; identity checks refuse everything
+    # else. Fixture pages only, no accounts. Still NOT Windows user-machine acceptance.
+    name: controlled browser, real Chrome (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            chrome: 'C:\Program Files\Google\Chrome\Application\chrome.exe'
+            sandbox: ""
+          - os: ubuntu-latest
+            chrome: /opt/google/chrome/chrome      # the binary; /usr/bin/google-chrome is a wrapper script
+            sandbox: "--no-sandbox"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: install the pinned chrome-devtools-mcp and check its integrity
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir mcp && cd mcp
+          npm init -y > /dev/null
+          npm install chrome-devtools-mcp@1.15.0 --save-exact --no-audit --no-fund
+          node -e "
+            const lock = require('./package-lock.json');
+            const got = lock.packages['node_modules/chrome-devtools-mcp'].integrity;
+            const want = 'sha512-aTzn91oqq4e/uHE8NJvXF21yGS4svisILdBisKJ1jx1BZEuxRbuZTokCAYe2cD7KimB3MY/PTJH4gkIPMu67Pw==';
+            if (got !== want) { console.error('integrity mismatch: ' + got); process.exit(1); }
+            const p = require('./node_modules/chrome-devtools-mcp/package.json');
+            const bin = typeof p.bin === 'string' ? p.bin : Object.values(p.bin)[0];
+            const entry = require('path').resolve('node_modules/chrome-devtools-mcp', bin);
+            require('fs').appendFileSync(process.env.GITHUB_ENV, 'RC15_REAL_ENTRY=' + entry + '\n');
+            require('fs').appendFileSync(process.env.GITHUB_ENV, 'RC15_REAL_NODE=' + process.execPath + '\n');
+          "
+      - name: Chrome version
+        run: |
+          echo "RC15_REAL_CHROME=${{ matrix.chrome }}" >> "$GITHUB_ENV"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            powershell -NoProfile -Command "(Get-Item '${{ matrix.chrome }}').VersionInfo.ProductVersion"
+          else
+            "${{ matrix.chrome }}" --version
+          fi
+      - name: real-browser lifecycle and refusal tests
+        working-directory: experimental/rc15-devtools
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          RC15_REAL_REQUIRED: "1"
+        run: python -m unittest -v test_devtools_browser test_real_browser_lifecycle
+      - name: full W9 procedure through the harness (labelled simulated)
+        working-directory: experimental/windows-handoff
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python w9_cloud_rehearsal.py ${{ matrix.sandbox }}

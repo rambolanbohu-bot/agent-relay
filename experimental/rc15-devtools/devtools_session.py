@@ -144,17 +144,39 @@ def build_flags(extra_flags=(), dedicated_profile=None, headless=True):
     return tuple(flags)
 
 
+def connect_flags(profile):
+    """The ONLY way --autoConnect / --userDataDir reach the MCP server: built here, for a profile
+    that devtools_browser.verify() has just confirmed. extra_flags can never carry them."""
+    return ("--autoConnect", "--userDataDir=" + profile, "--categoryExtensions",
+            "--no-usage-statistics", "--no-performance-crux", "--redactNetworkHeaders")
+
+
 class DevToolsSession:
     """One MCP server process, observe-only."""
 
     def __init__(self, node, entry, extra_flags=(), client_factory=None,
                  timeout=30, max_restarts=2, backoff=(1.0, 2.0),
-                 sleep=time.sleep, dedicated_profile=None, headless=True):
-        self.flags = build_flags(extra_flags, dedicated_profile, headless)
+                 sleep=time.sleep, dedicated_profile=None, headless=True,
+                 browser_profile=None, browser_verify=None, browser_quick_check=None):
+        self._browser_profile, self._browser_verify, self._lease = None, None, None
+        if browser_profile is not None:
+            # Connect mode (W9 option A): attach to the controlled test browser started by
+            # devtools_browser; MCP never owns its lifetime.
+            if extra_flags or dedicated_profile is not None:
+                raise DevToolsUnavailable("connect_mode_takes_no_other_flags")
+            import devtools_browser
+            self._browser_verify = browser_verify or devtools_browser.verify
+            self._browser_quick_check = browser_quick_check or devtools_browser.quick_check
+            lease = self._verified_lease(browser_profile)
+            self._browser_profile = lease["profile"]
+            self.flags = connect_flags(self._browser_profile)
+        else:
+            self.flags = build_flags(extra_flags, dedicated_profile, headless)
         # With a dedicated profile the MCP-launched Chrome IS the relay browser (W3-W14). Ending
         # the MCP process closes that Chrome (measured: 1 -> 0 browsers within 5 s), so a merely
         # slow/hung server is never terminated by this session; only close() ends it.
-        self.owns_relay_browser = dedicated_profile is not None
+        self.owns_relay_browser = dedicated_profile is not None and browser_profile is None
+        self.connect_mode = browser_profile is not None
         self._node, self._entry, self._timeout = node, entry, timeout
         self._factory = client_factory or self._default_factory
         self._max_restarts = max_restarts
@@ -164,6 +186,7 @@ class DevToolsSession:
         self._lock = threading.RLock()
         self.state = "stopped"
         self.restarts = 0
+        self.spawns = 0
         self.tools = frozenset()
         self.last_reason = None
         # Set by devtools_diagnostics.observe_service_worker once this browser
@@ -173,9 +196,24 @@ class DevToolsSession:
     def _default_factory(self):
         return StdioClient(self._node, self._entry, self._timeout, self.flags)
 
+    def _verified_lease(self, profile):
+        try:
+            return self._browser_verify(profile)
+        except DevToolsUnavailable as error:
+            raise DevToolsUnavailable("browser_identity_unverified:" + error.reason) from None
+
+    def browser_identity(self):
+        """Connect mode only: the verified lease (raises if the browser can no longer be confirmed)."""
+        if not self.connect_mode:
+            raise DevToolsUnavailable("not_connect_mode")
+        return self._verified_lease(self._browser_profile)
+
     # -- lifecycle -------------------------------------------------------
     def _spawn(self):
         client = None
+        if self.connect_mode:
+            # Every (re)connect re-proves the target is still THIS test browser.
+            self._lease = self._verified_lease(self._browser_profile)
         try:
             client = self._factory()
             negotiate(client)
@@ -187,6 +225,7 @@ class DevToolsSession:
             self._discard(client)
             raise DevToolsUnavailable("startup_or_transport_failure") from None
         self._client = client
+        self.spawns += 1  # MCP server processes started by this session (evidence of a restart)
         self.state = "ready"
         self.last_reason = None
         self.worker_seen = False
@@ -273,6 +312,12 @@ class DevToolsSession:
         with self._lock:
             if self.state == "unavailable":
                 raise DevToolsUnavailable("circuit_open")
+            if self._client is not None and self.connect_mode and \
+                    not self._browser_quick_check(self._browser_profile, self._lease):
+                # The browser was restarted (new lease or port file): this MCP may already be
+                # attached to it unverified. Drop it; the respawn below re-runs the full verify.
+                self._discard(self._client)
+                self._client = None
             if self._client is None or not self._alive():
                 self._discard(self._client)  # reap a dead process and its pipes
                 self._client = None

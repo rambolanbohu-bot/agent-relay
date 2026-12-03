@@ -639,7 +639,8 @@ WAKE_HINT = ("worker not listed. In THIS test window open chrome://extensions, p
              "messages the worker when a reply completes.")
 SESSION_HELP = ("commands: w3 | w4 <native_host_not_registered|native_host_connected> | w5 | pages | "
                 "c2 <breaker_open|still_quiet|breaker_kept|breaker_reset|link_confirmed> | "
-                "soak <hours> <interval_s> | w6 <chatgpt|muse> <minutes> <samples.jsonl> | status | quit")
+                "soak <hours> <interval_s> | w6 <chatgpt|muse> <minutes> <samples.jsonl> | "
+                "browser <w9-before|w9-after-mcp-restart|check> | reset | status | quit")
 
 
 def _command_source(args, stop):
@@ -699,6 +700,18 @@ def run_session_command(state, words):
     if name == "status":
         return {"session_state": session.state, "restarts": session.restarts,
                 "w3_attempts": state["w3_attempts"], "commands": state["commands"]}
+    if name == "browser":
+        if not state.get("connect"):
+            return {"refused": "browser_snapshot_needs_connect_session"}
+        if len(words) != 2 or words[1] not in W9_SESSION_LABELS + ("check",):
+            return {"error": "usage", "help": SESSION_HELP, "labels": list(W9_SESSION_LABELS) + ["check"]}
+        return browser_snapshot(args, words[1], session=session)
+    if name == "reset":
+        # Operator action after the controlled browser was restarted (W8e): close the circuit; the
+        # next call re-verifies the NEW browser before any MCP connects to it.
+        session.reset()
+        pages = _session_pages(session, ext)
+        return {"session_state": session.state, "pages": pages}
     if name in ("w3", "w4", "w5"):
         task = name.upper()
         expect = None
@@ -770,15 +783,25 @@ def cmd_session(args):
     minutes = min(max(args.max_minutes, 1.0), SESSION_MAX_MINUTES)
     deadline = clock() + minutes * 60
     extra = ("--chromeArg=--load-extension=" + args.extension_dir,) if args.extension_dir else ()
+    connect = getattr(args, "connect", False)
+    if connect and (args.extension_dir or args.headed):
+        # The extension and the window belong to the controlled browser (browser-start), not to MCP.
+        print(json.dumps({"session": "unavailable", "reason": "connect_session_takes_no_browser_options"}))
+        return 2
     try:
-        session = factory(args.node, args.entry, extra_flags=extra, dedicated_profile=args.profile,
-                          headless=not args.headed)
+        if connect:
+            # W9 option A: attach to the controlled browser started by `browser-start`. Its lifetime
+            # is not ours: ending, killing or restarting this MCP never closes it.
+            session = factory(args.node, args.entry, browser_profile=args.profile)
+        else:
+            session = factory(args.node, args.entry, extra_flags=extra, dedicated_profile=args.profile,
+                              headless=not args.headed)
         session.start()
     except DevToolsUnavailable as error:
         print(json.dumps({"session": "unavailable", "reason": error.reason}))
         return 2
     stop = threading.Event()
-    state = {"args": args, "session": session, "w3_attempts": 0, "commands": 0,
+    state = {"args": args, "session": session, "w3_attempts": 0, "commands": 0, "connect": connect,
              "sleep": getattr(args, "sleep", None) or _time.sleep, "clock": clock}
     try:
         # The first list_pages launches Chrome: wait (bounded) until it answers.
@@ -813,7 +836,8 @@ def cmd_session(args):
             print(json.dumps({"session": "deadline_reached", "max_minutes": minutes}), flush=True)
     finally:
         stop.set()
-        # Upstream closes the Chrome it launched (and only that one) when its stdin ends.
+        # Launch mode: upstream closes the Chrome it launched when its stdin ends. Connect mode: only
+        # the MCP process ends; the controlled browser keeps running until `browser-stop`.
         session.close()
         print(json.dumps({"session": "closed", "commands": state["commands"]}), flush=True)
     return 0
@@ -927,11 +951,11 @@ def check_extension_identity(ext_dir, zip_path=None):
     if tuple(sorted(manifest.get("permissions") or [])) != EXPECTED_EXTENSION_PERMISSIONS:
         problems.append("extension_permissions_differ")
     if tuple(sorted(manifest.get("host_permissions") or [])) != EXPECTED_HOST_PERMISSIONS:
-        problems.append("extension_host_permissions_differ")
+        problems.append("ext_host_permissions_differ")
     if zip_path:
         with zipfile.ZipFile(zip_path) as zf:
             if zf.read("transport/extension/manifest.json") != raw:
-                problems.append("extension_manifest_differs_from_candidate")
+                problems.append("ext_manifest_not_candidate")
     return problems
 
 
@@ -950,13 +974,13 @@ def cmd_ident(args):
     if getattr(args, "ext_dir", None):
         # The copy Chrome actually loads ($Ext, made by make_test_extension.py).
         ext_problems += ["loaded:" + p for p in check_extension_identity(args.ext_dir, args.zip)]
-    checks = dict(result, install_dir_is_candidate_not_rc14=(
+    checks = dict(result, install_dir_not_rc14=(
         os.path.normcase(os.path.abspath(args.install_dir)) != os.path.normcase(
             os.path.abspath(os.path.join(os.path.expanduser("~"), "agent-relay-skill")))),
         extension_identity_problems=ext_problems,
         extension_expected={"version": EXPECTED_EXTENSION_VERSION,
                             "permissions": list(EXPECTED_EXTENSION_PERMISSIONS)})
-    ok = result["ok"] and checks["install_dir_is_candidate_not_rc14"] and not ext_problems
+    ok = result["ok"] and checks["install_dir_not_rc14"] and not ext_problems
     label = environment_label(args.simulate)
     body = dict({"environment": label, "identity": "PASS" if ok else "FAIL", "checks": checks}, **identity_fields())
     if find_evidence_leaks(body):
@@ -1216,7 +1240,270 @@ def cmd_w14_score(args):
     return 0 if result["status"] == "PASS" else 1
 
 
-GATED_TASKS = {"W0": "env", "W1": "w1", "W4": "w4-gate", "W7": "leakscan"}
+# ---- controlled test browser (W9 option A) ------------------------------------------------
+W9_SESSION_LABELS = ("w9-before", "w9-after-mcp-restart")   # need a live MCP: session `browser`
+W9_CLI_LABELS = ("w9-mcp-killed", "w9-after-relay")          # MCP must stay down: `browser-status`
+W9_ORDER = ("w9-before", "w9-mcp-killed", "w9-after-relay", "w9-after-mcp-restart")
+W9_ROUNDS = 6
+
+
+def _browser():
+    import devtools_browser
+    return devtools_browser
+
+
+def _platform(args):
+    return getattr(args, "browser_platform", None) or _browser().default_platform()
+
+
+def _probe(args):
+    return getattr(args, "browser_probe", None) or _browser()._probe_json_version
+
+
+def _last_json(text):
+    for line in reversed((text or "").splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                return json.loads(line)
+            except ValueError:
+                continue
+    return None
+
+
+def ledger_facts(skill_root, runner=None):
+    """Numbers only, from the INSTALLED candidate's own file_log (verify + uncertain)."""
+    runner = runner or run
+    script = os.path.join(skill_root, "orchestrator", "file_log.py")
+    log = os.path.join(skill_root, "orchestrator", "state", "discussion.jsonl")
+    if not os.path.isfile(script):
+        raise HarnessError("skill_root_has_no_orchestrator_file_log")
+    code, out = runner([sys.executable, script, "verify", "--log", log], timeout=120)
+    verified = _last_json(out) or {}
+    code_u, out_u = runner([sys.executable, script, "uncertain", "--log", log], timeout=120)
+    uncertain = _last_json(out_u) or {}
+    return {"ledger_ok": code == 0 and verified.get("ok") is True,
+            "ledger_records": verified.get("records"),
+            "ledger_problems": len(verified.get("problems") or []),
+            "uncertain": len(uncertain.get("uncertain") or []) if code_u == 0 else None}
+
+
+def browser_snapshot(args, label, session=None):
+    """Store one W9 browser snapshot: verified identity (digests only), who is attached, and with
+    --skill-root the ledger numbers. From the session it first makes an observe-only call, which
+    (re)connects MCP to the SAME verified browser; from the CLI it never starts MCP."""
+    from devtools_session import DevToolsUnavailable
+    b = _browser()
+    platform = _platform(args)
+    result = {"label": label, "source": "session" if session is not None else "cli"}
+    if session is not None:
+        pages = _session_pages(session, args.extension_id)
+        result["page_kinds"] = pages.get("page_kinds")
+        result["session_spawns"] = session.spawns
+        result["session_state"] = session.state
+    try:
+        lease = b.verify(args.profile, platform, _probe(args))
+    except DevToolsUnavailable as error:
+        result.update(verified=False, reason=error.reason)
+    else:
+        result.update(verified=True, identity=b.public_identity(lease),
+                      **b.attachment(lease["profile"], lease, platform))
+    if getattr(args, "skill_root", None):
+        result["ledger"] = ledger_facts(args.skill_root, getattr(args, "ledger_runner", None))
+    status = "PASS" if result["verified"] else "FAIL"
+    store_attempt(args.root, "W9", "browser-" + label, status, result, args.simulate)
+    return {"browser": label, "status": status, "result": result}
+
+
+def cmd_browser_start(args):
+    """Start the controlled test browser (detached; independent of every MCP process)."""
+    from devtools_session import DevToolsUnavailable
+    b = _browser()
+    try:
+        lease = b.start(args.chrome, args.profile, headless=args.headless, platform=_platform(args),
+                        no_sandbox=getattr(args, "no_sandbox", False))
+    except DevToolsUnavailable as error:
+        print(json.dumps({"browser": "refused", "reason": error.reason}))
+        return 2
+    print(json.dumps({"browser": "started", "identity": b.public_identity(lease)}, sort_keys=True))
+    return 0
+
+
+def cmd_browser_status(args):
+    if args.label in W9_SESSION_LABELS:
+        raise HarnessError("label_needs_the_session_browser_command:" + args.label)
+    out = browser_snapshot(args, args.label)
+    print(json.dumps(out, sort_keys=True))
+    return 0 if out["status"] == "PASS" else 1
+
+
+def cmd_browser_stop(args):
+    """Separate cleanup step: ends ONLY the verified browser of this profile's lease."""
+    from devtools_session import DevToolsUnavailable
+    try:
+        out = _browser().stop(args.profile, _platform(args), probe=_probe(args))
+    except DevToolsUnavailable as error:
+        print(json.dumps({"browser": "refused", "reason": error.reason}))
+        return 2
+    print(json.dumps(dict(out, browser="stop"), sort_keys=True))
+    return 0
+
+
+def cmd_mcp_kill(args):
+    """W9 step 6: force-kill exactly the MCP (node) processes attached to THIS verified browser's
+    debug port. The browser, the Native Host and every other node/MCP process are untouched."""
+    from devtools_session import DevToolsUnavailable
+    b = _browser()
+    platform = _platform(args)
+    try:
+        lease = b.verify(args.profile, platform, _probe(args))
+    except DevToolsUnavailable as error:
+        print(json.dumps({"mcp_kill": "refused", "reason": error.reason}))
+        return 2
+    victims = [pid for pid, name in platform.devtools_clients(lease["port"])
+               if pid != lease["pid"] and name.startswith("node")]
+    for pid in victims:
+        platform.terminate(pid, force=True)
+    result = {"killed": len(victims), "browser_pid": lease["pid"]}
+    store_attempt(args.root, "W9", "mcp-kill", "PASS" if victims else "FAIL", result, args.simulate)
+    print(json.dumps(dict(result, mcp_kill="done" if victims else "no_mcp_attached")))
+    return 0 if victims else 1
+
+
+def evaluate_w9(snaps, kills, identity, sent, replied):
+    """Pure. ``snaps``: label -> attempts (oldest first); the latest of each label is judged."""
+    problems, unverified = [], {}
+    latest = {}
+    for label in W9_ORDER:
+        runs = snaps.get(label) or []
+        if not runs:
+            problems.append("missing:" + label)
+            continue
+        snap = latest[label] = runs[-1]
+        res = snap.get("result") or {}
+        if snap.get("environment") != "windows_real_chrome":
+            problems.append("not_windows:" + label)
+        if any(snap.get(k) != v for k, v in identity.items()):
+            problems.append("other_candidate_or_batch:" + label)
+        want = "session" if label in W9_SESSION_LABELS else "cli"
+        if res.get("source") != want:
+            problems.append("wrong_source:" + label)
+        if not res.get("verified"):
+            problems.append("browser_not_verified:" + label)
+            unverified[label] = res.get("reason")
+        elif res.get("browser_processes") != 1:
+            problems.append("browser_count_not_1:" + label)
+        led = res.get("ledger")
+        if not isinstance(led, dict):
+            problems.append("no_ledger:" + label)
+        elif not led.get("ledger_ok") or led.get("uncertain") != 0:
+            problems.append("ledger_not_clean:" + label)
+    if problems and len(latest) < len(W9_ORDER):
+        return "FAIL", {"problems": problems, "unverified": unverified}
+    res = {k: v.get("result") or {} for k, v in latest.items()}
+    times = [latest[k].get("recorded_utc", "") for k in W9_ORDER]
+    if times != sorted(times):
+        problems.append("snapshots_out_of_order")
+    ident = [tuple((res[k].get("identity") or {}).get(f) for f in
+                   ("pid", "create_digest", "session_digest", "chrome_sha256_12", "port")) for k in W9_ORDER]
+    if len(set(ident)) != 1:
+        problems.append("browser_identity_changed")
+    if (res["w9-before"].get("mcp_clients") or 0) < 1:
+        problems.append("mcp_not_attached_before")
+    for label in W9_CLI_LABELS:
+        if res[label].get("mcp_clients") != 0:
+            problems.append("mcp_attached:" + label)
+    if res["w9-after-mcp-restart"].get("mcp_clients") != 1:
+        problems.append("mcp_not_reattached_once")
+    if (res["w9-after-mcp-restart"].get("session_spawns") or 0) <= (res["w9-before"].get("session_spawns") or 0):
+        problems.append("mcp_not_restarted")
+    web = lambda k: ((res[k].get("page_kinds") or {}).get("web_page") or 0)  # noqa: E731
+    if web("w9-after-mcp-restart") < max(web("w9-before"), 2):
+        problems.append("test_tabs_not_kept")
+    records = lambda k: (res[k].get("ledger") or {}).get("ledger_records")  # noqa: E731
+    if None not in (records("w9-mcp-killed"), records("w9-after-relay")) and \
+            records("w9-after-relay") <= records("w9-mcp-killed"):
+        problems.append("relay_stalled_while_mcp_down")
+    if records("w9-after-relay") != records("w9-after-mcp-restart"):
+        problems.append("ledger_changed_by_mcp_restart")
+    good_kills = [k for k in kills if k.get("status") == "PASS" and k.get("environment") == "windows_real_chrome"
+                  and latest["w9-before"].get("recorded_utc", "") < k.get("recorded_utc", "")
+                  < latest["w9-mcp-killed"].get("recorded_utc", "")]
+    if not good_kills:
+        problems.append("mcp_kill_missing")
+    if (sent, replied) != (W9_ROUNDS, W9_ROUNDS):
+        problems.append("relay_not_6_sent_6_replied")
+    return ("PASS" if not problems else "FAIL"), {"problems": problems, "unverified": unverified,
+                                                  "sent": sent, "replied": replied,
+                                                  "browser": res["w9-before"].get("identity"),
+                                                  "ledger_records": [records(k) for k in W9_ORDER]}
+
+
+def cmd_w9_gate(args):
+    """W9 PASS only from the four snapshots + the precise MCP kill of this batch, and 6/6."""
+    snaps = {label: load_attempts(args.root, "W9", "browser-" + label) for label in W9_ORDER}
+    kills = load_attempts(args.root, "W9", "mcp-kill")
+    status, checks = evaluate_w9(snaps, kills, identity_fields(), args.sent, args.replied)
+    write_result(args.root, "W9", status, checks, "controlled browser + MCP connect mode", args.simulate)
+    print(json.dumps({"W9": status, "checks": checks}, sort_keys=True))
+    return 0 if status == "PASS" else 1
+
+
+def cmd_browser_smoke(args):
+    """W2 addition: controlled-browser lifecycle on a THROWAWAY profile this command creates and
+    deletes (never $Root\\profile): start, connect, kill MCP, same browser, reconnect, quit, stop."""
+    import shutil
+    import time as _time
+    from devtools_session import DevToolsSession, DevToolsUnavailable, create_dedicated_profile
+    b = _browser()
+    environment_label(args.simulate)
+    platform = _platform(args)
+    work = os.path.join(args.root, "c2", "smoke-" + stamp())
+    profile = create_dedicated_profile(os.path.join(work, "profile"))
+    steps, lease, ok = {}, None, False
+    factory = getattr(args, "session_factory", None) or DevToolsSession
+    try:
+        lease = b.start(args.chrome, profile, headless=True, platform=platform,
+                        no_sandbox=getattr(args, "no_sandbox", False))
+        ident = lambda: b.public_identity(b.verify(profile, platform, _probe(args)))  # noqa: E731
+        first = ident()
+        s = factory(args.node, args.entry, browser_profile=profile, timeout=60)
+        s.start()
+        steps["connect_pages"] = s.call("list_pages")["is_error"] is False
+        steps["attached_before"] = b.attachment(profile, lease, platform)
+        s._client.proc.kill()
+        s._client.proc.wait(timeout=30)
+        _time.sleep(3)
+        steps["same_browser_after_kill"] = ident() == first
+        steps["attached_after_kill"] = b.attachment(profile, lease, platform)
+        steps["reconnect_pages"] = s.call("list_pages")["is_error"] is False
+        steps["spawns"] = s.spawns
+        steps["attached_after_reconnect"] = b.attachment(profile, lease, platform)
+        s.close()
+        _time.sleep(2)
+        steps["same_browser_after_quit"] = ident() == first
+        steps["stop"] = b.stop(profile, platform, probe=_probe(args)).get("stopped")
+        ok = (steps["connect_pages"] and steps["reconnect_pages"] and steps["same_browser_after_kill"]
+              and steps["same_browser_after_quit"] and steps["stop"] is True and steps["spawns"] == 2
+              and steps["attached_before"]["mcp_clients"] == 1
+              and steps["attached_after_kill"]["mcp_clients"] == 0
+              and steps["attached_after_reconnect"] == {"mcp_clients": 1, "devtools_clients": 1,
+                                                       "browser_processes": 1})
+    except (DevToolsUnavailable, OSError, subprocess.SubprocessError) as error:
+        steps["error"] = getattr(error, "reason", type(error).__name__)
+    finally:
+        if lease is not None and steps.get("stop") is not True:
+            try:
+                b.stop(profile, platform, probe=_probe(args))
+            except DevToolsUnavailable:
+                pass
+        shutil.rmtree(work, ignore_errors=True)  # created by this run only
+    store_attempt(args.root, "W2", "browser-smoke", "PASS" if ok else "FAIL", steps, args.simulate)
+    print(json.dumps({"browser_smoke": "PASS" if ok else "FAIL", "steps": steps}, sort_keys=True))
+    return 0 if ok else 1
+
+
+GATED_TASKS = {"W0": "env", "W1": "w1", "W4": "w4-gate", "W7": "leakscan", "W9": "w9-gate"}
 
 
 def cmd_record(args):
@@ -1332,7 +1619,36 @@ def build_parser():
     p.add_argument("--max-minutes", type=float, default=180.0)
     p.add_argument("--control-file", default=None,
                    help="read commands appended to this file instead of stdin")
+    p.add_argument("--connect", action="store_true",
+                   help="attach to the controlled browser of --profile (browser-start); required for candidate 2")
     p.set_defaults(fn=cmd_session)
+    p = sub.add_parser("browser-start", help="start the controlled test browser (independent of MCP)")
+    p.add_argument("--chrome", required=True, help=r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+    p.add_argument("--profile", required=True)
+    p.add_argument("--headless", action="store_true")
+    p.add_argument("--no-sandbox", action="store_true", help="Linux root containers only; ignored on Windows")
+    p.set_defaults(fn=cmd_browser_start)
+    p = sub.add_parser("browser-status", help="verify the controlled browser; store a W9 snapshot")
+    p.add_argument("--profile", required=True)
+    p.add_argument("--label", required=True, choices=W9_ORDER + ("check",))
+    p.add_argument("--skill-root", default=None, help="installed candidate: adds ledger numbers")
+    p.set_defaults(fn=cmd_browser_status)
+    p = sub.add_parser("browser-stop", help="separate cleanup: end only the verified controlled browser")
+    p.add_argument("--profile", required=True)
+    p.set_defaults(fn=cmd_browser_stop)
+    p = sub.add_parser("mcp-kill", help="W9: force-kill only the MCP attached to the controlled browser")
+    p.add_argument("--profile", required=True)
+    p.set_defaults(fn=cmd_mcp_kill)
+    p = sub.add_parser("browser-smoke", help="W2: controlled-browser lifecycle on a throwaway profile")
+    p.add_argument("--chrome", required=True)
+    p.add_argument("--node", required=True)
+    p.add_argument("--entry", required=True)
+    p.add_argument("--no-sandbox", action="store_true", help="Linux root containers only; ignored on Windows")
+    p.set_defaults(fn=cmd_browser_smoke)
+    p = sub.add_parser("w9-gate", help="W9 from the four browser snapshots, the MCP kill and 6/6")
+    p.add_argument("--sent", type=int, required=True, help="sends confirmed by Native Host receipts")
+    p.add_argument("--replied", type=int, required=True, help="real replies confirmed by receipts")
+    p.set_defaults(fn=cmd_w9_gate)
     p = sub.add_parser("w4-gate", help="candidate 2: W4 from the five c2 breaker checks")
     p.set_defaults(fn=cmd_w4_gate)
     p = sub.add_parser("soak")
@@ -1394,6 +1710,10 @@ def main(argv=None):
             # Each of these launches its own Chrome on the dedicated profile: profile_in_use, or it
             # closes the relay browser when it exits. Candidate 2 uses the persistent `session`.
             raise HarnessError("use_session_for_candidate_2:%s" % args.cmd)
+        if args.candidate == "2" and args.cmd == "session" and not args.connect and not args.simulate:
+            # The MCP-launched relay browser dies with MCP (W9). Candidate 2 sessions attach to the
+            # controlled browser instead: browser-start first, then session --connect.
+            raise HarnessError("candidate_2_session_needs_connect")
         return args.fn(args)
     except HarnessError as error:
         print(json.dumps({"refused": str(error)}))

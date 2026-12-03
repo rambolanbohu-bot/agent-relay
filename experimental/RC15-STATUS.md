@@ -141,6 +141,8 @@
 | D13 `test_install`/`test_run` 把整个源码目录(含只读 `.git`)复制成"已安装包",Windows 上清理失败 | **已修**:`tests/pkgcopy.py` 只复制包内容 |
 | D14 Windows 检出时 autocrlf 把 BAT 改成 CRLF,`test_bat_cmd_safety` 失败 | **已修**:`.gitattributes` 固定 `eol=lf`(27 个清单文件仍按 CRLF) |
 | D10 `Executor` 生命周期里 `FAILED` 为终态:PR 关闭后重新打开会被误判 | 已知限制,未处理 |
+| D15 `install.py --help`、`uninstall.py --help` 崩溃:帮助文字里的 `%USERPROFILE%` 被 argparse 当作格式符 | **后续维护项,未修**(产品冻结;不重建 Candidate 2)。验收命令不使用 `--help`,不受影响;`HandoffCommandTests` 把这两个脚本列为已知 `--help` 崩溃,改为读取其声明的选项。修复方法:帮助文字里写 `%%USERPROFILE%%` |
+| D16 验收工具 `ident` 的证据里有 33 个字符的键 `install_dir_is_candidate_not_rc14`,被脱敏扫描当作令牌:真机上每次 `ident` 都会以 `evidence_leak` 拒绝 | **已修**(只改 `experimental/`):键与两个扩展问题码改短;新增端到端测试(真实 Candidate 2 ZIP,PASS 与 FAIL 都能写入证据),另有测试保证所有拒绝原因码和门禁问题码都能通过扫描 |
 
 ## 5b. 首次 GitHub Actions(Windows 运行器)运行的结果与处理
 
@@ -198,5 +200,12 @@ Codex 报告 W3 FAIL(`not_listed`)。查明两个 Agent Relay 自身缺陷:诊�
 - W4 只由 `w4-gate` 判定:4a、4b、全部 5 个 c2 检查(含重连上限)都必须通过,遵守尝试次数上限,且属于同一批次、同一候选的 Windows 证据。
 - W3–W14 全部在持久会话里进行;`diagnose`、`soak`、`w6-run` 对 Candidate 2 拒绝执行。
 - W7 与 `verdict` 扫描整个批次,包括 JSON、JSONL、文本日志;W1 日志保存时已脱敏(含 8.3 短路径)。
-- W9:实测 MCP 被杀会关闭它管理的浏览器;修复了"MCP 卡住时会话自己关闭接力浏览器"的缺陷。W9 按现有标准无法通过,记为 `BLOCKED`,待审方案见 `rc15-devtools/W9-ISOLATION.md`。
-- 发现但未修复(产品冻结):`install.py --help` 与 `uninstall.py --help` 会崩溃(帮助文字里的 `%USERPROFILE%` 被 argparse 当作格式符)。验收命令不使用 `--help`,不受影响。
+- W9:实测 MCP 被杀会关闭它管理的浏览器;修复了"MCP 卡住时会话自己关闭接力浏览器"的缺陷。当时 W9 按现有标准无法通过,曾记为 `BLOCKED`;已由第 11 节的方案 A 取代。
+- 发现但未修复(产品冻结):`install.py --help` 与 `uninstall.py --help` 会崩溃(帮助文字里的 `%USERPROFILE%` 被 argparse 当作格式符)。验收命令不使用 `--help`,不受影响。已登记为后续维护项 D15。
+
+## 11. W9 方案 A:受控测试浏览器 + MCP 受限连接模式(只改 `experimental/`、验收工具与 CI;产品代码与 ZIP 未变)
+
+- 接力 Chrome 由 `rc15-devtools/devtools_browser.py` 启动并拥有,生命周期独立于 MCP;MCP 只能用内部生成的 `--autoConnect --userDataDir=<已核实配置>` 连接。身份核实依据租约与操作系统事实(PID、创建时间、可执行文件、命令行中的随机会话 ID、端口文件新鲜度、回环监听者),不依据标记文件。设计、威胁模型、残余风险:`rc15-devtools/W9-ISOLATION.md`。
+- harness:`browser-start`、`browser-status`、`browser-stop`、`mcp-kill`、`browser-smoke`(W2)、`w9-gate`;会话 `--connect`(Candidate 2 必须),会话命令 `browser <标签>`、`reset`。W9 只能由 `w9-gate` 判定。
+- `devtools_diagnostics._host_signal` 改为取最近一次熔断复位之后的最新连接事件(连接模式下浏览器与 Worker 控制台跨会话保留)。
+- 证据:模拟测试(`test_devtools_browser.py`、`ControlledBrowserHarnessTests`);Linux 真实 Chrome 9 项(`test_real_browser_lifecycle.py`)与完整流程演练(`results/w9-controlled-browser-cloud-20261203.json`);CI `controlled-browser` 作业(windows-latest、ubuntu-latest,真实 Chrome)。Windows 真机:待 Codex。

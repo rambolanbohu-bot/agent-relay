@@ -40,11 +40,13 @@ Candidate 1 的证据保留在原来的日期目录中。Candidate 2 的结果�
 ### 0.3 云端已验证的参考(不是 Windows 验收)
 
 GitHub Actions 的 Linux 与 Windows 作业全部成功,其中包括:Windows 上 Python 3.12.10、整个核心套件在一个进程里运行、环境带值为空的 Git 配置(即 Candidate 1 W1 的失败条件),结果零失败。云端无头 Chrome 151 中真实验证过扩展重连:未注册时 5 次后熔断;Worker 重启后熔断仍在;浏览器重启只开始一轮新的 5 次。"在 Windows 上重新加载扩展解除熔断"**只能在真机上验证**(W4 的 C2-4)。
+受控测试浏览器(W9 方案 A):云端 Linux 真实 Chrome 151 上,强制结束或正常退出 MCP 后浏览器身份不变、标签页保留、MCP 重启连回同一浏览器、不产生第二个浏览器;各种伪造身份、旧端口文件、非回环端口、符号链接与日常配置路径都被拒绝;完整 W9 流程用真实 harness 命令演练过(门禁只因"不是 Windows"而 FAIL)。CI 在 windows-latest 上用真实 Chrome 运行同一组测试(含 `mklink /J` 联接点)。这些都**不是**本机验收,W2 冒烟和 W9 必须在本机完成。
 
 ## 1. 测试环境隔离方案(必须遵守)
 
 - 只用**测试账号**。不得登录日常账号。
-- 只用**专用 Chrome 配置目录** `$Root\profile`。**不得**使用 `%LOCALAPPDATA%\Google\Chrome\User Data`,不得连接任何已运行的日常 Chrome。
+- 只用**专用 Chrome 配置目录** `$Root\profile`。**不得**使用 `%LOCALAPPDATA%\Google\Chrome\User Data` 或 Edge 的 `User Data`,不得连接任何已运行的日常 Chrome/Edge。
+- **接力用的 Chrome 是受控测试浏览器**:由 `w_harness.py browser-start` 启动(已安装的 Chrome、`$Root\profile`、随机回环调试端口、本次会话标记),生命周期独立于 MCP。MCP 只能以 `session --connect` 连接它,连接前代码会逐项核实浏览器身份;核实不了就拒绝,不要绕过。结束诊断(`quit`)和关闭浏览器(`browser-stop`)是两个独立步骤。设计与残余风险见 `experimental/rc15-devtools/W9-ISOLATION.md`。
 - Candidate 2 安装到 `$Cand = $Root\cand2-install`,Native Host 连接名 `com.agentrelay.host.rc15b`,扩展目录 `$Root\cand2-ext`。**不覆盖** RC14(`com.agentrelay.host`)和 Candidate 1(`com.agentrelay.host.rc15`,`$Root\cand-install`)。
 - 两个候选的扩展 ID 相同(`jeelmedmciafjnfdpnjgbgipplcddhka`),同一个 Chrome 配置里同时只能加载其中一个。开始前,在 `$Root\profile` 的 `chrome://extensions` 中移除 Candidate 1 的已解压扩展(`$Root\cand-ext`),再加载 `$Root\cand2-ext`。
 - 只发预设非敏感消息,格式 `RC15-ACCEPT-<任务>-<8位hex>`。证据里不得出现聊天文本、URL 路径、标题、Cookie、令牌、截图、HAR。
@@ -52,7 +54,7 @@ GitHub Actions 的 Linux 与 Windows 作业全部成功,其中包括:Windows 上
 - 证据只写在本次验收批次 `$Batch`(`$Root\evidence\c2\c2-<UTC 时间>\`,由 W0 创建;见正文 W0)。Candidate 1 的 `$Root\evidence\<日期>\` 保持只读。
 - 不运行 `executor-*` 或任何 Kiro/GitHub 任务。正式执行器默认禁用,`poc_verified=false`。
 - **接力测试只能跑在 `$Cand` 上**。每个接力类任务前先通过 `ident`。
-- W3–W14 的诊断全部在持久会话里进行:S1(W3、W4a、C2-1 至 C2-4),S2(W4b 起直到 W14,`--max-minutes 480`)。不要另开 `diagnose`、`w6-run`、`soak`:它们会启动第二个 Chrome,Candidate 2 的 harness 也会拒绝执行。
+- W3–W14 的诊断全部在连接模式的持久会话里进行:S1(W3、W4a、C2-1 至 C2-4),S2(W4b 起直到 W14,`--max-minutes 480`)。S1 和 S2 之间重启一次受控浏览器(W4)。不要另开 `diagnose`、`w6-run`、`soak`,也不要运行不带 `--connect` 的 `session`:Candidate 2 的 harness 会拒绝。
 - MCP 诊断证据永远是 `authority:"none"`。
 - 不使用无限等待:所有长命令都有超时;单项超过预期 2 倍时间 → 记 `FAIL`,继续后面不依赖它的任务。
 
@@ -80,15 +82,15 @@ py -3 windows_e2e_test\make_test_extension.py --source "$Src\transport\extension
 | 1 | 环境准备 + W0 | 第 4 节命令;解压候选包到 `$Src`(第 2 节,**不安装**);`env` 新建批次,取得 `$Batch` | — | 15 分钟 |
 | 2 | W13 控制台代码页 | 只用 `$Src`,安装之前做,不写注册表 | W0 | 5 分钟 |
 | 3 | W1 核心套件 | 源码与干净发行目录 | W0 | 15 分钟 |
-| 4 | W2 MCP 启动、清理 | 探针与诊断(隔离临时配置,在任何会话之前) | W0 | 5 分钟 |
-| 5 | W3 扩展与 Service Worker | 持久会话 S1,用 `$Ext` | W2 | 10 分钟 |
-| 6 | W4 Native Host 与熔断 | S1:4a、C2-1 至 C2-4 → 安装 → S2:4b、C2-5 → `w4-gate`;**之后立即做 `ident`** | W3 | 25 分钟 |
+| 4 | W2 MCP 启动、清理、受控浏览器冒烟 | 探针、诊断(隔离临时配置)、`browser-smoke`(一次性临时配置);都在任何会话之前 | W0 | 10 分钟 |
+| 5 | W3 扩展与 Service Worker | `browser-start` → 连接会话 S1,用 `$Ext` | W2 | 10 分钟 |
+| 6 | W4 Native Host 与熔断 | S1:4a、C2-1 至 C2-4 → `quit` → `browser-stop` → 安装 → `browser-start` → S2:4b、C2-5 → `w4-gate`;**之后立即做 `ident`** | W3 | 25 分钟 |
 | 7 | W5 页面输入框识别 | S2,两站点登录后 | W4 | 10 分钟 |
 | 8 | W10 发行隔离 | 版本 1.0.3,权限三项 | W0 | 5 分钟 |
 | 9 | W6 回复生成/完成信号 | S2 中 `w6` | W5 | 15 分钟 |
 | 10 | W11 双向接力 6/6 | 三轮真实接力;无重复发送 | W5、W6 | 30 分钟 |
-| 11 | W8 故障注入(含 Native Host 断开) | S2 中 `w5` 存证,逐步操作 | W11 | 35 分钟 |
-| 12 | W9 MCP 故障不影响中继 | **记 `BLOCKED`**(设计限制,见正文 W9);不要结束 `node.exe` | — | 1 分钟 |
+| 11 | W8 故障注入(含 Native Host 断开) | S2 中 `w5` 存证,逐步操作;e 步之后用 `browser-start` 重启受控浏览器 | W11 | 35 分钟 |
+| 12 | W9 MCP 故障不影响中继 | 三轮真实接力,第 2 轮中途 `mcp-kill`,MCP 关闭期间完成 6/6,四个快照,`w9-gate` | W2 冒烟、W8、W11 | 40 分钟 |
 | 13 | W12 两小时诊断 **+** W14 两小时真实自动协作 | 同时开始,在同一个 S2 浏览器里,分别判定 | W4、W5、W11 | 约 2 小时 20 分钟 |
 | 14 | W7 最终脱敏 | W12、W14 全部结束后,扫描整个批次 | 前面各项 | 10 分钟 |
 | 15 | 汇总与报告 | `leakscan`(W7)→ `verdict`(再扫一次,核对候选与批次) | — | 10 分钟 |
@@ -111,7 +113,7 @@ MCP 安装(可复用 Candidate 1 已安装的、完整性一致的 1.15.0)、专
 - 任何一项失败:**原样记录失败现象与退出码,不要修改代码或测试,不要重试到通过**;只允许按该任务的"恢复"栏清理后重跑**一次**(W4 的 `c2` 检查按其说明最多 3 次),每次结果都写进 note。
 - 出现 `UNCERTAIN`:停止该任务,不重发同一 nonce,按 RC14 对账流程处理。
 - 全部结束后**只清理本次测试创建的资源**:
-  1. 在 S2 输入 `quit`,再用 W2 的 `Test-Owned` 确认计数为 0(有残留只按该函数结束,不按启动时间批量结束 Chrome);
+  1. 在 S2 输入 `quit`(只结束诊断/MCP),再单独 `py -3 experimental\windows-handoff\w_harness.py --root $Root browser-stop --profile "$Root\profile"`(只结束核实通过的受控浏览器),然后用 W2 的 `Test-Owned` 确认计数为 0(有残留只按该函数结束,不按启动时间批量结束 Chrome);
   2. `py -3 "$Cand\uninstall.py" --dest $Cand`(只删除 Candidate 2 的目录和注册表项);
   3. 在 `$Root\profile` 的 `chrome://extensions` 中移除 `$Root\cand2-ext`,再删除 `$Ext`、`$Src` 与 `$Root\c2\` 下的 PIN 文件;
   4. **保留**:`$Root\profile`(经用户授权复用,内含测试账号登录)、`$Root\evidence\`(含 Candidate 1 与本次批次)、Candidate 1 的安装与 `$Root\repo`。要删除专用配置,必须由用户另行明确要求。
@@ -126,13 +128,15 @@ W0 环境:Windows 版本 / Python / Node / Chrome / Git 版本:
 验收批次(`batch` 命令输出):
 W1…W14:状态 + result.json 路径 + 一句话原因(FAIL/BLOCKED 必填)
 W4 c2 检查:breaker_open / still_quiet / breaker_kept / breaker_reset / link_confirmed 各自结果
+W2 browser-smoke 的 steps:
+W9:w9-gate 输出原文(problems、browser、ledger_records)与四个快照的 mcp_clients / browser_processes:
 无重复发送(W8、W11、W14 的 file_log verify):
 无无限重连(C2-2、W8 h):
 发现但未处理的问题:
 残留进程检查结果:
 总判定(w_harness.py verdict 的输出原文):ACCEPTED / NOT_ACCEPTED
 ```
-只能写 `ACCEPTED`(W0 与 W1–W14 全部 PASS、全部属于同一批次与 Candidate 2、最终扫描无命中)或 `NOT_ACCEPTED`。W9 目前是 `BLOCKED`,所以在 W9 的设计问题解决之前,结果必然是 `NOT_ACCEPTED`。
+只能写 `ACCEPTED`(W0 与 W1–W14 全部 PASS、全部属于同一批次与 Candidate 2、最终扫描无命中)或 `NOT_ACCEPTED`。W4、W7、W9 只能由各自的门禁命令(`w4-gate`、`leakscan`、`w9-gate`)判定,不能手工记 PASS。
 
 ---
 
@@ -145,7 +149,7 @@ W4 c2 检查:breaker_open / still_quiet / breaker_kept / breaker_reset / link_co
 
 ## 0. 安全边界(违反任一条立即停止并报告)
 
-1. 只用一次性 **测试账号** 和一次性 **专用测试配置目录**。不得连接、复制或读取日常 Chrome 配置(`%LOCALAPPDATA%\Google\Chrome\User Data`),不得读取任何私人标签页。代码层面已拒绝 `--autoConnect`、`--browserUrl`、`--wsEndpoint`、原始 `--userDataDir`、`--remote-debugging-*`、`--user-data-dir` 等参数,以及位于真实浏览器配置位置内的"专用配置"。
+1. 只用一次性 **测试账号** 和一次性 **专用测试配置目录**。不得连接、复制或读取日常 Chrome/Edge 配置(`%LOCALAPPDATA%\Google\Chrome\User Data`、`%LOCALAPPDATA%\Microsoft\Edge\User Data`),不得读取任何私人标签页。代码层面拒绝手写的 `--autoConnect`、`--browserUrl`、`--wsEndpoint`、`--userDataDir`、`--remote-debugging-*`、`--user-data-dir` 等参数,以及位于真实浏览器配置位置内、经过符号链接或联接点的"专用配置"。唯一的连接方式是受控测试浏览器(`browser-start`)+ 会话 `--connect`:连接参数由代码内部生成,连接前逐项核实浏览器身份(见 `experimental/rc15-devtools/W9-ISOLATION.md`)。
 2. 只发预先写好的非敏感消息,格式 `RC15-ACCEPT-<任务编号>-<8位随机十六进制>`。证据里不得出现聊天文本、URL 路径、标题、Cookie、令牌、截图、HAR。
 3. MCP 诊断证据永远是 `authority:"none"`:不得据此发送、重发、执行、批准或判定消息成功。判定只看 Native Host 回执和 RC14 账本。
 4. 出现 `UNCERTAIN`:停止,对照回执与聊天历史,**不得重发**同一 nonce。
@@ -185,24 +189,35 @@ Test-Path $Entry            # 必须是 True
 
 没有匹配到完整性字符串,或入口不存在:停止,任务 W2 记 `BLOCKED`。
 
-启动参数由代码固定(`devtools_session.build_flags`),用下面命令打印并存档,不要手写:
+启动参数由代码固定(`devtools_session.build_flags`、`connect_flags`),用下面命令打印并存档,不要手写:
 
 ```powershell
 Set-Location "$Root\repo2"
-py -3 -c "import sys; sys.path.insert(0,'experimental/rc15-devtools'); import devtools_session as s; print(s.build_flags())"
+py -3 -c "import sys; sys.path.insert(0,'experimental/rc15-devtools'); import devtools_session as s; print(s.build_flags()); print(s.connect_flags('<profile>'))"
 ```
 
 默认(临时隔离配置):`--isolated --headless --categoryExtensions --no-usage-statistics --no-performance-crux --redactNetworkHeaders`。
-专用配置:`--isolated` 换成 `--userDataDir=<专用目录>`,可去掉 `--headless`。`--categoryExtensions` 打开 `list_extensions`;只读白名单之外的工具(点击、输入、导航、安装扩展、select_page、new_page 等)在代码里无法调用。
+连接模式(Candidate 2 的全部会话):`--autoConnect --userDataDir=<已核实的专用配置> --categoryExtensions --no-usage-statistics --no-performance-crux --redactNetworkHeaders`,只在受控浏览器通过身份核实后由代码生成。`--categoryExtensions` 打开 `list_extensions`;只读白名单之外的工具(点击、输入、导航、安装扩展、select_page、new_page 等)在代码里无法调用。
 
-专用测试配置(只用于需要登录测试账号的 W3–W9):
+**受控测试浏览器**(W9 方案 A):接力用的 Chrome 由 `browser-start` 启动,生命周期**独立于 MCP**。MCP 启动、断开、崩溃、被结束、重启,都不会关闭它;关闭它只能用 `browser-stop`(或在 W8e 中手工关闭窗口)。
+```powershell
+$Chrome = "C:\Program Files\Google\Chrome\Application\chrome.exe"     # 已安装的 Chrome;其他位置的副本会被拒绝
+py -3 experimental\windows-handoff\w_harness.py --root $Root browser-start --chrome $Chrome --profile "$Root\profile"
+py -3 experimental\windows-handoff\w_harness.py --root $Root browser-status --profile "$Root\profile" --label check
+py -3 experimental\windows-handoff\w_harness.py --root $Root browser-stop --profile "$Root\profile"
+```
+`browser-start` 在专用配置里写一份租约(会话 ID、PID、进程创建时间、可执行文件、随机回环端口),并把会话 ID 放进 Chrome 命令行(`--agent-relay-session=`)。`browser-status` 从操作系统重新核实:进程存活且不是复用的 PID、命令行带本次会话 ID 与这个配置、`DevToolsActivePort` 是本次启动写的、端口只在回环地址由这个 PID 监听;输出只有 PID、摘要、端口和计数(`mcp_clients` = 连着这个浏览器的 MCP 数,`browser_processes` = 这个配置下的 Chrome 主进程数)。任何一项无法确认都会拒绝(`refused` / `verified=false` 带原因码),**不要**绕过。已在运行时再次 `browser-start` 会被拒绝(`browser_already_running`)。
+
+专用测试配置(只用于需要登录测试账号的 W3–W14;Candidate 1 建好的 `$Root\profile` 可以复用,不要重建):
 
 ```powershell
-py -3 experimental\rc15-devtools\devtools_profile.py "$Root\profile"
-# 用 Chrome 打开这个目录,手工完成两件事,然后关闭 Chrome:
-#   & "C:\Program Files\Google\Chrome\Application\chrome.exe" --user-data-dir="$Root\profile"
-#   1) chrome://extensions → 开发者模式 → 加载已解压的扩展 → "$Root\cand2-ext"(候选专用扩展,见"候选包安装",不是仓库里的 transport\extension)
+py -3 experimental\rc15-devtools\devtools_profile.py "$Root\profile"          # 只在目录还不存在时运行
+# 先确认没有任何 Chrome 窗口在使用 $Root\profile,然后用受控浏览器打开它:
+py -3 experimental\windows-handoff\w_harness.py --root $Root browser-start --chrome $Chrome --profile "$Root\profile"
+# 在弹出的窗口里手工完成两件事:
+#   1) chrome://extensions → 开发者模式 → 移除 Candidate 1 的扩展($Root\cand-ext)→ 加载已解压的扩展 → "$Root\cand2-ext"(候选专用扩展,见"候选包安装",不是仓库里的 transport\extension)
 #   2) 登录 **测试账号** 的 chatgpt.com 与 muse.ai(各一个标签页)
+py -3 experimental\windows-handoff\w_harness.py --root $Root browser-stop --profile "$Root\profile"
 ```
 
 ### 身份核对:接力测试必须跑在已安装的 RC15 候选上(W6、W8、W9、W11、W12、W14 开始前必做)
@@ -249,41 +264,45 @@ py -3 -m unittest -v <同一编号> 2>&1 | Tee-Object "$Root\c2\w1-repro-dist.tx
 旧的 W1 失败如果没有这些文件:`$Root\repo2\tests\test-output-rc4.txt`(源码运行)和 `$Root\c2\dist-<批次>\tests\test-output-rc4.txt`(发行目录运行)是 `run_tests.py` 自己写的原始日志,用 `Select-String -Path <文件> -Pattern '^(FAIL|ERROR):'` 取出测试名。
 恢复:删除 `$Root\c2\dist-<批次>` 后重跑。
 
-### W2 上游 MCP 启动、清理、探针
-只统计**本次测试创建的**进程:本次测试的 Chrome 命令行里带临时配置 `puppeteer_dev_chrome_profile-`(探针、诊断用的隔离配置),或带专用配置 `$Root\profile`(会话);node 进程命令行里带 `chrome-devtools-mcp`。日常 Chrome 不带这两种配置,不会被统计或结束。
+### W2 上游 MCP 启动、清理、探针,受控浏览器冒烟
+只统计**本次测试创建的**进程:Chrome 命令行里带临时配置 `puppeteer_dev_chrome_profile-`(探针、诊断用的隔离配置)、带受控浏览器的会话标记 `--agent-relay-session=`,或带专用配置 `$Root\profile`;node 进程命令行里带 `chrome-devtools-mcp`。日常 Chrome 不带这些,不会被统计或结束。
 ```powershell
 function Test-Owned { Get-CimInstance Win32_Process | Where-Object {
-  ($_.Name -eq 'chrome.exe' -and ($_.CommandLine -match 'puppeteer_dev_chrome_profile-' -or $_.CommandLine -like "*$Root\profile*")) -or
+  ($_.Name -eq 'chrome.exe' -and ($_.CommandLine -match 'puppeteer_dev_chrome_profile-' -or $_.CommandLine -match '--agent-relay-session=' -or $_.CommandLine -like "*$Root\profile*")) -or
   ($_.Name -eq 'node.exe' -and $_.CommandLine -match 'chrome-devtools-mcp') } }
-(Test-Owned | Measure-Object).Count            # 开始前:必须是 0(此时没有会话在运行)
+(Test-Owned | Measure-Object).Count            # 开始前:必须是 0(此时没有会话、没有受控浏览器在运行)
 py -3 experimental\rc15-devtools\devtools_probe.py --node $Node --entry $Entry
 py -3 experimental\rc15-devtools\devtools_diagnose.py --node $Node --entry $Entry --extension-id jeelmedmciafjnfdpnjgbgipplcddhka --environment windows_real_chrome
+# 受控浏览器冒烟:在 $Root\c2\ 下临时新建一次性配置(不碰 $Root\profile),无头启动 → MCP 连接 → 强制结束 MCP →
+# 核实同一浏览器 → MCP 重新连接 → 正常退出 MCP → 浏览器仍在 → browser-stop → 删除这个临时配置
+py -3 experimental\windows-handoff\w_harness.py --root $Root browser-smoke --chrome $Chrome --node $Node --entry $Entry
 Start-Sleep 5
 (Test-Owned | Measure-Object).Count            # 结束后:必须是 0
 ```
-预期:探针 `{"status": "pass"...}` 退出码 0;诊断输出 JSON,且 `environment=windows_real_chrome`;两次计数都是 0。这两条命令使用隔离的临时配置,不碰 `$Root\profile`,所以必须在 W3 的会话启动**之前**运行。
-PASS:以上全部成立,且两条命令都在 60 秒内结束。FAIL:探针非 pass、有残留、超时。
+预期:探针 `{"status": "pass"...}` 退出码 0;诊断输出 JSON,且 `environment=windows_real_chrome`;`browser-smoke` 输出 `"browser_smoke": "PASS"`(`steps` 里:`attached_before.mcp_clients=1`,`attached_after_kill.mcp_clients=0`,`same_browser_after_kill=true`,`spawns=2`,`attached_after_reconnect` 为 1/1/1,`same_browser_after_quit=true`,`stop=true`),结果写入 `W2\browser-smoke-*.json`;两次计数都是 0。这些命令都不碰 `$Root\profile`,必须在 W3 **之前**运行。
+PASS:以上全部成立,且每条命令都在 120 秒内结束。FAIL:探针非 pass、冒烟 FAIL、有残留、超时。冒烟 FAIL 时 `steps.error` 是原因码(例如 `chrome_not_installed_copy`:`$Chrome` 不是已安装的 Chrome),原样记录并停止:W3–W14 都依赖受控浏览器,随之记 `BLOCKED`。
 恢复:`Test-Owned | ForEach-Object { Stop-Process -Id $_.ProcessId }`(只结束上面识别出的进程;不要按启动时间批量结束 Chrome)。
 记录:`record --task W2 --status ...`。
 
-### W3 扩展与 Service Worker(有头 Chrome,专用配置,持久会话)
-W3–W6、W11、W12 的观察一律在**一个持久会话**里做(根因与证据:`experimental/rc15-devtools/W3-LIFECYCLE.md`)。一次 `diagnose` 会启动一个新 Chrome 并在结束时关掉它,而且上游总会额外打开 `about:blank`,覆盖"启动时打开特定网页"的设置。
+### W3 扩展与 Service Worker(受控浏览器,专用配置,持久会话)
+W3–W14 的所有真实浏览器观察都在**受控浏览器**里做,MCP 只以连接模式(`session --connect`)接入(根因与证据:`experimental/rc15-devtools/W3-LIFECYCLE.md`、`W9-ISOLATION.md`)。Candidate 2 的 harness 拒绝不带 `--connect` 的会话(`candidate_2_session_needs_connect`),也拒绝 `diagnose`、`soak`、`w6-run`(它们会自己启动 Chrome)。
 ```powershell
-# 先只关闭使用 "$Root\profile" 的 Chrome 窗口
+# 先只关闭使用 "$Root\profile" 的 Chrome 窗口(若有),然后启动受控浏览器(有窗口)
+py -3 experimental\windows-handoff\w_harness.py --root $Root browser-start --chrome $Chrome --profile "$Root\profile"
 New-Item -ItemType File -Force "$Root\c2\s1.txt" | Out-Null
-py -3 experimental\windows-handoff\w_harness.py --root $Root session --node $Node --entry $Entry --profile "$Root\profile" --headed --control-file "$Root\c2\s1.txt"
+py -3 experimental\windows-handoff\w_harness.py --root $Root session --connect --node $Node --entry $Entry --profile "$Root\profile" --control-file "$Root\c2\s1.txt"
 # 另一个 PowerShell 窗口(等第一个窗口输出 "session": "ready" 之后):
 Add-Content "$Root\c2\s1.txt" "pages"
 Add-Content "$Root\c2\s1.txt" "w3"
 ```
 PASS:`extension=pass`,`service_worker=pass` 且 `worker_listed=true`(判定没有改)。
-未列出时:在**会话窗口**打开 `chrome://extensions`,重新加载 "Agent Relay Browser Adapter"(触发 `onInstalled`,Worker 随之启动),然后再输入 `w3`;同一浏览器内最多 3 次。3 次都未列出才 FAIL(`not_listed`,并记下 `worker_state`)。刷新聊天页**不会**唤醒 Worker:`content.js` 只在一条回复完成时才给它发消息。
-报告 `profile_in_use`:还有别的 Chrome 窗口在使用测试配置,关闭它后重新启动会话,不要循环重试。
+未列出时:在**受控浏览器窗口**打开 `chrome://extensions`,重新加载 "Agent Relay Browser Adapter"(触发 `onInstalled`,Worker 随之启动),然后再输入 `w3`;同一浏览器内最多 3 次。3 次都未列出才 FAIL(`not_listed`,并记下 `worker_state`)。刷新聊天页**不会**唤醒 Worker:`content.js` 只在一条回复完成时才给它发消息。
+`browser-start` 报告 `browser_exited_at_start(profile_in_use?)`:还有别的 Chrome 窗口在使用测试配置,只关闭它,再运行一次 `browser-start`,不要循环重试。会话报告 `browser_identity_unverified:<原因>`:受控浏览器没有运行或无法核实,先 `browser-status --label check` 看原因,必要时 `browser-stop` 后重新 `browser-start`。
 
 ### W4 Native Host 信号与重连熔断(候选包,连接名 `com.agentrelay.host.rc15b`)
 候选包的解压目录记作 `$Src`,安装目录 `$Cand`,候选专用扩展目录 `$Root\cand2-ext`(见 CODEX-HANDOFF-2 的"候选包安装")。顺序固定:先**未注册**(4a 与熔断检查),再**注册**(4b 与真实通信)。
 
-Candidate 2 的扩展(1.0.3)只有在 host **真的发来一条消息**之后,才记录 "native host connected"。打开端口不算连上。重连最多 5 次(退避 1/2/4/8/16 秒),然后熔断,不再重试。熔断状态保存在 `chrome.storage.session`:Service Worker 重启后仍然保留;只有重新加载扩展或重启浏览器才会解除。下面每个 `c2` 检查都在会话里读取扩展自己保存的计数(只读,只有数字),结果写入 `W4\c2-<检查>-*.json`。
+Candidate 2 的扩展(1.0.3)只有在 host **真的发来一条消息**之后,才记录 "native host connected"。打开端口不算连上。重连最多 5 次(退避 1/2/4/8/16 秒),然后熔断,不再重试。熔断状态保存在 `chrome.storage.session`:Service Worker 重启后仍然保留;只有重新加载扩展或重启浏览器才会解除。下面每个 `c2` 检查都在会话里读取扩展自己保存的计数(只读,只有数字),结果写入 `W4\c2-<检查>-*.json`。S1 与 S2 之间**重启受控浏览器**(`browser-stop` → 安装 → `browser-start`),所以 S2 看到的是新浏览器、新的 Worker 控制台。
 
 ```powershell
 # 4a 未注册(仍在 W3 的会话 S1 中;扩展已按 cand2-ext 加载,还没运行 install.py)
@@ -292,19 +311,22 @@ Add-Content "$Root\c2\s1.txt" "w4 native_host_not_registered"
 Add-Content "$Root\c2\s1.txt" "c2 breaker_open"
 # C2-2 不再重连:再等至少 120 秒,什么都不动
 Add-Content "$Root\c2\s1.txt" "c2 still_quiet"
-# C2-3 Worker 重启后熔断仍在:在 S1 窗口打开 chrome://serviceworker-internals,找到 chrome-extension://jeelmedmciafjnfdpnjgbgipplcddhka/,
+# C2-3 Worker 重启后熔断仍在:在受控浏览器窗口打开 chrome://serviceworker-internals,找到 chrome-extension://jeelmedmciafjnfdpnjgbgipplcddhka/,
 #      先按 Stop,确认状态变成 STOPPED,再按 Start(不要重新加载扩展)
 Add-Content "$Root\c2\s1.txt" "c2 breaker_kept"
-# C2-4 重新加载解除熔断:在 S1 窗口 chrome://extensions 里对 "Agent Relay Browser Adapter" 按重新加载,20 秒内运行
+# C2-4 重新加载解除熔断:在受控浏览器窗口 chrome://extensions 里对 "Agent Relay Browser Adapter" 按重新加载,20 秒内运行
 Add-Content "$Root\c2\s1.txt" "c2 breaker_reset"
 Add-Content "$Root\c2\s1.txt" "quit"
+# 结束 S1 只结束 MCP;浏览器要单独关闭(安装后的扩展需要一个新浏览器才会重新连接 Native Host)
+py -3 experimental\windows-handoff\w_harness.py --root $Root browser-stop --profile "$Root\profile"
 # 4b 注册:在 $Src 里安装(并存,不覆盖 RC14 和 Candidate 1)
 Set-Location $Src
 py -3 install.py --dest $Cand --host-name com.agentrelay.host.rc15b      # 记下一次性 PIN,只写入 $Root\c2\pin.txt(Candidate 2 专用;不提交、不上传,不覆盖 Candidate 1 的 $Root\pin.txt)
 Set-Location "$Root\repo2"
-# 新会话 S2(新浏览器,控制台日志从零开始);W5 及后续任务都用 S2
+# 新的受控浏览器 + 新会话 S2(控制台日志从零开始);W5 至 W14 都用这个浏览器和 S2
+py -3 experimental\windows-handoff\w_harness.py --root $Root browser-start --chrome $Chrome --profile "$Root\profile"
 New-Item -ItemType File -Force "$Root\c2\s2.txt" | Out-Null
-py -3 experimental\windows-handoff\w_harness.py --root $Root session --node $Node --entry $Entry --profile "$Root\profile" --headed --skill-root $Cand --max-minutes 480 --control-file "$Root\c2\s2.txt"
+py -3 experimental\windows-handoff\w_harness.py --root $Root session --connect --node $Node --entry $Entry --profile "$Root\profile" --skill-root $Cand --max-minutes 480 --control-file "$Root\c2\s2.txt"
 # 等 S2 输出 "session": "ready"。在另一个窗口建立真实通信(只读:不发送、不重发、不改变任何消息状态):
 py -3 "$Cand\transport\adapter.py" --skill-root $Cand health --site chatgpt
 Add-Content "$Root\c2\s2.txt" "w4 native_host_connected"
@@ -313,12 +335,12 @@ Add-Content "$Root\c2\s2.txt" "c2 link_confirmed"
 # W4 最终判定(读取当天全部 c2 结果)
 py -3 experimental\windows-handoff\w_harness.py --root $Root w4-gate
 ```
-`health` 在 `adapter.py` 里只写一条 `health` 命令和一条 `adapter_op` 记录;扩展的 `doHealth` 只读取页面。回归测试 `tests/test_health_read_only.py` 证明它不会发送、重发或改变 UNCERTAIN 状态。`health` 需要 S2 窗口里有一个 chatgpt.com 标签页,没有就返回失败,这是正常的:先打开并登录测试账号再运行。
+`health` 在 `adapter.py` 里只写一条 `health` 命令和一条 `adapter_op` 记录;扩展的 `doHealth` 只读取页面。回归测试 `tests/test_health_read_only.py` 证明它不会发送、重发或改变 UNCERTAIN 状态。`health` 需要受控浏览器里有一个 chatgpt.com 标签页,没有就返回失败,这是正常的:先打开并登录测试账号再运行。
 PASS:4a、4b 的期望都成立,4b 重连次数 ≤ 1,并且 `w4-gate` 输出 `"W4": "PASS"`(五个 `c2` 检查当天在 Windows 上都 PASS)。某个 `c2` 失败时,输出里有 `when`,说明它应在什么条件下运行;按说明重做该项,最多 3 次。
 恢复:`py -3 "$Cand\uninstall.py" --dest $Cand`(只删 Candidate 2 自己的注册表项和文件,RC14 与 Candidate 1 不受影响)。
 
 ### W5 真实页面输入框识别(不发消息)
-在会话 S2 的窗口里打开并登录测试账号的 chatgpt.com 与 muse.ai(各一个标签页),然后:
+在受控浏览器里打开并登录测试账号的 chatgpt.com 与 muse.ai(各一个标签页),然后:
 ```powershell
 Add-Content "$Root\c2\s2.txt" "w5"
 ```
@@ -355,14 +377,14 @@ py -3 experimental\windows-handoff\w_harness.py --root $Root leakscan
 PASS:输出 `{"leaks": []}`,且人工抽查两个 `evidence-*.json`:无 URL、标题、邮箱、令牌、聊天文本。FAIL:任何命中;命中的文件立即删除并报告。`verdict` 会再完整扫描一次,有命中就判 `NOT_ACCEPTED`。
 
 ### W8 故障注入(Gate 5)
-对每个注入先在会话 S2 运行一次 `w5`(`Add-Content "$Root\c2\s2.txt" "w5"`,只为存证,结果写入各自备注),再按步骤操作,**每一步只观察**。不要另开 `diagnose`:它会启动第二个 Chrome(`profile_in_use`),或在退出时关闭接力浏览器。
+对每个注入先在会话 S2 运行一次 `w5`(`Add-Content "$Root\c2\s2.txt" "w5"`,只为存证,结果写入各自备注),再按步骤操作,**每一步只观察**。不要另开 `diagnose`:Candidate 2 的 harness 会拒绝它。
 | 步骤 | 操作 | 诊断预期 | 同时检查 |
 |---|---|---|---|
 | a | 关闭并重开 chatgpt 标签页 | 页面计数恢复,不报告歧义 | `$Cand` 的 `run.py status` 正常 |
 | b | 等 Service Worker 休眠(约 30 秒无活动) | `service_worker.status` 可为 `not_listed`(不是失败) | 之后 `health` 仍 ok |
 | c | 同站再开第二个 chatgpt 标签页 | `ambiguous_chatgpt_tabs=true` | 候选适配器报 `ambiguous_site_tabs_explicit_binding_required`,不发送 |
 | d | 刷新页面中途 | 控制台/网络计数变化 | 不产生重复消息 |
-| e | 关闭 S2 的 Chrome 窗口,然后在 S2 运行 `w5` | MCP 会用同一专用配置重新启动 Chrome(诊断可能先报 `unavailable`,随后恢复);在新窗口里重新打开两个测试站点的标签页 | 未确认发送保持 `UNCERTAIN`;之后接力继续使用 S2 的浏览器 |
+| e | 关闭受控浏览器的窗口(浏览器退出),在 S2 运行 `w5` | 诊断报错(上游提示连不上 Chrome),MCP **不会**自己启动浏览器(Test-Owned 里没有新的 chrome.exe)。然后 `browser-start` 重新启动受控浏览器,再在 S2 运行 `w5`:会话发现租约已换,丢弃旧 MCP,核实新浏览器后才重新连接(只有输出 `circuit_open` 时才需要先输入 `reset`);在新窗口里重新打开两个测试站点的标签页 | 未确认发送保持 `UNCERTAIN`;之后接力继续使用新的受控浏览器 |
 | h | **Native Host 断开**:空闲时用任务管理器结束 `$Cand` 的 host 进程(`agent-relay-host.exe` 及其 `python`),再运行一次 `adapter.py health` | `service_worker` 的 `reconnect_attempts` 增加但不超过 5;`health` 之后 `link_state.circuit_open=false`、`reconnects=0` | 没有任何消息被重发;账本校验无重复;不出现持续重连 |
 | f | **焦点隔离**:先把一个无关窗口(如记事本)置前,在会话 S2 运行 `w5`,再运行一次候选后台发送 | 诊断的 `page_focused`/`page_hidden` 只是读数;前台窗口不变 | 用下方 PowerShell 记录前后前台窗口标题,必须相同;Chrome 窗口没有跳到前台 |
 | g | **多窗口**:在另一个 Chrome 窗口里开第二个 chatgpt 标签页 | `ambiguous_chatgpt_tabs=true` | 候选适配器拒绝发送(需要显式绑定),不向错误标签页发送 |
@@ -385,13 +407,38 @@ py -3 "$Cand\orchestrator\file_log.py" verify --log "$Cand\orchestrator\state\di
 (`file_log.py verify` 校验日志里没有重复 `message_id`/`nonce` 且发送事务完整。)
 PASS:表中八步预期均成立,账本校验无重复,没有任何自动重发,没有无限重连。
 
-### W9 MCP 故障不影响中继 — **当前记 `BLOCKED`(设计限制,等待审查)**
-现有标准(第 2 轮中途结束 `node.exe`,讨论仍完成 6 发 6 收)保持不变。但在持久会话里,MCP 启动的 Chrome 就是接力浏览器,结束 `node.exe` 会同时关闭它:云端实测 5 秒内浏览器从 1 个变成 0 个。所以按现有架构,这一项无法通过。详细证据与待审方案见 `experimental/rc15-devtools/W9-ISOLATION.md`。
-**不要**在接力进行中结束 `node.exe`。记录:
+### W9 MCP 故障不影响中继(受控浏览器 + MCP 连接模式)
+标准不变:第 2 轮中途**强制结束** MCP,MCP 保持关闭期间接力继续,讨论完成 6 发 6 收;浏览器 PID 不变;账本无重复、无重发;重启 MCP 后连回**原来那个** Chrome;最后分别退出诊断和清理浏览器。W9 只能由 `w9-gate` 判定,不能手工记 PASS。
+前提:身份核对通过;W11、W8 已完成;受控浏览器(W8e 之后重新启动的那个)与 S2 都在运行,两个测试站点标签页已登录,`health` 两站都 ok。
 ```powershell
-py -3 experimental\windows-handoff\w_harness.py --root $Root record --task W9 --status BLOCKED --note "design_limitation_mcp_owns_relay_browser"
+# 1–4. 受控浏览器已在运行(W4 4b 或 W8e 的 browser-start)、两个测试账号已登录、Native Host 已连接(health ok)、S2 已连接
+py -3 "$Cand\transport\adapter.py" --skill-root $Cand health --site chatgpt
+py -3 "$Cand\transport\adapter.py" --skill-root $Cand health --site muse
+Add-Content "$Root\c2\s2.txt" "browser w9-before"      # S2 记录:浏览器身份、MCP 已连接(mcp_clients=1)、标签页计数、账本计数
+py -3 "$Cand\orchestrator\run.py" --skill-root $Cand create --topic "RC15 W9 relay" --project-id P-W9 --mode discussion
+# 5. 开始三轮真实接力(与 W11 相同的 advance 工作流,消息格式 RC15-ACCEPT-W9-R<轮次>-<8位hex>)
+# 6. 第 2 轮的发送已开始、回复尚未完成时,在另一个窗口强制结束 MCP:
+py -3 experimental\windows-handoff\w_harness.py --root $Root mcp-kill --profile "$Root\profile"
+py -3 experimental\windows-handoff\w_harness.py --root $Root browser-status --profile "$Root\profile" --label w9-mcp-killed --skill-root $Cand
+# 7–8. MCP 保持关闭(这段时间不要向 s2.txt 写任何命令),继续推进,直到 6 发 6 收
+py -3 experimental\windows-handoff\w_harness.py --root $Root browser-status --profile "$Root\profile" --label w9-after-relay --skill-root $Cand
+py -3 "$Cand\orchestrator\file_log.py" verify --log "$Cand\orchestrator\state\discussion.jsonl"
+# 11. 重启 MCP:S2 的下一条命令会启动新的 MCP,先重新核实浏览器身份,再连回同一个 Chrome
+Add-Content "$Root\c2\s2.txt" "browser w9-after-mcp-restart"
+# 9、10、11 的判定(读取本批次的四个快照、mcp-kill 记录和账本数字;--sent/--replied 取自 Native Host 回执)
+py -3 experimental\windows-handoff\w_harness.py --root $Root w9-gate --sent 6 --replied 6
 ```
-如果 ChatGPT 批准了 W9-ISOLATION.md 中的某个方案,会另发更新后的任务书;在那之前,W9 一直是 `BLOCKED`,最终判定是 `NOT_ACCEPTED`。
+`mcp-kill` 只结束**连着这个受控浏览器调试端口**的 node 进程(`chrome-devtools-mcp`),先核实浏览器身份;浏览器、Native Host、其他 node/MCP 进程都不受影响,结果写入 `W9\mcp-kill-*.json`。不要用任务管理器按名称结束 `node.exe`(可能结束无关进程)。
+`w9-gate` 的 PASS 条件(全部成立):
+- 四个快照 `w9-before`(S2)、`w9-mcp-killed`(命令行)、`w9-after-relay`(命令行)、`w9-after-mcp-restart`(S2)都存在、按时间顺序、都是本批次 Windows 证据,浏览器都核实通过;
+- 四个快照的 PID、进程创建时间摘要、会话摘要、Chrome 哈希、端口完全相同,且 `browser_processes=1`(没有第二个浏览器);
+- `w9-before` 时 `mcp_clients ≥ 1`;`w9-mcp-killed` 与 `w9-after-relay` 时 `mcp_clients = 0`(MCP 确实关闭,接力期间没有被重启);`w9-after-mcp-restart` 时 `mcp_clients = 1`,且 S2 的 MCP 启动次数增加了(确实重启);
+- 重启后测试标签页仍在(网页数不少于之前,且至少 2 个);
+- 两次快照之间有一次成功的 `mcp-kill`;
+- 每个快照的账本 `file_log verify` 为 ok、`UNCERTAIN` 为 0;MCP 关闭期间账本记录数增加(接力在继续);MCP 重启前后账本记录数相同(重连不发送、不改账本);
+- `--sent 6 --replied 6`。
+`w9-gate` FAIL 时输出 `problems`,原样记录。恢复:出现 `UNCERTAIN` 按 RC14 对账,不重发;浏览器被意外关闭(快照 `verified=false`)→ 这次 W9 记 FAIL,`browser-start` 后可整体重做一次(新批次内新的四个快照,旧快照保留)。
+12. 退出诊断与清理浏览器是两步,W12/W14 结束后才做(见 W12)。
 
 ### W10 发布隔离(Gate 6)
 ```powershell
@@ -409,7 +456,7 @@ py -3 "$Cand\transport\adapter.py" --skill-root $Cand health --site chatgpt
 py -3 "$Cand\transport\adapter.py" --skill-root $Cand health --site muse
 py -3 "$Cand\orchestrator\run.py" --skill-root $Cand create --topic "RC15 W11 relay" --project-id P-W11 --mode discussion
 ```
-按 `docs\START-HERE-English.md` 的工作流用 `advance` 推进 3 轮;每条发出的文本用预设格式 `RC15-ACCEPT-W11-R<轮次>-<8位hex>`,回复必须是真实模型回复(不得伪造、不得复用)。每轮前后各在会话 S2 输入一次 `w5` 存证(只观察;接力与诊断用同一个浏览器,不要另开 `diagnose`)。
+按 `docs\START-HERE-English.md` 的工作流用 `advance` 推进 3 轮;每条发出的文本用预设格式 `RC15-ACCEPT-W11-R<轮次>-<8位hex>`,回复必须是真实模型回复(不得伪造、不得复用)。每轮前后各在会话 S2 输入一次 `w5` 存证(只观察;接力与诊断用同一个受控浏览器,不要另开 `diagnose`)。
 PASS(全部成立):
 - 6 次发送、6 次真实回复,每条有 Native Host 回执,作者、`message_id`、内容哈希正确,nonce 全部唯一;
 - `py -3 "$Cand\orchestrator\file_log.py" verify --log "$Cand\orchestrator\state\discussion.jsonl"` 输出 `"ok": true`;
@@ -420,10 +467,11 @@ FAIL:少于 6/6,或出现重复、`UNCERTAIN` 被自动重发、作者错误。�
 
 ### W12 长时间无人值守(默认 2 小时)
 ```powershell
-Add-Content "$Root\c2\s2.txt" "soak 2 60"      # 在会话 S2 中运行,W14 的接力跑在同一个浏览器里
+Add-Content "$Root\c2\s2.txt" "soak 2 60"      # 在会话 S2 中运行,W14 的接力跑在同一个受控浏览器里
 ```
+长时间诊断不会阻塞接力:接力只经过扩展、Native Host 和编排器,MCP 只读;即使 S2 的 MCP 在 soak 中失败,受控浏览器和接力都不受影响(W9 已证明)。
 期间:不要操作该 Chrome;`$Cand` 保持运行(同时进行 W14,见下);每 30 分钟用 `$Cand` 的 `run.py status` 与 `adapter.py health` 各查一次并记录(只读)。**W12 只证明 MCP 诊断两小时稳定,不证明两小时真实协作能力,后者只看 W14。**
-PASS:soak `completed` 且 `mcp_unavailable_rounds=0`;无 `flapping`/`reconnect_storm`;健康检查全程 ok。W12 与 W14 都结束后,在 S2 输入 `quit`,再用 W2 的 `Test-Owned` 确认计数为 0。
+PASS:soak `completed` 且 `mcp_unavailable_rounds=0`;无 `flapping`/`reconnect_storm`;健康检查全程 ok。W12 与 W14 都结束后,分两步收尾:先在 S2 输入 `quit`(只结束 MCP;`browser-status --label check` 应显示 `verified=true`、`mcp_clients=0`),再 `browser-stop --profile "$Root\profile"` 单独关闭受控浏览器;最后用 W2 的 `Test-Owned` 确认计数为 0。
 FAIL/恢复:`degraded_stop` 说明 MCP 连续不可用,按原因处理后重跑,不要无限重试。`--hours 0.05` 可做 3 分钟冒烟,但**冒烟不算 W12 通过**。
 
 ### W13 Windows 控制台代码页(cp437 / cp1252)实测
@@ -473,8 +521,11 @@ py -3 experimental\windows-handoff\w_harness.py --root $Root verdict      # 再�
 |---|---|
 | `list_pages` 报 target closed | 确认 `HOME`/`USERPROFILE` 可写;关闭其他占用同一专用配置的 Chrome |
 | `forbidden_flag` / `profile_not_dedicated` | 这是安全守卫生效,不是故障;用 `devtools_profile.py` 重新创建专用目录 |
-| 专用配置被占用 / `profile_in_use` | 只关闭使用测试配置的 Chrome 窗口,再启动会话;W3–W14 期间只保留一个会话 |
-| 只看到 `about:blank` / `only_internal_pages=true` | 上游行为(Puppeteer 追加 `about:blank`,覆盖启动页设置)。在会话窗口里手动打开测试站点 |
-| `worker_state=not_observed` | 在会话窗口 `chrome://extensions` 重新加载扩展后再 `w3`(最多 3 次);不要刷新聊天页代替 |
-| MCP 反复 `unavailable` | 熔断已打开(最多重连 2 次);修复原因后重新运行命令即可,不要循环重试 |
+| `browser_exited_at_start(profile_in_use?)` | 只关闭使用测试配置的 Chrome 窗口,再 `browser-start`;W3–W14 期间只保留一个受控浏览器和一个会话 |
+| `browser_identity_unverified:<原因>` / `verified=false` | 受控浏览器不是本次启动的、已退出或无法核实。不要绕过;`browser-stop`(只会结束能核实的那个)后重新 `browser-start`,在会话里输入 `reset` |
+| `candidate_2_session_needs_connect` | 会话必须带 `--connect`,并先 `browser-start` |
+| `chrome_not_installed_copy` | `$Chrome` 必须是 `Program Files` 或 `%LOCALAPPDATA%` 下 `Google\Chrome\Application\chrome.exe` |
+| 只看到 `about:blank` / `only_internal_pages=true` | 在受控浏览器窗口里手动打开测试站点 |
+| `worker_state=not_observed` | 在受控浏览器窗口 `chrome://extensions` 重新加载扩展后再 `w3`(最多 3 次);不要刷新聊天页代替 |
+| MCP 反复 `unavailable` | 熔断已打开(最多重连 2 次);修复原因后在会话里输入 `reset`,不要循环重试。受控浏览器不受影响 |
 | 任何 `UNCERTAIN` | 停止,不重发,记录 nonce,走 RC14 对账流程 |

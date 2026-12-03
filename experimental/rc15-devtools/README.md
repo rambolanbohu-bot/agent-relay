@@ -58,6 +58,10 @@ real Chrome, W Windows real: none yet) and `../WINDOWS-ACCEPTANCE-TASKS.md`.
 - `devtools_redact.py`, `devtools_evidence.py`: leak scanner and evidence writer.
   Evidence is `authority: "none"`: it can never authorise a resend or completion.
 - `devtools_diagnose.py`: operator CLI (exit 0 ok, 2 MCP unavailable, 3 evidence refused).
+- `devtools_browser.py` (W9 option A): controlled test browser whose lifetime is independent of
+  MCP; lease + OS identity checks; `DevToolsSession(browser_profile=...)` is the connect mode.
+  Design, threat model and evidence: `W9-ISOLATION.md`. Real tests: `test_real_browser_lifecycle.py`
+  (same `RC15_REAL_*` variables; `RC15_REAL_EXT` optional), full procedure: `../windows-handoff/w9_cloud_rehearsal.py`.
 
 ```
 python experimental/run_rc15_tests.py                 # simulated suites

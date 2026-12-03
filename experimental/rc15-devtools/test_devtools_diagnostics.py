@@ -367,5 +367,28 @@ class CliTests(unittest.TestCase):
             self.assertEqual(json.loads(out)["status"], "written")
 
 
+class HostSignalTests(unittest.TestCase):
+    """Connect mode keeps one browser (and its worker console) across MCP sessions."""
+
+    def signal(self, *lines):
+        from devtools_diagnostics import _host_signal
+        return _host_signal([l.lower() for l in lines])
+
+    def test_latest_event_wins(self):
+        nf = "[agent-relay-adapter] native host disconnected: Specified native messaging host not found."
+        ok = "[agent-relay-adapter] native host connected"
+        self.assertEqual(self.signal(nf, "reconnect attempt 1", ok), "native_host_connected")
+        self.assertEqual(self.signal(ok, nf), "native_host_not_registered")
+        self.assertEqual(self.signal(ok, "native host disconnected: Native host has exited."),
+                         "native_host_disconnected")
+        self.assertEqual(self.signal("reconnect attempt 1"), "no_signal")
+
+    def test_only_lines_after_the_last_circuit_reset_count(self):
+        nf = "native host disconnected: specified native messaging host not found."
+        self.assertEqual(self.signal(nf, "native host circuit reset (operator)"), "no_signal")
+        self.assertEqual(self.signal(nf, "native host circuit reset (install)", "native host connected"),
+                         "native_host_connected")
+
+
 if __name__ == "__main__":
     unittest.main()
