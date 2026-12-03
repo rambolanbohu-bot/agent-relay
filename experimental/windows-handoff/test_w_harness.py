@@ -177,7 +177,8 @@ class CandidateIntegrityTests(unittest.TestCase):
         sys.path.insert(0, os.path.join(os.path.dirname(w.REPO), os.path.basename(w.REPO), "tests"))
         import check_package
         path = os.path.join(self.dir, self.info["zip_name"])
-        self.assertEqual(check_package.check_zip(path), [])
+        # Candidate 1 is judged by the rules it was built under (no candidate-2 files).
+        self.assertEqual(check_package.check_zip(path, required=check_package.REQUIRED_FILES_CANDIDATE_1), [])
         names = zipfile.ZipFile(path).namelist()
         self.assertFalse([n for n in names if n.split("/")[0] in ("experimental", "candidate", ".git", ".github")])
 

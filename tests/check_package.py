@@ -163,6 +163,23 @@ REQUIRED_FILES = (
     "tests/release_gate.py",
 )
 
+# RC15 candidate 2: files the candidate-2 fixes added. Candidate 1 was built
+# without them, so its committed ZIP is checked against REQUIRED_FILES_CANDIDATE_1.
+CANDIDATE_2_ADDED_FILES = (
+    "executors/protection.py",                  # P0-B: effective branch protection
+    "tests/test_executor_recovery.py",          # P0-B: state A/B/C + operator release
+    "tests/test_branch_protection.py",          # P0-B: 12th PoC check, live re-check
+    "tests/test_background_reconnect.py",       # P0-A: bounded, confirmed reconnects
+    "tests/background_reconnect_harness.js",
+    "tests/test_background_reconnect_real.py",  # P0-A: real-Chrome (opt-in)
+    "tests/background_reconnect_real.mjs",
+    "tests/test_health_read_only.py",           # W4b communication step is read-only
+    "tests/test_env_isolation.py",              # W1: tests keep the environment intact
+    "docs/KIRO-WEB-INTEGRATION-SPEC.md",
+)
+REQUIRED_FILES_CANDIDATE_1 = REQUIRED_FILES
+REQUIRED_FILES = REQUIRED_FILES + CANDIDATE_2_ADDED_FILES
+
 # Manifest exclusion list (also recorded inside MANIFEST.json).
 MANIFEST_EXCLUDED_NOTE = (
     "MANIFEST.json (the manifest cannot hash itself)",
@@ -394,7 +411,7 @@ def check_dir(pkg_dir):
     return errors
 
 
-def check_zip(zip_path, expected_manifest=None):
+def check_zip(zip_path, expected_manifest=None, required=None):
     """Check the ZIP file. `expected_manifest` (bytes, optional) is
     the MANIFEST.json from the package directory — when given, the
     manifest inside the ZIP must be byte-identical to it, so the
@@ -407,7 +424,7 @@ def check_zip(zip_path, expected_manifest=None):
         return [f"cannot open ZIP {zip_path}: {exc}"]
     with zf:
         names = set(zf.namelist())
-        for rel in REQUIRED_FILES:
+        for rel in (REQUIRED_FILES if required is None else required):
             if rel not in names:
                 errors.append(f"missing required file in ZIP: {rel}")
         if HASH_REL in names and EXE_REL in names:

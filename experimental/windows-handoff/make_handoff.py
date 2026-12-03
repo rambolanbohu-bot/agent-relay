@@ -1,7 +1,15 @@
-"""Build CODEX-HANDOFF.md = HANDOFF-HEADER.md.tmpl (identity, order, isolation) + TASKBOOK.md.
+"""Build the Codex task books.
 
-    python make_handoff.py                # uses candidate/rc15/BUILD-INFO.json
-    python make_handoff.py --check        # exit 1 if CODEX-HANDOFF.md is out of date
+    candidate 1 (historical, frozen):  HANDOFF-HEADER.md.tmpl + TASKBOOK-1.md -> CODEX-HANDOFF.md
+                                       from candidate/rc15/BUILD-INFO.json
+    candidate 2 (current):             HANDOFF-HEADER-2.md.tmpl + TASKBOOK.md -> CODEX-HANDOFF-2.md
+                                       from candidate/rc15/BUILD-INFO-2.json
+
+    python make_handoff.py [--candidate 1|2]           # default 1
+    python make_handoff.py --candidate 2 --check       # exit 1 if out of date
+
+TASKBOOK-1.md is the task book Codex used for candidate 1 (commit d53bda3);
+CODEX-HANDOFF.md regenerated from it is byte-identical to that commit's file.
 """
 import argparse
 import json
@@ -10,8 +18,14 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
-BUILD_INFO = os.path.join(REPO, "candidate", "rc15", "BUILD-INFO.json")
-OUT = os.path.join(HERE, "CODEX-HANDOFF.md")
+CANDIDATES = {
+    "1": {"info": os.path.join(REPO, "candidate", "rc15", "BUILD-INFO.json"),
+          "header": "HANDOFF-HEADER.md.tmpl", "taskbook": "TASKBOOK-1.md", "out": "CODEX-HANDOFF.md"},
+    "2": {"info": os.path.join(REPO, "candidate", "rc15", "BUILD-INFO-2.json"),
+          "header": "HANDOFF-HEADER-2.md.tmpl", "taskbook": "TASKBOOK.md", "out": "CODEX-HANDOFF-2.md"},
+}
+BUILD_INFO = CANDIDATES["1"]["info"]
+OUT = os.path.join(HERE, CANDIDATES["1"]["out"])
 KEYS = ("FREEZE_COMMIT", "SOURCE_COMMIT", "ZIP_NAME", "ZIP_SHA256")
 
 
@@ -20,28 +34,32 @@ def read(path):
         return handle.read().replace("\r\n", "\n")
 
 
-def render(info):
-    text = read(os.path.join(HERE, "HANDOFF-HEADER.md.tmpl"))
+def render(info, candidate="1"):
+    spec = CANDIDATES[candidate]
+    text = read(os.path.join(HERE, spec["header"]))
     for key in KEYS:
         text = text.replace("{%s}" % key, str(info[key]))
     if "{" in text and any("{%s}" % k in text for k in KEYS):
         raise ValueError("unreplaced placeholder")
-    return text + read(os.path.join(HERE, "TASKBOOK.md"))
+    return text + read(os.path.join(HERE, spec["taskbook"]))
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--candidate", choices=sorted(CANDIDATES), default="1")
     args = parser.parse_args(argv)
-    with open(BUILD_INFO, "r", encoding="utf-8") as handle:
+    spec = CANDIDATES[args.candidate]
+    out = os.path.join(HERE, spec["out"])
+    with open(spec["info"], "r", encoding="utf-8") as handle:
         info = json.load(handle)
     text = render({"FREEZE_COMMIT": info["freeze_commit"], "SOURCE_COMMIT": info["source_commit"],
-                   "ZIP_NAME": info["zip_name"], "ZIP_SHA256": info["zip_sha256"]})
+                   "ZIP_NAME": info["zip_name"], "ZIP_SHA256": info["zip_sha256"]}, args.candidate)
     if args.check:
-        return 0 if os.path.exists(OUT) and read(OUT) == text else 1
-    with open(OUT, "w", encoding="utf-8", newline="\n") as handle:
+        return 0 if os.path.exists(out) and read(out) == text else 1
+    with open(out, "w", encoding="utf-8", newline="\n") as handle:
         handle.write(text)
-    print("wrote", os.path.relpath(OUT, REPO))
+    print("wrote", os.path.relpath(out, REPO))
     return 0
 
 
