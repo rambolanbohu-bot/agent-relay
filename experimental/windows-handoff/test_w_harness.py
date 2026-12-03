@@ -1183,5 +1183,23 @@ class HandoffCommandTests(unittest.TestCase):
         self.assertEqual(self.help_crashes, {"install.py", "uninstall.py"})
 
 
+
+class UniqueEvidenceNameTests(unittest.TestCase):
+    """Coarse clocks (Windows) can give two writes the same timestamp: never overwrite, never fail."""
+
+    def test_same_timestamp_gets_a_new_name_in_order(self):
+        with tempfile.TemporaryDirectory() as root:
+            fresh_batch(root)
+            with patch.object(w, "stamp", return_value="20261203T000000000000Z"):
+                for n in range(5):
+                    w.write_result(root, "W2", "FAIL", {"n": n}, simulate=True)
+                    w.store_attempt(root, "W4", "w4-4a", "FAIL", {"n": n}, simulate=True)
+            attempts = sorted(n for n in os.listdir(w.task_dir(root, "W2")) if n.startswith("attempt-"))
+            self.assertEqual(len(attempts), 5)
+            self.assertEqual([json.load(open(os.path.join(w.task_dir(root, "W2"), a)))["checks"]["n"]
+                              for a in attempts], [0, 1, 2, 3, 4])
+            self.assertEqual([a["result"]["n"] for a in w.load_attempts(root, "W4", "w4-4a")], [0, 1, 2, 3, 4])
+
+
 if __name__ == "__main__":
     unittest.main()

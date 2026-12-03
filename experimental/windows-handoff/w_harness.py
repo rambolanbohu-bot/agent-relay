@@ -144,6 +144,21 @@ def stamp():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
 
 
+def write_new(base, prefix, text):
+    """Create <prefix>-<utc>-<n>.json exclusively and never overwrite: two writes can get the same
+    timestamp (coarse Windows clock), so n counts up until the name is free. Names sort in order."""
+    when = stamp()
+    for n in range(1000):
+        path = os.path.join(base, "%s-%s-%03d.json" % (prefix, when, n))
+        try:
+            with open(path, "x", encoding="utf-8", newline="\n") as handle:
+                handle.write(text)
+            return path
+        except FileExistsError:
+            continue
+    raise HarnessError("could_not_create_unique_evidence_file")
+
+
 def local_commit(revision):
     """Resolve a harness-selected revision against the local checkout."""
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
@@ -236,8 +251,7 @@ def write_result(root, task, status, checks=None, notes="", simulate=False, date
     if leaks:
         raise HarnessError("evidence_leak")
     text = json.dumps(body, indent=2, sort_keys=True)
-    with open(os.path.join(base, "attempt-%s.json" % stamp()), "x", encoding="utf-8", newline="\n") as handle:
-        handle.write(text)
+    write_new(base, "attempt", text)
     path = os.path.join(base, "result.json")
     with open(path, "w", encoding="utf-8", newline="\n") as handle:
         handle.write(text)
@@ -454,12 +468,10 @@ def cmd_diagnose(args):
 def store_diagnosis(root, task, report, expect_host_signal=None, simulate=False, notes=""):
     """Leak-scan, keep the evidence file, evaluate, write result.json."""
     task_path = task_dir(root, task)
-    evidence = os.path.join(task_path, "evidence-%s.json" % datetime.datetime.now().strftime("%H%M%S%f"))
     if find_evidence_leaks(report):
         write_result(root, task, "FAIL", {"reason": "evidence_leak"}, "", simulate)
         return "FAIL", {"reason": "evidence_leak"}
-    with open(evidence, "w", encoding="utf-8", newline="\n") as handle:
-        json.dump(report, handle, indent=2, sort_keys=True)
+    write_new(task_path, "evidence", json.dumps(report, indent=2, sort_keys=True))
     status, checks = evaluate_diagnosis(task, report, expect_host_signal)
     sw = report.get("checks", {}).get("service_worker", {})
     readiness = report.get("checks", {}).get("readiness", {})
@@ -486,10 +498,7 @@ def store_attempt(root, task, kind, status, result, simulate=False):
                  "result": result}, **identity_fields())
     if find_evidence_leaks(body):
         raise HarnessError("evidence_leak")
-    path = os.path.join(task_dir(root, task), "%s-%s.json" % (kind, stamp()))
-    with open(path, "x", encoding="utf-8", newline="\n") as handle:
-        json.dump(body, handle, indent=2, sort_keys=True)
-    return path
+    return write_new(task_dir(root, task), kind, json.dumps(body, indent=2, sort_keys=True))
 
 
 def load_attempts(root, task, prefix):
@@ -949,12 +958,10 @@ def cmd_ident(args):
                             "permissions": list(EXPECTED_EXTENSION_PERMISSIONS)})
     ok = result["ok"] and checks["install_dir_is_candidate_not_rc14"] and not ext_problems
     label = environment_label(args.simulate)
-    path = os.path.join(task_dir(args.root, "W0"), "identity-%s.json" % datetime.datetime.now().strftime("%H%M%S"))
-    body = {"environment": label, "identity": "PASS" if ok else "FAIL", "checks": checks}
+    body = dict({"environment": label, "identity": "PASS" if ok else "FAIL", "checks": checks}, **identity_fields())
     if find_evidence_leaks(body):
         raise HarnessError("evidence_leak")
-    with open(path, "w", encoding="utf-8", newline="\n") as handle:
-        json.dump(body, handle, indent=2, sort_keys=True)
+    write_new(task_dir(args.root, "W0"), "identity", json.dumps(body, indent=2, sort_keys=True))
     print(json.dumps({"identity": "PASS" if ok else "FAIL", "checks": checks}))
     return 0 if ok else 1
 
