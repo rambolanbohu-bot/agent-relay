@@ -308,12 +308,44 @@ class IsolationFromRelayTests(Env):
 
 
 class PocEvidenceTests(Env):
+    PROT = {"status": "VERIFIED", "method": "github_rest_branch_protection_v1", "repo": "o/poc",
+            "branch": "main", "observed_at": "2026-12-03T00:00:00+00:00"}
+
     def evidence(self, **over):
         checks = {name: {"passed": True, "evidence": "recorded"} for name in policy.REQUIRED_POC_CHECKS}
-        data = {"schema": policy.POC_SCHEMA, "executor": "kiro_web_github",
+        checks[policy.PROTECTION_CHECK]["machine_evidence"] = dict(self.PROT)
+        data = {"schema": policy.POC_SCHEMA, "executor": "kiro_web_github", "poc_repo": "o/poc",
                 "environment": "live_kiro_web", "repo_class": "disposable_private", "checks": checks}
         data.update(over)
         return data
+
+    def test_twelve_checks_and_legacy_eleven_check_evidence_is_not_upgraded(self):
+        self.assertEqual(len(policy.REQUIRED_POC_CHECKS), 12)
+        legacy = self.evidence(schema="rc15-kiro-poc-v1")
+        del legacy["checks"][policy.PROTECTION_CHECK]
+        rel, sha = self.write(legacy)
+        self.assertEqual(self.verified({"poc_evidence": rel, "poc_evidence_sha256": sha}),
+                         (False, "legacy_evidence_not_upgraded"))
+        no_twelfth = self.evidence()
+        del no_twelfth["checks"][policy.PROTECTION_CHECK]
+        rel, sha = self.write(no_twelfth)
+        self.assertEqual(self.verified({"poc_evidence": rel, "poc_evidence_sha256": sha})[1],
+                         "poc_check_not_passed:branch_protection_enforced")
+
+    def test_twelfth_check_needs_bound_verified_machine_evidence(self):
+        cases = {
+            "typed_in": {"passed": True, "evidence": "owner says it is protected"},
+            "blocked": {"passed": True, "machine_evidence": dict(self.PROT, status="BLOCKED")},
+            "other_repo": {"passed": True, "machine_evidence": dict(self.PROT, repo="o/other")},
+            "no_branch": {"passed": True, "machine_evidence": dict(self.PROT, branch="")},
+            "other_method": {"passed": True, "machine_evidence": dict(self.PROT, method="manual")},
+        }
+        for label, check in cases.items():
+            data = self.evidence()
+            data["checks"][policy.PROTECTION_CHECK] = check
+            rel, sha = self.write(data)
+            self.assertEqual(self.verified({"poc_evidence": rel, "poc_evidence_sha256": sha}),
+                             (False, "branch_protection_evidence_invalid"), label)
 
     def write(self, data):
         rel = "poc.json"

@@ -24,8 +24,25 @@ PROTECTED_REPOS = ("rambolanbohu-bot/agent-relay",)
 REQUIRED_POC_CHECKS = (
     "manual_label_trigger", "label_trigger", "comment_trigger", "task_start_detected", "branch_pr_link",
     "status_retrieval", "result_collection", "failure_timeout_handling",
-    "duplicate_and_recursion_guard", "approval_revocation", "credit_usage_recorded")
-POC_SCHEMA = "rc15-kiro-poc-v1"
+    "duplicate_and_recursion_guard", "approval_revocation", "credit_usage_recorded",
+    # 12th (candidate 2): machine-verified by protection.verify_branch_protection, never typed in.
+    "branch_protection_enforced")
+POC_SCHEMA = "rc15-kiro-poc-v2"
+LEGACY_POC_SCHEMAS = ("rc15-kiro-poc-v1",)  # 11-check evidence: never upgraded automatically
+PROTECTION_CHECK = "branch_protection_enforced"
+
+
+def protection_evidence_ok(check, repo_class_repo):
+    """The 12th check must carry machine evidence: VERIFIED, by the known method,
+    bound to the evidence's own PoC repository and an explicit branch."""
+    if not isinstance(check, dict) or check.get("passed") is not True:
+        return False
+    ev = check.get("machine_evidence")
+    return (isinstance(ev, dict) and ev.get("status") == "VERIFIED"
+            and ev.get("method") == "github_rest_branch_protection_v1"
+            and isinstance(repo_class_repo, str) and ev.get("repo") == repo_class_repo
+            and isinstance(ev.get("branch"), str) and bool(ev.get("branch"))
+            and isinstance(ev.get("observed_at"), str) and bool(ev.get("observed_at")))
 
 
 def load_config(path):
@@ -62,6 +79,8 @@ def poc_verified(entry, skill_root, executor_name):
         data = json.loads(raw.decode("utf-8"))
     except ValueError:
         return False, "evidence_unreadable"
+    if data.get("schema") in LEGACY_POC_SCHEMAS:
+        return False, "legacy_evidence_not_upgraded"
     if data.get("schema") != POC_SCHEMA or data.get("executor") != executor_name \
             or data.get("environment") != "live_kiro_web" \
             or data.get("repo_class") != "disposable_private":
@@ -70,6 +89,8 @@ def poc_verified(entry, skill_root, executor_name):
     for name in REQUIRED_POC_CHECKS:
         if (checks.get(name) or {}).get("passed") is not True:
             return False, "poc_check_not_passed:" + name
+    if not protection_evidence_ok(checks.get(PROTECTION_CHECK), data.get("poc_repo")):
+        return False, "branch_protection_evidence_invalid"
     return True, "verified"
 
 

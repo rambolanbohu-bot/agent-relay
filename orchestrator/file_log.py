@@ -194,8 +194,11 @@ def append_record(log_path, record):
 
 
 def send_intent(log_path, project_id, message_id, nonce,
-                content_hash=None, content_len=None):
-    """Step 1 of the send transaction: record the intent BEFORE sending."""
+                content_hash=None, content_len=None, extra=None):
+    """Step 1 of the send transaction: record the intent BEFORE sending.
+
+    ``extra`` (RC15 executors) adds fields to the SAME record, so they are
+    written atomically with the intent; it can never override a core field."""
     if not message_id or not nonce:
         raise ValueError("send_intent requires message_id and nonce")
     record = {
@@ -209,6 +212,10 @@ def send_intent(log_path, project_id, message_id, nonce,
         record["content_sha256"] = content_hash
     if content_len is not None:
         record["content_len"] = content_len
+    for key, value in (extra or {}).items():
+        if key in record or key in ("seq", "ts", "content", "content_sha256", "content_len"):
+            raise ValueError("send_intent extra field not allowed: %r" % key)
+        record[key] = value
     return append_record(log_path, record)
 
 

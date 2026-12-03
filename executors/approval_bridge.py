@@ -49,3 +49,29 @@ def make_authorizer(store, decision_id, operation_id, params):
         allowed, _reason = store.check_execution(decision_id, operation_id, params_digest(params))
         return bool(allowed)
     return authorize
+
+
+RELEASE_ACTION = "executor_release"
+
+
+def release_params(spec, executor_name, spec_file, reason):
+    """What an approver approves to free the slot of a task that provably never
+    reached the remote side. Bound to executor, repo, task, spec hash and reason."""
+    return {"action": RELEASE_ACTION, "executor": executor_name, "repo": spec.repo,
+            "task_id": spec.task_id, "spec_sha256": spec.spec_sha256,
+            "spec_file": spec_file, "reason": reason}
+
+
+def make_release_authorizer(store, decision_id, operation_id, params):
+    """authorizer(spec) for exactly ``params``; consumes the approval when allowed.
+    A task-submission approval can never authorise a release (different action and digest)."""
+    def authorize(spec):
+        try:
+            rebuilt = release_params(spec, params["executor"], params["spec_file"], params["reason"])
+        except (KeyError, TypeError):
+            return False
+        if rebuilt != params:
+            return False
+        allowed, _reason = store.check_execution(decision_id, operation_id, params_digest(params))
+        return bool(allowed)
+    return authorize

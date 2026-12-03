@@ -19,6 +19,8 @@ EXECUTORS_DIR = os.path.normpath(os.path.join(HERE, "..", "executors"))
 EXECUTOR_ACTION = "executor_task"
 PARAM_KEYS = {"action", "executor", "repo", "task_id", "title", "spec_file",
               "spec_sha256", "trigger", "scope"}
+RELEASE_ACTION = "executor_release"
+RELEASE_KEYS = {"action", "executor", "repo", "task_id", "spec_file", "spec_sha256", "reason"}
 
 
 class Unavailable(Exception):
@@ -35,11 +37,11 @@ def _modules():
     try:
         if EXECUTORS_DIR not in sys.path:
             sys.path.insert(0, EXECUTORS_DIR)
-        import approval_bridge, audit, executor_base, policy, registry, supervision, usage  # noqa: E401
+        import approval_bridge, audit, executor_base, policy, protection, registry, supervision, usage  # noqa: E401
     except Exception:
         raise Unavailable("executors_unavailable") from None
     return type("M", (), dict(approval_bridge=approval_bridge, audit=audit,
-                              executor_base=executor_base, policy=policy,
+                              executor_base=executor_base, policy=policy, protection=protection,
                               registry=registry, supervision=supervision, usage=usage))
 
 
@@ -68,15 +70,15 @@ def _project_file(runner, project_id, rel):
     return target
 
 
-def _context(runner, project_id, params, require_spec=True):
+def _context(runner, project_id, params, require_spec=True, keys=PARAM_KEYS, action=EXECUTOR_ACTION):
     """Validate params against policy and build (executor, spec). Returns
     (ctx, None) or (None, (code, payload)). Consumes no approval."""
     try:
         m = _modules()
     except Unavailable as error:
         return None, _refuse(str(error))
-    if not isinstance(params, dict) or set(params) != PARAM_KEYS \
-            or params.get("action") != EXECUTOR_ACTION:
+    if not isinstance(params, dict) or set(params) != keys \
+            or params.get("action") != action:
         return None, _refuse("bad_executor_params")
     paths = _paths(runner)
     config = m.policy.load_config(paths["config"])
@@ -86,7 +88,7 @@ def _context(runner, project_id, params, require_spec=True):
         config, name, params["repo"], registry.get(name), runner.skill_root)
     if not allowed:
         return None, _refuse(reason)
-    trigger = params["trigger"]
+    trigger = params.get("trigger", entry.get("trigger", "label"))
     if trigger != entry.get("trigger", "label"):
         return None, _refuse("trigger_not_configured")
     os.makedirs(paths["dir"], exist_ok=True)
@@ -109,9 +111,9 @@ def _context(runner, project_id, params, require_spec=True):
         executor = registry.create(name, **kwargs)
     except m.executor_base.ExecutorError as error:
         return None, _refuse(error.reason)
-    if params["scope"] != executor.scope(trigger):
+    if action == EXECUTOR_ACTION and params["scope"] != executor.scope(trigger):
         return None, _refuse("scope_mismatch")
-    ctx = {"m": m, "executor": executor, "name": name, "audit": audit,
+    ctx = {"m": m, "executor": executor, "name": name, "audit": audit, "policy_reason": reason,
            "usage": usage, "paths": paths, "trigger": trigger, "spec": None}
     if require_spec:
         return _with_spec(runner, project_id, ctx, params)
@@ -128,7 +130,9 @@ def _with_spec(runner, project_id, ctx, params):
     except (OSError, UnicodeError):
         return None, _refuse("spec_unreadable")
     try:
-        spec = m.executor_base.TaskSpec(params["task_id"], params["repo"], params["title"],
+        # Release params carry no title (it is not part of the hash or the intent).
+        spec = m.executor_base.TaskSpec(params["task_id"], params["repo"],
+                                        params.get("title", "operator release"),
                                         text, project_id=project_id)
     except m.executor_base.ExecutorError as error:
         return None, _refuse(error.reason)
@@ -136,6 +140,15 @@ def _with_spec(runner, project_id, ctx, params):
         return None, _refuse("spec_hash_mismatch")
     ctx["spec"] = spec
     return ctx, None
+
+
+def _live_protection(ctx, repo):
+    """Formal (verified) executor only: default-branch protection must be in force NOW.
+    Old evidence is never reused. Runs before any approval is consumed."""
+    api = getattr(ctx["executor"], "api", None)
+    if api is None:
+        return {"status": "UNVERIFIABLE", "reason": "executor_has_no_repository_api"}
+    return ctx["m"].protection.verify_branch_protection(api, repo)
 
 
 def submit(runner, project_id, decision_id, operation_id, params):
@@ -149,6 +162,12 @@ def submit(runner, project_id, decision_id, operation_id, params):
         spec, ctx["name"], ctx["trigger"], params["scope"], params["title"], params["spec_file"])
     if expected != params:
         return _refuse("params_do_not_match_spec")
+    if ctx["policy_reason"] == "verified_executor":
+        live = _live_protection(ctx, spec.repo)
+        ctx["audit"]("protection_checked", repo=spec.repo, status=live["status"])
+        if live["status"] != "VERIFIED":
+            return _refuse("branch_protection_not_enforced", protection_status=live["status"],
+                           protection_reason=live.get("reason"))
     ctx["executor"]._authorizer = m.approval_bridge.make_authorizer(
         runner.approval_store, decision_id, operation_id, params)
     try:
@@ -312,3 +331,79 @@ def monitor(runner, executor_name, total_budget):
         max_poll_failures=int(entry.get("max_poll_failures", 3)),
         poll_budget=float(entry.get("poll_budget_seconds", 20)), audit=kwargs["audit"])
     return 0, mon.sweep(executor, total_budget=total_budget)
+
+
+# -- operator release of provably unsent tasks (candidate 2, P0-B) ------------
+def _release_ctx(runner, project_id, params):
+    ctx, refusal = _context(runner, project_id, params, keys=RELEASE_KEYS, action=RELEASE_ACTION)
+    if refusal:
+        return None, refusal
+    return ctx, None
+
+
+def prepare_release(runner, project_id, task_params_file, reason):
+    """Write the exact release params an approver must approve. Read-only check first:
+    an ineligible task gets no params file. Approves nothing, changes no ledger."""
+    try:
+        with open(task_params_file, "r", encoding="utf-8") as handle:
+            task = json.load(handle)
+    except (OSError, ValueError):
+        return _refuse("task_params_unreadable")
+    ctx, refusal = _context(runner, project_id, task)
+    if refusal:
+        return refusal
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > 160:
+        return _refuse("bad_release_reason")
+    try:
+        eligible, why = ctx["executor"].release_check(ctx["spec"])
+    except ctx["m"].executor_base.ExecutorError as error:
+        return _refuse(error.reason)
+    if not eligible:
+        return _refuse(why, task_id=ctx["spec"].task_id)
+    params = ctx["m"].approval_bridge.release_params(ctx["spec"], ctx["name"], task["spec_file"],
+                                                     reason.strip())
+    rel = os.path.join("executor", ctx["spec"].task_id + ".release.params.json")
+    path = _project_file(runner, project_id, rel)
+    try:
+        with open(path, "x", encoding="utf-8", newline="\n") as handle:
+            json.dump(params, handle, ensure_ascii=False, sort_keys=True, indent=2)
+    except FileExistsError:
+        return _refuse("release_params_already_prepared")
+    return 0, {"status": "release_prepared", "task_id": ctx["spec"].task_id,
+               "params_file": os.path.relpath(path, runner.state_dir),
+               "params_digest": ctx["m"].approval_bridge.params_digest(params),
+               "next": "Approve a decision with exactly these params on the local approval page, "
+                       "then run execute with them."}
+
+
+def release_check(runner, project_id, params):
+    """Read-only eligibility for an operator release (task params or release params)."""
+    keys, action = (RELEASE_KEYS, RELEASE_ACTION) if isinstance(params, dict) and \
+        params.get("action") == RELEASE_ACTION else (PARAM_KEYS, EXECUTOR_ACTION)
+    ctx, refusal = _context(runner, project_id, params, keys=keys, action=action)
+    if refusal:
+        return refusal
+    try:
+        eligible, why = ctx["executor"].release_check(ctx["spec"])
+    except ctx["m"].executor_base.ExecutorError as error:
+        return _refuse(error.reason)
+    return 0, {"task_id": ctx["spec"].task_id, "eligible": eligible, "reason": why,
+               "note": "Read-only. A task with a write-attempt marker is never releasable: "
+                       "use executor-reconcile and the remote repository."}
+
+
+def release(runner, project_id, decision_id, operation_id, params):
+    """Called from Runner.execute for action executor_release (execution mode only)."""
+    ctx, refusal = _release_ctx(runner, project_id, params)
+    if refusal:
+        return refusal
+    m, spec = ctx["m"], ctx["spec"]
+    authorize = m.approval_bridge.make_release_authorizer(
+        runner.approval_store, decision_id, operation_id, params)
+    try:
+        result = ctx["executor"].release(spec, authorize, params["reason"])
+    except m.executor_base.NotAuthorized:
+        return _refuse("approval_refused", decision_id=decision_id)
+    except m.executor_base.ExecutorError as error:
+        return _refuse(error.reason, task_id=spec.task_id)
+    return 0, dict(result, status="released", decision_id=decision_id)

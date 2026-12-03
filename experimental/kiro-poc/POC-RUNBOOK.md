@@ -40,7 +40,7 @@ py -3 orchestrator\run.py --skill-root . executor-usage --executor kiro_web_gith
 ```
 不要写 `sleep` 轮询循环;`executor-monitor` 每次只做一次有界扫描,需要时再运行一次。
 
-## C. 11 项检查(用 `poc_record.py set <检查> pass|fail "<观察>"` 记录;缺一项或失败,证据不会生成)
+## C. 12 项检查(前 11 项用 `poc_record.py set <检查> pass|fail "<观察>"` 记录;第 12 项只能由 `verify-protection` 实时机检写入;缺一项或失败,证据不会生成)
 
 | # | 检查名 | 操作 | 通过条件 |
 |---|---|---|---|
@@ -55,6 +55,7 @@ py -3 orchestrator\run.py --skill-root . executor-usage --executor kiro_web_gith
 | 9 | `failure_timeout_handling` | 额外提交一个无法完成的任务(如"修改不存在的文件 X"),`stall_after_seconds` 设小 | `executor-monitor` 报告 `stalled`/`operator_review`;**没有自动重试、没有第二个 issue** |
 | 10 | `approval_revocation` | 创建并批准决策后 revoke,再 `execute`;另试未批准决策 | 两次都 `approval_refused`,仓库无新 issue |
 | 11 | `credit_usage_recorded` | 比较任务前后 credits | `executor-usage-summary` 与 UI 差值一致,来源 `manual_observation` |
+| 12 | `branch_protection_enforced` | `poc_record.py --file <草稿> verify-protection --repo <PoC 仓库>`(只读 GET) | `VERIFIED`:默认分支 `protected=true`,要求 PR 且至少 1 个审批,对管理员生效,禁止强推和删除;证据绑定仓库与分支,24 小时内有效。`BLOCKED`(如免费版私有仓库 403)、`FAIL`、`UNVERIFIABLE` 都不能通过,手工 `set` 被拒 |
 
 ```powershell
 py -3 experimental\kiro-poc\poc_record.py --file poc-draft.json status
@@ -68,7 +69,7 @@ py -3 experimental\kiro-poc\poc_record.py --file poc-draft.json finalize --out d
 合并或关闭测试 PR,删除测试仓库,在 Kiro 设置里移除仓库授权,删除 `poc-draft.json`。
 
 
-## E. 第五阶段补充:P1–P7 与上面 11 项检查的对应
+## E. 第五阶段补充:P1–P7 与上面前 11 项检查的对应
 
 | 阶段目标 | 对应检查 / 命令 | 备注 |
 |---|---|---|

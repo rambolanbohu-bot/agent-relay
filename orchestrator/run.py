@@ -697,6 +697,13 @@ class Runner:
                                                 operation_id, params)
             print(json.dumps(payload, ensure_ascii=False))
             return code
+        if params.get("action") == "executor_release":
+            # RC15 candidate 2: free the slot of a task that provably never reached
+            # the remote side. Same gate: execution mode + one-time local approval.
+            code, payload = self._executor_call("release", project_id, decision_id,
+                                                operation_id, params)
+            print(json.dumps(payload, ensure_ascii=False))
+            return code
         params_digest = _appr_sha256(_canonical(params))
         allowed, reason = self.approval_store.check_execution(
             decision_id, operation_id, params_digest)
@@ -752,6 +759,17 @@ class Runner:
             else:
                 code, payload = self._executor_call(
                     "read_only", args.project_id, params, name.split("-", 1)[1])
+        elif name == "executor-release-check":
+            try:
+                with open(args.params_file, "r", encoding="utf-8") as f:
+                    params = json.load(f)
+            except (OSError, ValueError):
+                code, payload = 2, {"error": "cannot read params file"}
+            else:
+                code, payload = self._executor_call("release_check", args.project_id, params)
+        elif name == "executor-prepare-release":
+            code, payload = self._executor_call(
+                "prepare_release", args.project_id, args.params_file, args.reason)
         elif name == "executor-monitor":
             code, payload = self._executor_call("monitor", args.executor, args.budget)
         elif name == "executor-usage":
@@ -917,6 +935,13 @@ def main(argv=None):
         p_ro = sub.add_parser(cmd)
         p_ro.add_argument("--project-id", required=True)
         p_ro.add_argument("--params-file", required=True)
+    p_rc = sub.add_parser("executor-release-check")
+    p_rc.add_argument("--project-id", required=True)
+    p_rc.add_argument("--params-file", required=True)
+    p_pr = sub.add_parser("executor-prepare-release")
+    p_pr.add_argument("--project-id", required=True)
+    p_pr.add_argument("--params-file", required=True, help="the task's executor params file")
+    p_pr.add_argument("--reason", required=True)
     p_use = sub.add_parser("executor-usage")
     p_use.add_argument("--executor", required=True)
     p_use.add_argument("--task-id", required=True)

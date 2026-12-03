@@ -58,7 +58,7 @@ py -3 orchestrator\run.py --skill-root . executor-collect --project-id P-POC2 --
 | N4 | **篡改**:改 params 文件里的 `repo` 或 `title` 一个字符再 `execute` | `repo_not_allowed`/`unverified_executor_poc_repos_only`/`params_do_not_match_spec`(取决于字段),无新 issue,**审批仍未被消耗** | 策略拒绝发生在消耗审批之前 |
 | N5 | **过期**:`make_decision.py --ttl 60`,批准后等一分钟再 `execute` | `approval_refused`(过期) | 用 `executor-*` 以外的方式等待,不要写 sleep 轮询脚本 |
 | N6 | **并发**:A1 未终态时,为 A3 建决策并批准,`execute` | `open_task_limit`,**审批不被消耗**(再看 `approvals.py ... status` 仍是 approved、未使用) | 验证"先本地策略、后消耗审批" |
-| N7 | **回执丢失/网络中断**:A2 的 `execute` 前把 `gh` 临时指向不可用(例如改 PATH),观察 | ⚠️ **已知缺陷**:预检失败会被记成 `UNCERTAIN` 且无法释放名额(`docs/KIRO-WEB-INTEGRATION-SPEC.md` 5.1)。**不要做这一项**,除非所有者愿意之后手工清理账本或等待缺陷修复;做了只能验证"不自动重发"这半条 | 默认跳过,标 SKIPPED(known defect) |
+| N7 | **网络中断**:A2 的 `execute` 前把 `gh` 临时指向不可用(例如改 PATH),观察 | 候选 2 起:结果 `refused`、原因 `gh_unavailable`,状态 `FAILED`,`open_tasks` 不含该任务,没有任何 issue;恢复 `gh` 后同一任务再提交报 `duplicate_submission`,不消耗新审批 | 只在含 P0-B 修复的候选 2 上做;候选 1 上仍跳过 |
 
 ## 4. 释放名额(都是所有者的人工动作)
 
@@ -72,5 +72,5 @@ py -3 orchestrator\run.py --skill-root . executor-collect --project-id P-POC2 --
 
 - 结果写进 `RESULTS-phase2-approval.md`(新文件,不要改有限 PoC 的记录);每项写"真实/模拟/NOT_RUN"。
 - `final-check` 再比一次两个 main 的 SHA。
-- **不要运行 `poc_record.py finalize`**:分支保护 BLOCKED,而现有 11 项检查**不含**分支保护,运行会生成一份"已验证"证据(见规范 5.5)。有限 PoC 与本阶段的通过都**不是**正式接入通过。
+- 候选 2 起,`finalize` 需要第 12 项 `branch_protection_enforced` 为 `VERIFIED`(只能由 `verify-protection` 写入)。本仓库实测为 `BLOCKED`,所以 `finalize` 会被拒绝,不会生成证据。有限 PoC 与本阶段的通过都**不是**正式接入通过。
 - 结束:关闭测试 issue(所有者),停止审批页,删除 `orchestrator\state\approval_pin.json` 与 `executors.json`,在 Kiro Integrations 里移除授权。

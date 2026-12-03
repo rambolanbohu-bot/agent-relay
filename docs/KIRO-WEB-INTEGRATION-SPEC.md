@@ -85,10 +85,10 @@ Kiro        → ≈25–30 秒:issue 里出现评论,作者 kiro-agent[bot](type
 | Credits 消耗 | **U**(无可读接口,所有者读数) |
 | 正式仓库 | **禁止**(未通过正式 PoC,代码拒绝) |
 
-## 5. 已知缺口(需要决策,当前冻结未改)
+## 5. 已知缺口(1 和 5 已在候选 2 修复;其余仍待决策)
 
-1. **【已复现的真实缺陷,冻结中未修】提交前的读取失败也被记成 UNCERTAIN,而且没有任何受支持的方式解除。** `_submit` 先做只读预检;预检阶段失败(`gh` 不可用、网络断开)时还没有发出任何写请求,却没有标记"确定未发送",于是账本记 UNCERTAIN。UNCERTAIN 计入未完成任务,同一仓库被 `open_task_limit` 一直挡住。`reconcile` 找不到 issue 只会保持 UNCERTAIN;手工调用 `file_log.send_reconciled(..., "failed")` 也**不会**释放名额(名额由 `executor_state` 记录决定,它不更新)。我用不可用的 `gh` 复现过:`submit → gh_unavailable`,状态 `UNCERTAIN`,手工 reconcile 之后 `open_tasks` 仍包含该任务。影响:执行器默认禁用且 Windows 验收不使用它,所以不影响当前验收;但真实使用时一次网络抖动会卡死该仓库。**建议修法**(待所有者/Codex 决定,因为冻结):预检失败标记 `definitely_not_sent`;并给"操作员确认未发送"一条会写 `executor_state: FAILED` 的受支持路径。回归测试已加为 `expectedFailure`(行为一旦修好,该测试会提示去掉标记)。
+1. **【已修复,候选 2,分支 `kiro/fix-executor-p0`】预检失败被记成 UNCERTAIN 且无法释放名额。** 修复后:只读预检的任何失败、`gh` 无法启动、写入标记无法落盘,都记为确定未发送,结果为 `FAILED`,名额立即释放;不自动重提,已消耗的审批不恢复,同一任务再提交在消耗审批之前就以 `duplicate_submission` 拒绝。第一次远程写入之前,先把写入标记持久写入账本和独立的尝试日志(`<ledger>.attempts.jsonl`);意图记录带 `write_marker_protocol`。有标记的任务(状态 B/C:已发送但回执不明,或无法判断)保持 UNCERTAIN,只能靠 `reconcile` 找到的远程证据解决;查询失败、超时、空结果或改账本都不能释放。进程在意图之后、写入之前崩溃造成的残留,由操作员释放路径处理:`executor-release-check`(只读)→ `executor-prepare-release` → 本地审批页一次性批准 → `execute`(action `executor_release`,仅执行模式)。释放前依次检查:提交锁、没有活着的提交进程(按任务的进程内锁)、账本 `seq` 完整、资格(协议字段存在,无标记、无句柄、无结果)、意图哈希与规范一致、远程(不限标签)无标记 issue;全部通过后才消耗审批,写入 `executor_release` 审计记录和 `FAILED`。旧代码留下的 UNCERTAIN 没有协议字段,永远不能释放。回归测试:`tests/test_executor_recovery.py`、`tests/test_executors.py::PreflightFailureFixedTests`(原 `expectedFailure` 已移除)。
 2. 终态需要人:`COMPLETED`/`FAILED` 要靠合并或关闭 PR/issue;没人处理的任务会一直占着每仓库 1 个名额。
 3. `_find_existing` 只看前 100 个 issue,更多时找不到并保持 UNCERTAIN(安全方向)。
 4. 无 CI 的仓库里 `check_conclusions` 为空,不能当成"检查通过"。
-5. PoC 证据策略只有 11 项检查,**不含分支保护**。在分支保护 BLOCKED 的情况下**不得**运行 `poc_record.py finalize`,否则会产出一份"已验证"证据。建议在需要真正放行前增加第 12 项 `branch_protection_enforced`(收紧标准,需所有者批准,尚未实现)。
+5. **【已修复,候选 2】** PoC 证据改为 12 项,schema 为 `rc15-kiro-poc-v2`。第 12 项 `branch_protection_enforced` 只能由 `poc_record.py verify-protection` 实时只读机检写入,不能手工 `set`。结果必须是 `VERIFIED`:默认分支 `protected=true`,要求 PR 且至少 1 个审批,对管理员生效,禁止强推和删除;证据绑定 PoC 仓库与分支,24 小时内有效。`BLOCKED`、`FAIL`、`UNVERIFIABLE`、未运行,`finalize` 都拒绝,不生成证据文件。11 项的 v1 证据报 `legacy_evidence_not_upgraded`,不会自动升级。正式(已验证)执行器每次提交前都重新实时检查,不是 `VERIFIED` 就以 `branch_protection_not_enforced` 拒绝,且不消耗审批。真实只读检查 `rambolanbohu-bot/agent-relay-kiro-poc`:`BLOCKED`(403,免费套餐私有仓库;`experimental/kiro-poc/results/branch-protection-probe-20261203.json`),`finalize` 被拒,`poc_verified=false`。

@@ -43,9 +43,12 @@ class Base(unittest.TestCase):
             self.ledger, authorizer=(lambda s: allow), api=GitHubApi(self.gh.runner),
             clock=lambda: self.now[0], **kw)
 
-    def kinds(self, with_states=False):
+    def kinds(self, with_states=False, with_markers=False):
+        # The write-attempt marker (P0-B) has its own assertions; transaction tests
+        # check the RC14 send-transaction kinds as before.
         return [r["kind"] for r in file_log.read_records(self.ledger)
-                if with_states or r["kind"] != "executor_state"]
+                if (with_states or r["kind"] != "executor_state")
+                and (with_markers or r["kind"] != "executor_write_attempt")]
 
 
 class SpecTests(unittest.TestCase):
@@ -127,9 +130,10 @@ class SubmitTests(Base):
                                     api=GitHubApi(gh.runner))
             with self.assertRaises(ExecutorError):
                 ex.submit(spec())
+            # The marker precedes the write, so these are state B: unknown, never "failed".
             self.assertEqual([r["kind"] for r in file_log.read_records(ledger)
                               if r["kind"] != "executor_state"],
-                             ["send_intent", "send_uncertain"], str(failure))
+                             ["send_intent", "executor_write_attempt", "send_uncertain"], str(failure))
 
     def test_429_is_uncertain_not_failed(self):
         self.gh.fail_next_post = ("http", 429)
@@ -541,33 +545,46 @@ class StartEvidenceTests(unittest.TestCase):
         self.assertEqual(self.ex.status(self.handle)["state"], "NEEDS_ATTENTION_SUSPECTED")
 
 
-class KnownDefectTests(unittest.TestCase):
-    """Documented, reproduced, NOT fixed (code freeze). See docs/KIRO-WEB-INTEGRATION-SPEC.md section 5.1.
-    These pin today's behaviour; when the defect is fixed the expectedFailure marker must be removed."""
+class PreflightFailureFixedTests(unittest.TestCase):
+    """Formerly KnownDefectTests (pinned with expectedFailure at 486e0cf, spec section 5.1):
+    a failure during the read-only preflight was recorded UNCERTAIN and blocked the repo
+    for good. Same reproduction, now asserting the fixed behaviour."""
 
-    def make(self, tmp):
+    def make(self, tmp, calls):
         def dead(args, input_text=None):
             raise OSError("gh not installed")  # fails during the read-only preflight: nothing was written
-        return KiroGitHubExecutor(os.path.join(tmp, "l.jsonl"), authorizer=lambda s: True,
+
+        def authorize(spec_):
+            calls.append(spec_.task_id)
+            return True
+        return KiroGitHubExecutor(os.path.join(tmp, "l.jsonl"), authorizer=authorize,
                                   api=GitHubApi(dead))
 
-    def test_current_behaviour_a_failure_before_any_write_is_recorded_as_uncertain(self):
+    def test_old_reproduction_now_fails_cleanly_and_frees_the_slot(self):
         with tempfile.TemporaryDirectory() as tmp:
-            ex = self.make(tmp)
-            with self.assertRaises(ExecutorError):
+            calls = []
+            ex = self.make(tmp, calls)
+            with self.assertRaises(ExecutorError) as ctx:
                 ex.submit(spec())
-            self.assertEqual(task_states(ex.ledger_path)["exec-T1"], "UNCERTAIN")
-            file_log.send_reconciled(ex.ledger_path, "exec-T1", "failed", reason="operator confirmed")
-            self.assertEqual(open_tasks(ex.ledger_path, "o/r"), ["exec-T1"])  # slot is NOT released
-
-    @unittest.expectedFailure
-    def test_desired_behaviour_a_failure_before_any_write_is_definitely_not_sent(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            ex = self.make(tmp)
-            with self.assertRaises(ExecutorError):
-                ex.submit(spec())
+            self.assertTrue(ctx.exception.definitely_not_sent)
             self.assertEqual(task_states(ex.ledger_path)["exec-T1"], "FAILED")
             self.assertEqual(open_tasks(ex.ledger_path, "o/r"), [])
+            kinds = [r["kind"] for r in file_log.read_records(ex.ledger_path)]
+            self.assertIn("send_failed", kinds)
+            self.assertNotIn("send_uncertain", kinds)
+            self.assertNotIn("executor_write_attempt", kinds)  # preflight is read-only
+
+    def test_no_automatic_resubmit_and_approval_is_not_restored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = []
+            ex = self.make(tmp, calls)
+            with self.assertRaises(ExecutorError):
+                ex.submit(spec())
+            self.assertEqual(calls, ["T1"])  # consumed exactly once, nothing retried
+            with self.assertRaises(ExecutorError) as ctx:
+                ex.submit(spec())  # same task again: refused before any approval is asked
+            self.assertEqual(ctx.exception.reason, "duplicate_submission")
+            self.assertEqual(calls, ["T1"])  # the duplicate refusal consumed no approval
 
 
 if __name__ == "__main__":

@@ -11,8 +11,20 @@ Submission follows the RC14 send transaction, reusing orchestrator/file_log:
     -> send_confirm | send_failed | send_uncertain
 An unverifiable outcome is UNCERTAIN and is never resubmitted automatically.
 Task lifecycle states are appended to the same ledger as ``executor_state``.
+
+Write-attempt protocol (RC15 candidate 2, P0-B). A backend with
+``writes_marker = True`` records ``executor_write_attempt`` durably BEFORE its
+first remote write, and its intent record carries ``write_marker_protocol``.
+For such a task, "intent with the protocol field and no marker" proves no
+remote write was ever attempted (state A: definitely not sent). A marker
+means the outcome is unknown (states B/C) and only remote evidence
+(reconcile) can settle it. ``release()`` is the operator path for state A
+tasks left open by a crash; it needs a one-time approval and cannot touch a
+task that has a marker, a handle, a recorded outcome, a remote issue, or a
+live submitting process.
 """
 import hashlib
+import json
 import os
 import re
 import sys
@@ -38,6 +50,7 @@ SECRET_RES = (
 # or a feedback loop on the remote side.
 TRIGGER_RE = re.compile(r"(?im)(^|\s)/kiro(?![\w])|\blabel(?:s|ed)?\b[^\n]{0,40}\bkiro\b")
 
+WRITE_MARKER_PROTOCOL = 1
 TERMINAL_STATES = frozenset(("COMPLETED", "FAILED"))
 TRANSITIONS = {
     "PREPARED": {"SUBMITTED", "FAILED", "UNCERTAIN"},
@@ -136,10 +149,70 @@ def open_tasks(ledger_path, repo):
     return out
 
 
+def attempts_journal_path(ledger_path):
+    """Second, independent append-only record of write attempts. Deleting the last
+    ledger line keeps seq monotonic (undetectable); the marker must then still be
+    erased from this file too before a release could even be considered."""
+    return ledger_path + ".attempts.jsonl"
+
+
+def journal_attempts(ledger_path):
+    """message_ids with a recorded write attempt. Raises ExecutorError if unreadable."""
+    path = attempts_journal_path(ledger_path)
+    if not os.path.exists(path):
+        return set()
+    out = set()
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            for line in handle:
+                if line.strip():
+                    out.add(json.loads(line)["message_id"])
+    except (OSError, ValueError, KeyError, TypeError):
+        raise ExecutorError("attempt_journal_corrupt") from None
+    return out
+
+
+def inflight_lock_path(ledger_path, message_id):
+    """Held by a submitting process from reservation until its outcome is recorded.
+    The OS releases it if that process dies (locking.FileLock)."""
+    digest = hashlib.sha256(message_id.encode("utf-8")).hexdigest()[:16]
+    return "%s.inflight.%s.lock" % (ledger_path, digest)
+
+
+def release_eligibility(records, message_id, executor_name):
+    """None if a task is provably unsent and still open (state A), else a fixed reason.
+    Pure function over ledger records, in ledger order."""
+    mine = [r for r in records if r.get("message_id") == message_id]
+    intents = [r for r in mine if r.get("kind") == "send_intent"]
+    if len(intents) != 1:
+        return "no_intent" if not intents else "ledger_inconsistent"
+    intent = intents[0]
+    if intent.get("write_marker_protocol") != WRITE_MARKER_PROTOCOL \
+            or intent.get("executor") != executor_name:
+        return "legacy_task_no_marker_protocol"
+    kinds = [r.get("kind") for r in mine]
+    if "executor_write_attempt" in kinds:
+        return "write_was_attempted_use_reconcile"
+    if "executor_handle" in kinds:
+        return "task_has_handle"
+    if "send_success" in kinds or "send_failed" in kinds or "send_reconciled" in kinds:
+        return "outcome_already_recorded"
+    if kinds.count("send_uncertain") > 1:
+        return "ledger_inconsistent"
+    states = [r.get("state") for r in mine if r.get("kind") == "executor_state"]
+    if states and states[-1] not in ("PREPARED", "UNCERTAIN"):
+        return "state_not_releasable:" + str(states[-1])
+    if mine.index(intent) != 0:
+        return "ledger_inconsistent"  # nothing may precede the intent of a task
+    return None
+
+
 class Executor:
     """Template: subclasses implement _submit/_status/_collect/_find_existing."""
 
     name = "abstract"
+    # True only for backends that call mark_write_attempt() before every first remote write.
+    writes_marker = False
 
     def __init__(self, ledger_path, authorizer=None, audit=None, max_open_per_repo=1,
                  clock=time.time):
@@ -166,6 +239,32 @@ class Executor:
     def scope(self, trigger=None):
         """The operation scope an approver sees and approves."""
         raise NotImplementedError
+
+    def _find_existing_anywhere(self, spec):
+        """Release cross-check: like _find_existing but as broad as the backend can look."""
+        return self._find_existing(spec)
+
+    def _write_attempted(self, message_id):
+        return message_id in journal_attempts(self.ledger_path) or any(
+            r.get("kind") == "executor_write_attempt" and r.get("message_id") == message_id
+            for r in ledger_records(self.ledger_path))
+
+    def mark_write_attempt(self, spec):
+        """Record, durably and before the first remote write, that a write is about to be tried.
+        If the marker cannot be stored the write is not attempted (provably not sent)."""
+        try:
+            with open(attempts_journal_path(self.ledger_path), "a", encoding="utf-8") as handle:
+                handle.write(json.dumps({"message_id": spec.message_id, "executor": self.name,
+                                         "t": self._base_clock()}) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            file_log.append_record(self.ledger_path, {
+                "kind": "executor_write_attempt", "message_id": spec.message_id,
+                "executor": self.name, "t": self._base_clock()})
+        except Exception:
+            error = ExecutorError("ledger_unwritable")
+            error.definitely_not_sent = True
+            raise error from None
 
     def _repo_of(self, message_id):
         for rec in reversed(ledger_records(self.ledger_path)):
@@ -194,15 +293,23 @@ class Executor:
         if len(open_tasks(self.ledger_path, spec.repo)) >= self.max_open_per_repo:
             self._audit("submit_refused", task_id=spec.task_id, reason="open_task_limit")
             raise ExecutorError("open_task_limit")
+        # 1b. a task id is submitted at most once; refuse before an approval is consumed
+        if any(r.get("kind") == "send_intent" and r.get("message_id") == spec.message_id
+               for r in ledger_records(self.ledger_path)):
+            self._audit("submit_refused", task_id=spec.task_id, reason="duplicate_submission")
+            raise ExecutorError("duplicate_submission")
         # 2. approval (one-time; consumed only when it returns True)
         if self._authorizer is None or not self._authorizer(spec):
             self._audit("submit_refused", task_id=spec.task_id, reason="not_authorized")
             raise NotAuthorized("not_authorized")
         # 3. durable intent BEFORE any remote effect
+        extra = {"executor": self.name}
+        if self.writes_marker:
+            extra["write_marker_protocol"] = WRITE_MARKER_PROTOCOL
         try:
             file_log.send_intent(self.ledger_path, spec.project_id, spec.message_id,
                                  spec.nonce, content_hash=spec.spec_sha256,
-                                 content_len=len(spec.spec_text))
+                                 content_len=len(spec.spec_text), extra=extra)
         except ValueError:
             self._audit("submit_refused", task_id=spec.task_id, reason="duplicate_submission")
             raise ExecutorError("duplicate_submission") from None
@@ -211,32 +318,57 @@ class Executor:
     def submit(self, spec):
         # One critical section for "is there room?" + approval + intent. Without
         # it two concurrent submissions could both pass the open-task check.
-        # The lock is released before any network call.
+        # The submit lock is released before any network call; the per-task
+        # in-flight lock is taken inside it and held until the outcome is
+        # recorded, so release() can never act on a submission that is running.
         os.makedirs(os.path.dirname(os.path.abspath(self.ledger_path)), exist_ok=True)
+        inflight = FileLock(inflight_lock_path(self.ledger_path, spec.message_id), timeout=5)
         try:
             with FileLock(self.ledger_path + ".submit.lock", timeout=10):
                 self._reserve(spec)
+                try:
+                    inflight.__enter__()
+                except TimeoutError:
+                    # Cannot happen for a fresh intent; never send without the guard.
+                    file_log.send_confirm(self.ledger_path, spec.message_id, "failed")
+                    raise ExecutorError("inflight_lock_unavailable") from None
         except TimeoutError:
             self._audit("submit_refused", task_id=spec.task_id, reason="submit_busy")
             raise ExecutorError("submit_busy") from None
+        try:
+            return self._submit_reserved(spec)
+        finally:
+            inflight.release()
+
+    def _not_sent_proven(self, spec, error):
+        """definitely_not_sent from the backend, or (marker backends) no write attempt on file."""
+        if getattr(error, "definitely_not_sent", False):
+            return True
+        if not self.writes_marker:
+            return False
+        try:
+            return not self._write_attempted(spec.message_id)
+        except ExecutorError:
+            return False  # unreadable ledger: unknown, stay UNCERTAIN
+
+    def _submit_reserved(self, spec):
         self._set_state(spec.message_id, "PREPARED", repo=spec.repo)
         try:
             handle = self._submit(spec)
-        except ExecutorError as error:
-            if getattr(error, "definitely_not_sent", False):
+        except Exception as raised:
+            error = raised if isinstance(raised, ExecutorError) else ExecutorError("unexpected_error")
+            if self._not_sent_proven(spec, error):
+                error.definitely_not_sent = True
                 file_log.send_confirm(self.ledger_path, spec.message_id, "failed")
                 self._set_state(spec.message_id, "FAILED", error.reason)
                 self._audit("submit_failed", task_id=spec.task_id, reason=error.reason)
+            else:
+                file_log.mark_uncertain(self.ledger_path, spec.message_id, error.reason)
+                self._set_state(spec.message_id, "UNCERTAIN", error.reason)
+                self._audit("submit_uncertain", task_id=spec.task_id, reason=error.reason)
+            if error is raised:
                 raise
-            file_log.mark_uncertain(self.ledger_path, spec.message_id, error.reason)
-            self._set_state(spec.message_id, "UNCERTAIN", error.reason)
-            self._audit("submit_uncertain", task_id=spec.task_id, reason=error.reason)
-            raise
-        except Exception:
-            file_log.mark_uncertain(self.ledger_path, spec.message_id, "unexpected_error")
-            self._set_state(spec.message_id, "UNCERTAIN", "unexpected_error")
-            self._audit("submit_uncertain", task_id=spec.task_id, reason="unexpected_error")
-            raise ExecutorError("unexpected_error") from None
+            raise error from None
         file_log.send_confirm(self.ledger_path, spec.message_id, "sent")
         file_log.append_record(self.ledger_path, {
             "kind": "executor_handle", "message_id": spec.message_id,
@@ -244,6 +376,81 @@ class Executor:
         self._set_state(spec.message_id, "SUBMITTED")
         self._audit("submitted", task_id=spec.task_id)
         return handle
+
+    # -- operator release (state A only) ------------------------------------
+    def release_check(self, spec):
+        """Read-only: (eligible, reason). No lock-free shortcut is ever used to act."""
+        records = ledger_records(self.ledger_path)
+        integrity = file_log.verify_log(self.ledger_path)
+        if not integrity["ok"]:
+            return False, "ledger_integrity_failed"
+        why = release_eligibility(records, spec.message_id, self.name)
+        if why is None:
+            attempted = journal_attempts(self.ledger_path)  # raises if unreadable: fail closed
+            in_ledger = {r.get("message_id") for r in records if r.get("kind") == "executor_write_attempt"}
+            if spec.message_id in attempted:
+                why = "write_was_attempted_use_reconcile"
+            elif in_ledger - attempted:
+                why = "attempt_journal_inconsistent"  # the journal lost entries the ledger has
+        return (why is None), (why or "eligible")
+
+    def release(self, spec, authorize, reason):
+        """Close a task that provably never reached the remote side (state A).
+
+        Order: submit lock -> no live submitter -> ledger integrity -> eligibility
+        -> read-only remote cross-check -> one-time approval (consumed) -> record.
+        A refusal before the approval step never consumes it. Never resubmits;
+        the original task approval stays consumed, so a retry needs a new task."""
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 160:
+            raise ExecutorError("bad_release_reason")
+        try:
+            with FileLock(self.ledger_path + ".submit.lock", timeout=10):
+                try:
+                    with FileLock(inflight_lock_path(self.ledger_path, spec.message_id), timeout=0.2):
+                        return self._release_locked(spec, authorize, reason)
+                except TimeoutError:
+                    self._audit("release_refused", task_id=spec.task_id, reason="submission_in_progress")
+                    raise ExecutorError("submission_in_progress") from None
+        except TimeoutError:
+            raise ExecutorError("submit_busy") from None
+
+    def _release_locked(self, spec, authorize, reason):
+        eligible, why = self.release_check(spec)
+        if not eligible:
+            self._audit("release_refused", task_id=spec.task_id, reason=why)
+            raise ExecutorError(why)
+        intent = next(r for r in ledger_records(self.ledger_path)
+                      if r.get("kind") == "send_intent" and r.get("message_id") == spec.message_id)
+        if intent.get("content_sha256") != spec.spec_sha256 or intent.get("nonce") != spec.nonce:
+            self._audit("release_refused", task_id=spec.task_id, reason="spec_does_not_match_intent")
+            raise ExecutorError("spec_does_not_match_intent")
+        try:
+            found = self._find_existing_anywhere(spec)
+        except ExecutorError:
+            self._audit("release_refused", task_id=spec.task_id, reason="remote_check_failed")
+            raise ExecutorError("remote_check_failed") from None
+        if found is not None:
+            self._audit("release_refused", task_id=spec.task_id, reason="remote_task_exists")
+            raise ExecutorError("remote_task_exists_use_reconcile")
+        if authorize is None or not authorize(spec):
+            self._audit("release_refused", task_id=spec.task_id, reason="not_authorized")
+            raise NotAuthorized("not_authorized")
+        pending = spec.message_id in file_log.pending_intents(self.ledger_path)
+        evidence = {"write_attempt_marker": "absent", "remote_marker_issue": "absent",
+                    "ledger_integrity": "ok", "protocol": WRITE_MARKER_PROTOCOL}
+        if pending:
+            file_log.send_confirm(self.ledger_path, spec.message_id, "failed")
+        else:
+            file_log.send_reconciled(self.ledger_path, spec.message_id, "failed",
+                                     reason="operator_release_no_write_attempt", evidence=evidence)
+        file_log.append_record(self.ledger_path, {
+            "kind": "executor_release", "message_id": spec.message_id, "executor": self.name,
+            "reason": reason.strip()[:160], "evidence": evidence, "t": self._base_clock()})
+        self._set_state(spec.message_id, "FAILED", "operator_release")
+        self._audit("released", task_id=spec.task_id)
+        return {"released": True, "task_id": spec.task_id, "previous": "pending" if pending else "UNCERTAIN",
+                "state": "FAILED", "resubmitted": False,
+                "note": "Slot freed. Nothing was sent or resent. A retry needs a NEW task id and approval."}
 
     def reconcile(self, spec):
         """Resolve an UNCERTAIN submission by looking for proof it exists.
