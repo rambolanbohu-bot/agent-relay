@@ -1,0 +1,106 @@
+# 给 Codex 的任务:Agent Relay RC15 Windows 真机验收(独立完整任务书)
+
+你是在用户 Windows 电脑上执行验收的 Agent。你不需要研究整个项目:本文件包含全部背景、顺序、命令、判定标准、恢复方法和证据规则。**不要修改任何源码。** 只执行、记录、报告。发布状态始终是 **HOLD**;你无权批准发布,也不得把任何 GitHub Actions 结果当作本机验收。
+
+## 0. 你要核对的身份信息(不一致就停止并报告)
+
+| 项 | 值 |
+|---|---|
+| 仓库 | https://github.com/rambolanbohu-bot/agent-relay |
+| 分支 | `kiro/rc15-devtools-executor`(不是 main) |
+| 代码冻结提交(功能与安全逻辑的最后一次变更) | `{FREEZE_COMMIT}` |
+| 候选包构建提交 | `{SOURCE_COMMIT}`(自冻结提交以来只允许文档与构建/验收工具变化,见 0.1) |
+| 候选安装包 | `candidate/rc15/{ZIP_NAME}`(在上述分支里) |
+| 候选安装包 SHA-256 | `{ZIP_SHA256}` |
+
+### 0.1 核对命令
+```powershell
+$Root = "$env:USERPROFILE\agent-relay-acceptance"
+New-Item -ItemType Directory -Force $Root | Out-Null
+git clone --branch kiro/rc15-devtools-executor https://github.com/rambolanbohu-bot/agent-relay.git "$Root\repo"
+Set-Location "$Root\repo"
+git merge-base --is-ancestor {FREEZE_COMMIT} HEAD; $LASTEXITCODE        # 必须是 0
+git diff --stat {FREEZE_COMMIT} {SOURCE_COMMIT} -- executors orchestrator approvals transport install.py uninstall.py   # 必须无输出
+(Get-FileHash "candidate\rc15\{ZIP_NAME}" -Algorithm SHA256).Hash        # 必须等于上表(不区分大小写)
+```
+任一不符:停止,所有任务记 `BLOCKED`,报告原因。
+
+## 1. 测试环境隔离方案(必须遵守)
+
+- 只用**测试账号**(一次性 ChatGPT、Muse 账号)。不得登录日常账号。
+- 只用**专用 Chrome 配置目录** `$Root\profile`(由 `devtools_profile.py` 创建,带标记文件)。**不得**使用 `%LOCALAPPDATA%\Google\Chrome\User Data`,不得连接任何已运行的日常 Chrome。代码层面也会拒绝这类参数。
+- 候选包安装到 `$Cand = $Root\cand-install`,Native Host 连接名 `com.agentrelay.host.rc15`,扩展目录 `$Root\cand-ext`。**不覆盖用户已有的 RC14 安装、数据或注册表项**(RC14 用 `com.agentrelay.host`)。
+- 只发预设非敏感消息,格式 `RC15-ACCEPT-<任务>-<8位hex>`。证据里不得出现聊天文本、URL 路径、标题、Cookie、令牌、截图、HAR。
+- PIN 只存在 `$Root\pin.txt`(不提交、不上传、不写进报告)。
+- 不运行 `run.py executors`/`executor-*`/任何 Kiro 或 GitHub 任务。执行器默认禁用,本验收不涉及。
+- 不使用无限等待:所有长命令都有超时;任何单项超过其预期 2 倍时间 → 记 `FAIL` 并继续后面不依赖它的任务,不要卡住整个验收。
+
+## 2. 候选包安装(在 W3 之前做准备,在 W4 中完成注册)
+
+```powershell
+$Src  = "$Root\cand-src";  $Cand = "$Root\cand-install"; $Ext = "$Root\cand-ext"
+Expand-Archive "$Root\repo\candidate\rc15\{ZIP_NAME}" -DestinationPath $Src
+Set-Location $Src
+py -3 windows_e2e_test\make_test_extension.py --source "$Src\transport\extension" --dest $Ext --host-name com.agentrelay.host.rc15
+# install.py 在 W4(4b)里运行;在此之前不要运行
+```
+解压后检查:`Get-ChildItem $Src -Recurse -Force | Where-Object { $_.FullName -match '\\(\.git|\.github|experimental)(\\|$)' }` 必须无输出。
+
+## 3. 执行顺序(严格按此顺序;依赖失败时跳过依赖它的项并记 `BLOCKED`)
+
+| 序 | 任务 | 说明 | 依赖 | 预期耗时 |
+|---|---|---|---|---|
+| 1 | 环境准备 | 第 4 节全部命令;`w_harness.py env`(W0) | — | 15 分钟 |
+| 2 | W13 控制台代码页 | 安装前做,不写注册表 | W0 | 5 分钟 |
+| 3 | W1 基线复现 | 源码仓库与干净发行目录各跑核心套件 | W0 | 15 分钟 |
+| 4 | W2 MCP 启动、清理 | 探针与诊断 | W0 | 5 分钟 |
+| 5 | W3 扩展与 Service Worker | 用 `$Ext` 加载 | W2 | 10 分钟 |
+| 6 | W4 Native Host 信号 | 4a 未注册 → 4b 安装并注册 | W3 | 10 分钟 |
+| 7 | W5 页面输入框识别 | 两站点登录后 | W4 | 10 分钟 |
+| 8 | W10 发行隔离 | 构建干净目录并检查 | W0 | 5 分钟 |
+| 9 | W6 回复生成/完成信号 | 配合一次 RC14 发送 | W5 | 15 分钟 |
+| 10 | W11 双向接力 6/6 | 三轮真实接力 | W5、W6 | 30 分钟 |
+| 11 | W8 故障注入、焦点与多窗口 | 逐步操作 | W11 | 30 分钟 |
+| 12 | W9 MCP 故障不影响中继 | 三轮中途杀 MCP | W11 | 20 分钟 |
+| 13 | W7 脱敏检查 | 在所有证据产生后 | 前面各项 | 10 分钟 |
+| 14 | W12 两小时无人值守 | **最后做**,期间不要操作该 Chrome | W4、W5 | 约 2 小时 15 分钟 |
+| 15 | 汇总与报告 | `w_harness.py verdict` | — | 10 分钟 |
+
+## 4. 环境准备命令
+
+要求:Windows 10/11;Python 3.11+(`py -3`);Node.js `^20.19.0 || ^22.12.0 || >=23`;Google Chrome 稳定版;Git。
+```powershell
+Set-Location "$Root\repo"
+$env:PYTHONUTF8 = "1"
+git rev-parse HEAD                      # 记录到报告
+py -3 --version; node --version; npm --version
+py -3 experimental\windows-handoff\w_harness.py --root $Root env     # W0
+```
+MCP 安装、专用配置、证据目录规则见下面"任务书正文"的第 1 节(同一命令,不要换版本)。
+
+## 5. 证据保存与失败恢复
+
+- 证据目录:`$Root\evidence\<YYYYMMDD>\W<n>\`,每项至少有 `result.json`;诊断证据 `evidence-*.json`(已脱敏,`authority:"none"`)。
+- 手工结论:`w_harness.py --root $Root record --task Wn --status PASS|FAIL|BLOCKED --note "<150 字内,不含聊天内容>"`。
+- 任何一项失败:**记录原样的失败现象与退出码,不要修改代码或测试,不要重试到通过**;只允许按该任务的"恢复"栏做清理后重跑**一次**,两次结果都要写进 note。
+- 出现 `UNCERTAIN`:停止该任务,不重发同一 nonce,按 RC14 对账流程处理。
+- 全部结束后:`py -3 "$Cand\uninstall.py" --dest $Cand`;关闭并删除 `$Root\profile`、`$Cand`、`$Ext`;`$Root\evidence` 保留给用户。
+- 报告里禁止出现 PIN、令牌、聊天文本。
+
+## 6. 最终报告模板
+
+```
+提交 SHA(git rev-parse HEAD):
+候选 ZIP SHA-256(实测):
+W0 环境:Windows 版本 / Python / Node / Chrome 版本:
+W1…W13:状态 + result.json 路径 + 一句话原因(FAIL/BLOCKED 必填)
+发现但未处理的问题(选择器漂移、Windows 专有失败):
+残留进程检查结果:
+总判定(w_harness.py verdict 的输出原文):ACCEPTED / NOT_ACCEPTED
+```
+只能写 `ACCEPTED`(W1–W13 全部 PASS)或 `NOT_ACCEPTED`。不得把 `NOT_RUN`/`BLOCKED` 写成通过。
+
+---
+
+# 任务书正文(各任务的命令、判定与恢复)
+

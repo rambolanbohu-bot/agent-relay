@@ -61,7 +61,7 @@ py -3 -c "import sys; sys.path.insert(0,'experimental/rc15-devtools'); import de
 py -3 experimental\rc15-devtools\devtools_profile.py "$Root\profile"
 # 用 Chrome 打开这个目录,手工完成两件事,然后关闭 Chrome:
 #   & "C:\Program Files\Google\Chrome\Application\chrome.exe" --user-data-dir="$Root\profile"
-#   1) chrome://extensions → 开发者模式 → 加载已解压的扩展 → "$Root\repo\transport\extension"
+#   1) chrome://extensions → 开发者模式 → 加载已解压的扩展 → "$Root\cand-ext"(候选专用扩展,见"候选包安装",不是仓库里的 transport\extension)
 #   2) 登录 **测试账号** 的 chatgpt.com 与 muse.ai(各一个标签页)
 ```
 
@@ -106,16 +106,19 @@ py -3 experimental\windows-handoff\w_harness.py --root $Root diagnose --task W3 
 PASS:`extension=pass`,`service_worker=pass` 且 `worker_listed=true`。
 说明:MV3 Service Worker 可能休眠而未列出。先在测试账号的 chatgpt.com 页面刷新一次再重试,最多 3 次;3 次都未列出才 FAIL(`not_listed`)。
 
-### W4 Native Host 信号
-先安装 RC14 Native Host(`py -3 install.py`,按 `docs\START-HERE-English.md`;不要用生产名以外的 Host)。
+### W4 Native Host 信号(候选包,连接名 `com.agentrelay.host.rc15`)
+候选包的解压目录记作 `$Src`,安装目录 `$Cand`,候选专用扩展目录 `$Root\cand-ext`(见 CODEX-HANDOFF 的"候选包安装")。顺序固定:先**未注册**,再**注册**。
 ```powershell
-# 未注册状态(先不运行 install.py,或先 uninstall.py):
+# 4a 未注册:扩展已按 cand-ext 加载,但还没运行 install.py
 py -3 experimental\windows-handoff\w_harness.py --root $Root diagnose --task W4 --node $Node --entry $Entry --profile "$Root\profile" --headed --expect-host-signal native_host_not_registered
-# 注册后(重载扩展或重启 Chrome 后):
+# 4b 注册:在 $Src 里安装(并存、不覆盖 RC14),然后重载扩展或重启测试 Chrome
+Set-Location $Src
+py -3 install.py --dest $Cand --host-name com.agentrelay.host.rc15      # 记下一次性 PIN,写入 $Root\pin.txt 前先确认该文件不会被提交
+Set-Location "$Root\repo"
 py -3 experimental\windows-handoff\w_harness.py --root $Root diagnose --task W4 --node $Node --entry $Entry --profile "$Root\profile" --headed --expect-host-signal native_host_connected
 ```
-PASS:两次期望都成立;"connected" 那次重连次数 ≤ 1。W4 的 `result.json` 以最后一次为准,所以顺序必须先 not_registered 再 connected,且两次证据文件都保留。
-恢复:`py -3 uninstall.py`。
+PASS:4a、4b 的期望都成立;4b 重连次数 ≤ 1。W4 的 `result.json` 以最后一次为准,两次证据文件都保留。
+恢复:`py -3 "$Cand\uninstall.py" --dest $Cand`(只删候选自己的注册表项和文件,RC14 不受影响)。
 
 ### W5 真实页面输入框识别(不发消息)
 ```powershell

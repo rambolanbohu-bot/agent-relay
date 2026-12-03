@@ -25,6 +25,7 @@ Usage:
 """
 import argparse
 import os
+import zipfile
 import subprocess
 import sys
 
@@ -90,6 +91,30 @@ def build(repo, tree, out_dir):
     return manifest
 
 
+def write_zip(dist_dir, zip_path):
+    """Deterministic ZIP of a built directory: sorted entries, fixed timestamps,
+    fixed permissions, no extra fields, so the same tree always gives the same
+    SHA-256. Entries sit at the ZIP root, the layout tests/check_package.py verifies."""
+    if os.path.exists(zip_path):
+        raise DistError("zip already exists: " + zip_path)
+    rels = []
+    for dirpath, dirs, names in os.walk(dist_dir):
+        dirs[:] = sorted(d for d in dirs if d != "__pycache__")
+        for name in sorted(names):
+            if name.endswith(".pyc") or (name.startswith("test-output-") and name.endswith(".txt")):
+                continue
+            rels.append(os.path.relpath(os.path.join(dirpath, name), dist_dir).replace(os.sep, "/"))
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        for rel in sorted(rels):
+            info = zipfile.ZipInfo(rel, date_time=(2026, 12, 3, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            info.create_system = 3
+            with open(os.path.join(dist_dir, *rel.split("/")), "rb") as handle:
+                zf.writestr(info, handle.read())
+    return sorted(rels)
+
+
 def verify(out_dir):
     """Run the core suite from inside the release directory itself."""
     done = subprocess.run([sys.executable, os.path.join("tests", "run_tests.py"), "--suite", "core"],
@@ -103,6 +128,7 @@ def main(argv=None):
     parser.add_argument("--out", required=True)
     parser.add_argument("--tree", default="HEAD")
     parser.add_argument("--repo", default=PKG)
+    parser.add_argument("--zip", default=None, help="also write a deterministic ZIP (after --verify passes)")
     parser.add_argument("--verify", action="store_true",
                         help="run the core test suite inside the built directory")
     args = parser.parse_args(argv)
@@ -114,7 +140,16 @@ def main(argv=None):
     print("DIST BUILT: %d files, %d bytes, manifest generated from the built content"
           % (manifest["file_count"], manifest["total_bytes"]))
     if args.verify:
-        return verify(args.out)
+        code = verify(args.out)
+        if code != 0:
+            return code
+    if args.zip:
+        try:
+            names = write_zip(args.out, args.zip)
+        except DistError as error:
+            print("DIST ZIP FAILED:", error)
+            return 1
+        print("DIST ZIP WRITTEN: %d entries" % len(names))
     return 0
 
 

@@ -120,3 +120,34 @@ class EvaluationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HandoffTests(unittest.TestCase):
+    INFO = {"FREEZE_COMMIT": "1d84bba2c0e34b10881313630ee4bcf9fecf4386", "SOURCE_COMMIT": "a" * 40,
+            "ZIP_NAME": "rc15-candidate-aaaaaaa.zip", "ZIP_SHA256": "b" * 64}
+
+    def test_handoff_is_complete_and_has_no_placeholders(self):
+        import make_handoff
+        text = make_handoff.render(self.INFO)
+        for key in make_handoff.KEYS:
+            self.assertNotIn("{%s}" % key, text)
+        for value in self.INFO.values():
+            self.assertIn(value, text)
+        for task in w.TASKS:
+            self.assertIn("### %s " % task, text)
+        for needle in ("com.agentrelay.host.rc15", "不覆盖用户已有的 RC14", "HOLD", "测试账号",
+                       "2 小时", "NOT_ACCEPTED", "git merge-base --is-ancestor"):
+            self.assertIn(needle, text, needle)
+
+    def test_every_task_appears_in_the_execution_order(self):
+        import make_handoff
+        text = make_handoff.render(self.INFO)
+        order = text.split("## 3. 执行顺序")[1].split("## 4.")[0]
+        for task in w.TASKS:
+            self.assertIn(task + " ", order, task)
+
+    def test_committed_handoff_matches_its_inputs(self):
+        import make_handoff
+        if not os.path.exists(make_handoff.BUILD_INFO):
+            self.skipTest("candidate not built yet")
+        self.assertEqual(make_handoff.main(["--check"]), 0)

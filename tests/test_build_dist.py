@@ -108,6 +108,24 @@ class RealTreeTests(unittest.TestCase):
             again = build_dist.build(PKG, "HEAD", os.path.join(tmp, "d"))
         self.assertEqual(again, self.manifest)
 
+    def test_zip_is_deterministic_and_passes_the_package_check(self):
+        import zipfile
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = os.path.join(tmp, "a.zip"), os.path.join(tmp, "b.zip")
+            build_dist.write_zip(self.out, first)
+            build_dist.write_zip(self.out, second)
+            with open(first, "rb") as a, open(second, "rb") as b:
+                self.assertEqual(hashlib.sha256(a.read()).hexdigest(), hashlib.sha256(b.read()).hexdigest())
+            with zipfile.ZipFile(first) as zf:
+                names = zf.namelist()
+                self.assertIn("MANIFEST.json", names)
+                self.assertEqual(names, sorted(names))
+                self.assertFalse([n for n in names if "__pycache__" in n or n.endswith(".pyc")
+                                  or "test-output-" in n])
+            self.assertEqual(check_package.check_zip(first), [])
+            with self.assertRaises(build_dist.DistError):
+                build_dist.write_zip(self.out, first)
+
     def test_non_empty_output_directory_is_refused(self):
         with self.assertRaises(build_dist.DistError):
             build_dist.build(PKG, "HEAD", self.out)

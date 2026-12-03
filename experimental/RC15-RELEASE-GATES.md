@@ -5,7 +5,8 @@
 | 门 | 内容 | 当前状态 | 证据 / 阻塞 |
 |---|---|---|---|
 | G1 | 核心测试在 Git 仓库与干净发行目录通过(Linux + Windows) | **PASS(CI)** | 提交 `b855441`,CI 运行 `47006681275`,12/12 作业成功(我与 ChatGPT 各自核实) |
-| G1b | 本阶段新增修复与测试的 CI | **待跑** | 最终提交的 CI 结果见最终报告;不在此声称 |
+| G1b | 冻结候选 `1d84bba` 的 CI(运行 `47012589697`) | 见 `candidate/rc15/BUILD-INFO.json` 与最终报告 | 单次查询结果,不在此预先声称 |
+| G1c | 候选安装包已构建,哈希与文件清单已记录 | **完成(构建后)** | `candidate/rc15/`;**这不是发布,也不是真机验收** |
 | G2 | RC14 基线在 Windows 真机复现(W1) | NOT_RUN | 需要 Windows 真机 |
 | G3 | 上游 MCP 在 Windows 真实启动、清理(W2) | NOT_RUN | 同上 |
 | G4 | 扩展 + Service Worker + Native Host 在真实 Chrome(W3、W4) | NOT_RUN | 同上 |
