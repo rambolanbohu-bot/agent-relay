@@ -88,7 +88,29 @@
 | D7 原型 README 的入口路径 | 已记录,任务书要求从 `bin` 字段解析 |
 | D8 `--chromeArg` 可绕过配置隔离 | 已修(本阶段新发现) |
 | D9 executors 在 `kiro_github._linked_prs` 的 PR 关联是启发式 | 未验证,PoC 项 `branch_pr_link` |
+| D11 Windows 控制台代码页(cp1252/cp437)下,`install.py`、`uninstall.py`、本地审批页的中文 `print` 抛 `UnicodeEncodeError`。审批页的服务线程在 `serve_forever` 之前死亡;`install.py` 成功路径上"安装完成"之后才显示一次性 PIN,会在显示 PIN 之前崩溃 | **已修**(`_say`、`_tolerate_console_encoding`),有 3 项回归测试;变异检查确认旧行为会失败。**这是 RC14 产品缺陷**,在 GitHub Actions Windows 运行器上被发现。尚未在真实 Windows 安装上验证(那里常见代码页是 936/65001,可能从未触发) |
+| D12 测试 `tearDown` 在服务线程已死时调用 `server.shutdown()` 会永远阻塞(这就是 CI 里 Windows batch 2 挂起 28 分钟的原因) | **已修**:只在线程存活时 shutdown,并加 join 超时;启动后断言线程存活,失败会立即报错而不是挂起 |
+| D13 `test_install`/`test_run` 把整个源码目录(含只读 `.git`)复制成"已安装包",Windows 上清理失败 | **已修**:`tests/pkgcopy.py` 只复制包内容 |
+| D14 Windows 检出时 autocrlf 把 BAT 改成 CRLF,`test_bat_cmd_safety` 失败 | **已修**:`.gitattributes` 固定 `eol=lf`(27 个清单文件仍按 CRLF) |
 | D10 `Executor` 生命周期里 `FAILED` 为终态:PR 关闭后重新打开会被误判 | 已知限制,未处理 |
+
+## 5b. 首次 GitHub Actions(Windows 运行器)运行的结果与处理
+
+这是**真实 Windows 操作系统**上的 Python 测试,但不是真实 Chrome、Native Host 或用户安装,不能顶替 W1–W10。
+- 第一次运行:Linux 全部通过;Windows batch 1、4、experimental 通过,batch 3 失败 8 项(D13、D14),batch 2 挂起 28 分钟被取消(D12 + D11)。
+- 修复后第二次运行:Windows batch 3 通过。batch 2 与干净发行目录(Windows)仍挂起,原因确认是 D11/D12,**修复提交 `fac72d8` 之后的 CI 结果见最终报告,未在此处声称通过**。
+- 已取消挂起的运行(`47002068743`),没有影响已完成的其他任务。
+- 挂起防护:每个 CI 作业 `timeout-minutes`;`AGENT_RELAY_TEST_LIVE=1` 实时输出;`AGENT_RELAY_TEST_HANG_SECONDS`(CI 里 900/1500)到点用 `faulthandler` 打印所有线程栈并退出;不使用任何轮询等待 CI 的睡眠循环。
+- 审查结论:HTTP 服务器都绑定字面量 `127.0.0.1`(没有 `localhost`,无 IPv4/IPv6 歧义);客户端有超时;`native_host`/适配器测试的读线程有 `join(timeout)`;`kiro_github` 的 `gh` 调用有 30 秒超时。未发现其他挂起点,但 Windows 上其余部分是否还有问题要等 CI 与真机任务。
+
+## 5c. Executor 监督层(心跳、超时、非阻塞查询、恢复、续作)
+
+`executors/supervision.py` + `run.py executor-monitor --executor X --budget N`:
+- 状态全部从账本推导,一次调用只做一次有界扫描,没有循环、没有 sleep。中断后再次调用即续作;按"最久没轮询成功"优先,预算用完的任务进入 `deferred_to_next_pass`。
+- 单次状态查询在工作线程里执行,最多阻塞调用者 `poll_budget` 秒(默认 20);超时、报错都记录为 `executor_poll_failure`,不抛异常;连续失败 3 次转 `check_connectivity`,成功一次即清零。
+- 停滞(无活动超过 `stale_after`)和超时(超过 `task_timeout`)只**报告**(`operator_review`),不改状态为 FAILED,所以每仓库未完成上限仍然生效,不会因为"超时"而放行第二个任务。
+- 不能提交、重发、关闭、合并或取消:测试断言扫描前后没有任何非 GET 请求。
+- UNCERTAIN、崩溃在意图与结果之间的任务,指向 `reconcile`;有未完成状态但没有句柄的任务也指向 `reconcile`,不轮询。
 
 ## 6. 测试结果(本次运行)
 
