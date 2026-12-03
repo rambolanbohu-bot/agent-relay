@@ -243,6 +243,12 @@
       "prs": 2,
       "state": "open",
       "t": "2026-12-03T02:13:49Z"
+    },
+    {
+      "event": "final_check",
+      "official_main_unchanged": true,
+      "poc_main_unchanged": true,
+      "t": "2026-12-03T02:15:10Z"
     }
   ]
 }
