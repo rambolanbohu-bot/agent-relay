@@ -168,7 +168,10 @@ def make_test_extension(source_dir, dest_dir,
                 f"期望正好 1 次（{old_decl!r}）")
         content = content.replace(old_decl, new_decl)
         if run_id is not None:
-            anchor = '  log("native host connected");'
+            # The beacon goes out as soon as the port is open (the host only
+            # speaks after it has seen the beacon, so it cannot wait for the
+            # 'connected (confirmed)' line).
+            anchor = '  log("native host port opened; waiting for the host to speak");'
             if content.count(anchor) != 1:
                 raise TestExtensionError("Cannot instrument the test host connection")
             beacon = (

@@ -6,8 +6,10 @@ DOM 级填写输入框 + 点击发送。
 
 ## 最小权限（条件 1：least privilege）
 
-- 权限只有 `nativeMessaging` 和 `tabs` 两个（`tabs` 是因为
-  background.js 要调 `chrome.tabs.query()`；见 `manifest.json`）。
+- 权限只有 `nativeMessaging`、`tabs`、`storage` 三个（`tabs` 是因为
+  background.js 要调 `chrome.tabs.query()`；`storage` 是 RC15 候选 2 加的，只用
+  `chrome.storage.session` 保存 native host 重连次数和熔断状态，浏览器重启即清空，
+  安装时没有权限提示；见 `manifest.json`）。
 - 站点范围只有 `https://chatgpt.com/*` 和 `https://muse.ai/*`，
   **绝不是 `<all_urls>`**。
 - **没有**文件访问、**没有**系统命令执行、**没有**释放审批的权限。
@@ -32,7 +34,7 @@ ID；如果将来要打包成 .crx，需要重新生成一对 key，ID 也会变
 | `manifest.json` | Manifest V3：最小权限、两个站点、固定 key、service worker + content script |
 | `EXTENSION_ID.txt` | 固定扩展 ID（从 key 推导，安装器用它生成 host 清单） |
 | `content.js` | 在 chatgpt.com / muse.ai 标签页里运行：读最新回复、DOM 级发送、MutationObserver 检测回复写完（3 秒无变化 + 停止按钮消失） |
-| `background.js` | Service worker：在 content script 和 native host 之间转发消息；断线后有限重连（最多 5 次，退避 1/2/4/8/16 秒），不无限重启 |
+| `background.js` | Service worker：在 content script 和 native host 之间转发消息；断线后有限重连（最多 5 次，退避 1/2/4/8/16 秒）后熔断。只有收到 host 发来的合法消息才算真正连上并恢复重连次数；次数和熔断状态存在 `chrome.storage.session`，Service Worker 重启不会清零；只有重新加载扩展或重启浏览器才解除熔断。重连从不重发任何消息 |
 | `com.agentrelay.host.json` | Native Messaging host 清单模板（见下；安装器会生成真实文件） |
 
 ## 安装（Windows，Chrome）

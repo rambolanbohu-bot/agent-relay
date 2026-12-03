@@ -62,7 +62,9 @@ class IsolationTests(unittest.TestCase):
     def test_extension_manifest_permissions_unchanged(self):
         import json
         data = json.loads((ROOT / "transport/extension/manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(sorted(data["permissions"]), ["nativeMessaging", "tabs"])
+        # Exact set. "storage" is the approved P0-A reconnect-budget fix
+        # (chrome.storage.session); diagnostics still add nothing.
+        self.assertEqual(sorted(data["permissions"]), ["nativeMessaging", "storage", "tabs"])
         self.assertEqual(sorted(data["host_permissions"]),
                          ["https://chatgpt.com/*", "https://muse.ai/*"])
 

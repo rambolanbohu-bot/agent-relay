@@ -56,9 +56,13 @@ class TestExtension(unittest.TestCase):
             manifest = json.load(f)
         self.assertEqual(manifest.get("manifest_version"), 3)
         # RC3: tabs added because background.js calls chrome.tabs.query().
-        # Nothing else: still no <all_urls>, no file access, no cookies.
+        # RC15 candidate 2: storage added for chrome.storage.session, which
+        # keeps the native-host reconnect budget across service-worker
+        # restarts (no install warning; session area only, cleared when the
+        # browser restarts). Nothing else: no <all_urls>, no file access,
+        # no cookies.
         self.assertEqual(sorted(manifest.get("permissions", [])),
-                         sorted(["nativeMessaging", "tabs"]))
+                         sorted(["nativeMessaging", "tabs", "storage"]))
         host_perms = manifest.get("host_permissions", [])
         self.assertEqual(sorted(host_perms), sorted([
             "https://chatgpt.com/*", "https://muse.ai/*"]))
