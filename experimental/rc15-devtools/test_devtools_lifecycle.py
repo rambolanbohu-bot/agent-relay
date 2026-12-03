@@ -194,6 +194,54 @@ class BoundedWorkerObservationTests(unittest.TestCase):
         self.assertNotIn("worker_listed", sw)
 
 
+class RelayBrowserKeptOnTimeoutTests(unittest.TestCase):
+    """W9 finding E2: a hung MCP server must not be terminated when its Chrome is the relay browser."""
+
+    def make(self, dedicated):
+        from devtools_probe import ProbeError
+        state = {"calls": 0}
+        client = FakeClient()
+        original = client.request
+
+        def request(method, params=None, notify=False):
+            if method == "tools/call":
+                state["calls"] += 1
+                if state["calls"] == 1:
+                    raise ProbeError("timeout")
+            return original(method, params, notify)
+        client.request = request
+        made = []
+
+        def factory():
+            made.append(1)
+            return client
+        session = DevToolsSession("n", "e", client_factory=factory, sleep=lambda s: None)
+        session.owns_relay_browser = dedicated
+        session.start()
+        return session, client, made
+
+    def test_timeout_keeps_the_process_when_it_owns_the_relay_browser(self):
+        session, client, made = self.make(True)
+        self.assertEqual(check_pages(session, EXT_ID), {"status": "unavailable", "reason": "timeout"})
+        self.assertFalse(client.closed)          # relay browser not closed
+        self.assertEqual(session.state, "degraded")
+        self.assertEqual(check_pages(session, EXT_ID)["status"], "pass")  # same process recovered
+        self.assertEqual((len(made), session.state), (1, "ready"))
+
+    def test_isolated_sessions_keep_the_old_recovery(self):
+        session, client, made = self.make(False)
+        self.assertEqual(check_pages(session, EXT_ID)["status"], "unavailable")
+        self.assertTrue(client.closed)
+
+    def test_dedicated_profile_sessions_own_the_relay_browser(self):
+        import tempfile
+        from devtools_session import create_dedicated_profile
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = create_dedicated_profile(tmp + "/p")
+            self.assertTrue(DevToolsSession("n", "e", dedicated_profile=prof).owns_relay_browser)
+        self.assertFalse(DevToolsSession("n", "e").owns_relay_browser)
+
+
 class LaunchUrlRefusedTests(unittest.TestCase):
     def test_chrome_arg_must_be_a_switch(self):
         for bad in ("--chromeArg=https://chatgpt.com", "--chromeArg=about:blank", "--chromeArg=x"):

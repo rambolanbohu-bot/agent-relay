@@ -190,3 +190,13 @@ Codex 报告 W3 FAIL(`not_listed`)。查明两个 Agent Relay 自身缺陷:诊�
 - CI 运行 47050979570:13/13 成功,包括"Windows 单进程 + 值为空的 Git 配置"(即 Candidate 1 W1 的失败条件)。
 - Candidate 1 原件、哈希与证据保留。更正后的 Candidate 1 真机历史:W0、W2、W3、W10、W13 PASS,W1 FAIL。
 - 交接:`experimental/windows-handoff/CODEX-HANDOFF-2.md`。Candidate 2 的 W0–W14 尚未在 Windows 上执行。
+
+## 10. Candidate 2 最终验收工具审计整改(只改 `experimental/` 与 CI;产品代码与 ZIP 未变)
+
+- W0 按 Candidate 2 验证:ZIP `3ff3a452…fadb83`、构建提交 `b032ad3…`、包路径自构建以来未变;另外独立确认 Candidate 1 原件 `6a1860ba…8280` 未变。候选身份固定写在 harness 里,不读可编辑文件。
+- 验收批次 `evidence\c2\c2-<UTC>\` 由 W0 创建并写入候选身份。每次尝试都另存,不覆盖;跨日期或隔天恢复读取的仍是同一批次。Candidate 1 的证据只读。
+- W4 只由 `w4-gate` 判定:4a、4b、全部 5 个 c2 检查(含重连上限)都必须通过,遵守尝试次数上限,且属于同一批次、同一候选的 Windows 证据。
+- W3–W14 全部在持久会话里进行;`diagnose`、`soak`、`w6-run` 对 Candidate 2 拒绝执行。
+- W7 与 `verdict` 扫描整个批次,包括 JSON、JSONL、文本日志;W1 日志保存时已脱敏(含 8.3 短路径)。
+- W9:实测 MCP 被杀会关闭它管理的浏览器;修复了"MCP 卡住时会话自己关闭接力浏览器"的缺陷。W9 按现有标准无法通过,记为 `BLOCKED`,待审方案见 `rc15-devtools/W9-ISOLATION.md`。
+- 发现但未修复(产品冻结):`install.py --help` 与 `uninstall.py --help` 会崩溃(帮助文字里的 `%USERPROFILE%` 被 argparse 当作格式符)。验收命令不使用 `--help`,不受影响。

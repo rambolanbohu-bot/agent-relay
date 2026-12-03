@@ -151,6 +151,10 @@ class DevToolsSession:
                  timeout=30, max_restarts=2, backoff=(1.0, 2.0),
                  sleep=time.sleep, dedicated_profile=None, headless=True):
         self.flags = build_flags(extra_flags, dedicated_profile, headless)
+        # With a dedicated profile the MCP-launched Chrome IS the relay browser (W3-W14). Ending
+        # the MCP process closes that Chrome (measured: 1 -> 0 browsers within 5 s), so a merely
+        # slow/hung server is never terminated by this session; only close() ends it.
+        self.owns_relay_browser = dedicated_profile is not None
         self._node, self._entry, self._timeout = node, entry, timeout
         self._factory = client_factory or self._default_factory
         self._max_restarts = max_restarts
@@ -286,12 +290,17 @@ class DevToolsSession:
                 result = self._client.request(
                     "tools/call", {"name": name, "arguments": arguments})
             except ProbeError as error:
+                if str(error) == "timeout" and self.owns_relay_browser and self._alive():
+                    # Diagnostics unavailable, relay browser kept: retry on the same process later.
+                    self.state, self.last_reason = "degraded", "timeout"
+                    raise DevToolsUnavailable("timeout") from None
                 self._mark_failed(str(error))
                 raise DevToolsUnavailable(str(error)) from None
             except Exception:
                 self._mark_failed("transport_failure")
                 raise DevToolsUnavailable("transport_failure") from None
             self.restarts = 0  # a completed round trip refills the budget
+            self.state, self.last_reason = "ready", None
             if result.get("isError"):
                 # A tool-level error (e.g. service worker asleep) is a valid
                 # observation, not a transport failure. Keep the session.

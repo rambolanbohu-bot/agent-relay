@@ -1,8 +1,10 @@
 """w_harness logic, tested on any OS. These tests are SIMULATED and prove nothing about Windows."""
+import io
 import json
 import os
 import sys
 import subprocess
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 import tempfile
@@ -10,6 +12,12 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import w_harness as w  # noqa: E402
+
+
+def fresh_batch(root):
+    """Every candidate-2 write belongs to an acceptance batch; tests start one like W0 does."""
+    w.set_context("2", None)
+    return w.new_batch(root)
 
 
 def report(env="windows_real_chrome", ext="pass", host="native_host_connected", listed=True, attempts=0,
@@ -29,13 +37,15 @@ def report(env="windows_real_chrome", ext="pass", host="native_host_connected", 
 class NonWindowsRefusalTests(unittest.TestCase):
     def test_windows_result_cannot_be_written_off_windows(self):
         with tempfile.TemporaryDirectory() as root:
+            fresh_batch(root)
             code = w.main(["--root", root, "record", "--task", "W2", "--status", "PASS"])
             self.assertEqual(code, 4)
-            self.assertFalse(os.path.exists(os.path.join(root, "evidence")))
+            self.assertFalse(os.path.exists(os.path.join(w.evidence_base(root), "W2")))
 
     def test_simulated_results_never_count_as_acceptance(self):
         with tempfile.TemporaryDirectory() as root:
-            for task in w.TASKS:
+            fresh_batch(root)
+            for task in ("W0",) + w.TASKS:
                 w.write_result(root, task, "PASS", simulate=True)
             results = w.load_results(root)
             self.assertEqual({r["environment"] for r in results.values()}, {"simulated"})
@@ -46,7 +56,7 @@ class NonWindowsRefusalTests(unittest.TestCase):
 
 class VerdictTests(unittest.TestCase):
     def results(self, **over):
-        base = {t: {"environment": "windows_real_chrome", "status": "PASS"} for t in w.TASKS}
+        base = {t: {"environment": "windows_real_chrome", "status": "PASS"} for t in ("W0",) + w.TASKS}
         base.update(over)
         return base
 
@@ -61,6 +71,7 @@ class VerdictTests(unittest.TestCase):
 
     def test_unknown_task_and_status_rejected(self):
         with tempfile.TemporaryDirectory() as root:
+            fresh_batch(root)
             with self.assertRaises(w.HarnessError):
                 w.task_dir(root, "W99")
             with self.assertRaises(w.HarnessError):
@@ -68,6 +79,7 @@ class VerdictTests(unittest.TestCase):
 
     def test_leaky_evidence_is_refused(self):
         with tempfile.TemporaryDirectory() as root:
+            fresh_batch(root)
             with self.assertRaises(w.HarnessError):
                 w.write_result(root, "W1", "PASS", {"url": "https://chatgpt.com/c/1"}, simulate=True)
 
@@ -383,7 +395,10 @@ class EvidenceRegressionTests(unittest.TestCase):
             evidence = json.loads(path.read_text(encoding="utf-8"))
             head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=w.REPO, text=True).strip()
             self.assertEqual(evidence["checks"]["git_sha"], head)
-            self.assertEqual(evidence["checks"]["candidate_zip_sha256"], w.CANDIDATE_SHA256)
+            self.assertEqual((evidence["candidate"], evidence["zip_sha256"], evidence["batch"]),
+                             ("2", w.CANDIDATES["2"]["sha256"], report["batch"]))
+            self.assertIs(evidence["checks"]["candidate2_zip_sha256_ok"], True)
+            self.assertIs(evidence["checks"]["candidate1_zip_unchanged"], True)
             self.assertEqual(evidence["environment"], "windows_real_chrome" if windows else "simulated")
             self.assertEqual(done.returncode, 0 if report["W0"] == "PASS" else 1)
             if not windows:
@@ -396,6 +411,7 @@ class EvidenceRegressionTests(unittest.TestCase):
         if w.local_commit(w.ACCEPTANCE_BASELINE) is None:
             self.skipTest("acceptance baseline unavailable in a shallow checkout")
         with tempfile.TemporaryDirectory() as root:
+            fresh_batch(root)
             w.write_result(root, "W0", "FAIL", {"git_sha": w.ACCEPTANCE_BASELINE}, simulate=True)
             self.assertEqual(w.main(["--root", root, "leakscan"]), 0)
 
@@ -416,6 +432,7 @@ class EvidenceRegressionTests(unittest.TestCase):
         )
         for checks, notes, task in cases:
             with self.subTest(task=task), tempfile.TemporaryDirectory() as root:
+                fresh_batch(root)
                 with self.assertRaisesRegex(w.HarnessError, "evidence_leak"):
                     w.write_result(root, task, "FAIL", checks, notes, simulate=True)
                 path = Path(w.task_dir(root, task)) / "result.json"
@@ -425,8 +442,9 @@ class EvidenceRegressionTests(unittest.TestCase):
 
     def test_windows_label_is_refused_off_windows(self):
         with tempfile.TemporaryDirectory() as root, patch.object(w.sys, "platform", "linux"):
+            fresh_batch(root)
             self.assertEqual(w.main(["--root", root, "record", "--task", "W2", "--status", "PASS"]), 4)
-            self.assertFalse((Path(root) / "evidence").exists())
+            self.assertFalse((Path(w.evidence_base(root)) / "W2").exists())
 
     def test_known_failure_reasons_and_w1_dist_key_are_scannable(self):
         cases = [
@@ -434,6 +452,7 @@ class EvidenceRegressionTests(unittest.TestCase):
             ("W6", {"reasons": ["too_few_per_generation_state", "false_stable_before_completion"]}),
         ]
         with tempfile.TemporaryDirectory() as root:
+            fresh_batch(root)
             for task, checks in cases:
                 w.write_result(root, task, "FAIL", checks, simulate=True)
             self.assertEqual(w.main(["--root", root, "leakscan"]), 0)
@@ -472,6 +491,7 @@ class PersistentSessionTests(unittest.TestCase):
 
     def args(self, root, pages_bodies, **over):
         import argparse
+        fresh_batch(root)
         base = dict(root=root, simulate=True, node="node", entry="entry", profile="/p", headed=True,
                     extension_id=self.fake.EXT_ID, extension_dir=None, skill_root=None,
                     settle_seconds=5.0, max_minutes=5.0, control_file=None,
@@ -554,7 +574,7 @@ class PersistentSessionTests(unittest.TestCase):
             self.assertEqual(lines[2]["error"], "usage")
 
     def test_session_is_bounded(self):
-        self.assertEqual(w.SESSION_MAX_MINUTES, 300)
+        self.assertEqual(w.SESSION_MAX_MINUTES, 480)
         ticks = iter([0.0, 0.0] + [10 ** 6] * 100)
         with tempfile.TemporaryDirectory() as root:
             args = self.args(root, [self.BLANK + "\n" + self.SW], clock=lambda: next(ticks))
@@ -609,6 +629,7 @@ class W1EvidenceTests(unittest.TestCase):
         import argparse
         with tempfile.TemporaryDirectory() as root, \
                 patch.object(w, "run", side_effect=[(1, self.OUT), (1, self.OUT)]):
+            fresh_batch(root)
             code = w.cmd_w1(argparse.Namespace(root=root, dist=True, simulate=True))
             self.assertEqual(code, 1)
             result = json.load(open(os.path.join(w.task_dir(root, "W1"), "result.json"), encoding="utf-8"))
@@ -727,14 +748,13 @@ class Candidate2BreakerTests(unittest.TestCase):
     def test_w4_gate_needs_every_check_and_never_passes_simulated(self):
         import argparse
         with tempfile.TemporaryDirectory() as root:
-            for name in w.C2_CHECKS[:-1]:
+            fresh_batch(root)
+            for name in w.C2_CHECKS:
                 w.store_c2(root, name, "PASS", {"facts": {}}, simulate=True)
             self.assertEqual(w.cmd_w4_gate(argparse.Namespace(root=root, simulate=True)), 1)
-            w.store_c2(root, w.C2_CHECKS[-1], "PASS", {"facts": {}}, simulate=True)
-            self.assertEqual(w.cmd_w4_gate(argparse.Namespace(root=root, simulate=True)), 1)  # simulated
             result = json.load(open(os.path.join(w.task_dir(root, "W4"), "result.json"), encoding="utf-8"))
-            self.assertEqual(result["checks"]["not_windows"], list(w.C2_CHECKS))
-
+            self.assertIn("missing:w4-4a", result["checks"]["problems"])  # five c2 PASS are not enough
+            self.assertIn("not_windows:c2-breaker_open", result["checks"]["problems"])
 
 
 class Candidate2TaskBookTests(unittest.TestCase):
@@ -837,6 +857,330 @@ class Candidate2IntegrityTests(unittest.TestCase):
     def test_handoff_two_is_current(self):
         import make_handoff
         self.assertEqual(make_handoff.main(["--candidate", "2", "--check"]), 0)
+
+
+
+class CandidateIdentityAndBatchTests(unittest.TestCase):
+    """Audit items 1 and 5: W0, scan, ident and verdict are bound to ONE candidate and batch."""
+
+    def test_pinned_identities_are_the_published_hashes(self):
+        self.assertEqual(w.CANDIDATES["2"]["sha256"],
+                         "3ff3a4525a56ef0ec70585059fa7329d28a7d756391f38f596248c85bbfadb83")
+        self.assertEqual(w.CANDIDATES["1"]["sha256"],
+                         "6a1860bad80c42a54740f3a18d165d51faf02e1f641e823177e80a5587338280")
+        self.assertEqual(w.CANDIDATES["2"]["build_commit"], "b032ad3b6e17150f56525dfa425f2f830e2f4501")
+
+    def test_w0_checks_candidate_two_and_candidate_one_separately(self):
+        facts = w.candidate_checks()
+        self.assertIs(facts["candidate2_zip_sha256_ok"], True)
+        self.assertIs(facts["candidate1_zip_unchanged"], True)
+        if w.local_commit(w.CANDIDATES["2"]["build_commit"]):
+            self.assertIs(facts["build_commit_in_history"], True)
+            self.assertIs(facts["package_unchanged_since_build"], True)
+        changed = dict(w.CANDIDATES["1"], sha256="0" * 64)
+        with patch.dict(w.CANDIDATES, {"1": changed}):
+            self.assertIs(w.candidate_checks()["candidate1_zip_unchanged"], False)
+
+    def test_w0_fails_when_candidate_one_original_changed(self):
+        changed = dict(w.CANDIDATES["1"], sha256="0" * 64)
+        with tempfile.TemporaryDirectory() as root, patch.dict(w.CANDIDATES, {"1": changed}):
+            w.set_context("2", None)
+            self.assertEqual(w.main(["--root", root, "--simulate", "env"]), 1)
+            result = w.load_results(root)["W0"]
+            self.assertEqual(result["status"], "FAIL")
+            self.assertIs(result["checks"]["candidate1_zip_unchanged"], False)
+
+    def test_batches_are_separate_and_never_overwritten(self):
+        with tempfile.TemporaryDirectory() as root:
+            first = fresh_batch(root)
+            w.write_result(root, "W2", "FAIL", {"n": 1}, simulate=True)
+            w.write_result(root, "W2", "PASS", {"n": 2}, simulate=True)
+            attempts = [n for n in os.listdir(w.task_dir(root, "W2")) if n.startswith("attempt-")]
+            self.assertEqual(len(attempts), 2)  # both attempts kept; result.json = latest
+            self.assertEqual(w.load_results(root)["W2"]["checks"], {"n": 2})
+            w.set_context("2", None)
+            second = w.new_batch(root, now=datetime_after(1))
+            self.assertNotEqual(first, second)
+            self.assertIsNone(w.load_results(root)["W2"])      # a new batch starts empty
+            w.set_context("2", first)
+            self.assertEqual(w.load_results(root)["W2"]["batch"], first)
+
+    def test_cross_day_resume_reads_the_same_batch(self):
+        with tempfile.TemporaryDirectory() as root:
+            batch = fresh_batch(root)
+            w.write_result(root, "W12", "PASS", simulate=True)
+            w.set_context("2", None)  # a new process on the next day, no --batch
+            with patch.object(w, "today", return_value="20991231"):
+                self.assertEqual(w.current_batch(root), batch)
+                self.assertEqual(w.load_results(root)["W12"]["batch"], batch)
+
+    def test_candidate_one_evidence_is_read_only(self):
+        with tempfile.TemporaryDirectory() as root:
+            w.set_context("1", None)
+            try:
+                with self.assertRaises(w.HarnessError):
+                    w.write_result(root, "W2", "PASS", {}, simulate=False)
+            finally:
+                w.set_context("2", None)
+            self.assertEqual(w.main(["--root", root, "--candidate", "1", "--simulate", "env"]), 4)
+
+    def test_tampered_batch_identity_is_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            batch = fresh_batch(root)
+            path = os.path.join(w.batches_dir(root), batch, "batch.json")
+            info = json.load(open(path, encoding="utf-8"))
+            info["zip_sha256"] = w.CANDIDATES["1"]["sha256"]
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(info, handle)
+            with self.assertRaisesRegex(w.HarnessError, "batch_identity_mismatch"):
+                w.write_result(root, "W2", "PASS", simulate=True)
+
+    def test_verdict_rejects_results_from_another_candidate_or_batch(self):
+        identity = {"candidate": "2", "batch": "c2-20261203T000000Z", "zip_sha256": w.CANDIDATES["2"]["sha256"]}
+        good = dict({"environment": "windows_real_chrome", "status": "PASS"}, **identity)
+        results = {t: dict(good) for t in ("W0",) + w.TASKS}
+        self.assertEqual(w.verdict(results, identity)[0], "ACCEPTED")
+        for field, value in (("batch", "c2-20261202T000000Z"), ("zip_sha256", w.CANDIDATES["1"]["sha256"]),
+                             ("candidate", "1")):
+            bad = dict(results, W9=dict(good, **{field: value}))
+            overall, rows = w.verdict(bad, identity)
+            self.assertEqual((overall, dict(rows)["W9"]), ("NOT_ACCEPTED", "WRONG_CANDIDATE_OR_BATCH"))
+        self.assertEqual(w.verdict(dict(results, W0=None), identity)[0], "NOT_ACCEPTED")
+        self.assertEqual(w.verdict(results, identity, leaks=[("W1/x.txt", "email")])[0], "NOT_ACCEPTED")
+
+    def test_ident_refuses_another_zip_or_host_name(self):
+        with tempfile.TemporaryDirectory() as root:
+            fresh_batch(root)
+            bogus = os.path.join(root, "x.zip")
+            open(bogus, "wb").write(b"not the candidate")
+            self.assertEqual(w.main(["--root", root, "--simulate", "ident", "--install-dir", root, "--zip", bogus]), 4)
+            real = os.path.join(w.REPO, "candidate", "rc15", w.CANDIDATES["2"]["zip"])
+            self.assertEqual(w.main(["--root", root, "--simulate", "ident", "--install-dir", root, "--zip", real,
+                                     "--host-name", "com.agentrelay.host.rc15"]), 4)
+
+    def test_commands_that_open_a_second_browser_are_refused_for_candidate_two(self):
+        with tempfile.TemporaryDirectory() as root:
+            fresh_batch(root)
+            for argv in (["diagnose", "--task", "W5", "--node", "n", "--entry", "e"],
+                         ["soak", "--node", "n", "--entry", "e", "--profile", root],
+                         ["w6-run", "--node", "n", "--entry", "e", "--profile", root, "--skill-root", root,
+                          "--site", "chatgpt", "--samples", os.path.join(root, "s.jsonl")]):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    self.assertEqual(w.main(["--root", root] + argv), 4, argv[0])
+                self.assertIn("use_session_for_candidate_2", out.getvalue())
+
+    def test_gated_tasks_cannot_be_recorded_as_pass_by_hand(self):
+        with tempfile.TemporaryDirectory() as root:
+            fresh_batch(root)
+            for task in ("W1", "W4", "W7"):  # W0 is not even a choice of `record`
+                self.assertEqual(w.main(["--root", root, "--simulate", "record", "--task", task,
+                                         "--status", "PASS"]), 4, task)
+            with self.assertRaises(SystemExit):
+                w.build_parser().parse_args(["--root", root, "record", "--task", "W0", "--status", "PASS"])
+
+
+def datetime_after(seconds):
+    import datetime
+    return datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=seconds)
+
+
+class W4GateTests(unittest.TestCase):
+    """Audit item 2: five c2 PASS can never cover a failed or missing 4a/4b."""
+
+    IDENT = {"candidate": "2", "batch": "c2-20261203T000000Z", "zip_sha256": w.CANDIDATES["2"]["sha256"]}
+
+    def run_(self, status="PASS", **over):
+        body = dict({"status": status, "environment": "windows_real_chrome", "result": {}}, **self.IDENT)
+        body.update(over)
+        return body
+
+    def full(self):
+        attempts = {"w4-4a": [self.run_()],
+                    "w4-4b": [self.run_(result={"host_signal": "native_host_connected"})]}
+        for c in w.C2_CHECKS:
+            attempts["c2-" + c] = [self.run_()]
+        return attempts
+
+    def test_all_good_passes(self):
+        self.assertEqual(w.evaluate_w4_gate(self.full(), self.IDENT)[0], "PASS")
+
+    def test_failed_or_missing_4a_4b_is_not_covered_by_c2(self):
+        for kind in ("w4-4a", "w4-4b"):
+            a = self.full()
+            a[kind] = [self.run_("FAIL")]
+            status, checks = w.evaluate_w4_gate(a, self.IDENT)
+            self.assertEqual(status, "FAIL")
+            self.assertIn("not_passed:" + kind, checks["problems"])
+            a[kind] = []
+            self.assertIn("missing:" + kind, w.evaluate_w4_gate(a, self.IDENT)[1]["problems"])
+
+    def test_one_recovery_rerun_is_allowed_more_is_not(self):
+        a = self.full()
+        a["w4-4a"] = [self.run_("FAIL"), self.run_()]
+        status, checks = w.evaluate_w4_gate(a, self.IDENT)
+        self.assertEqual(status, "PASS")
+        self.assertEqual(checks["history"]["w4-4a"], ["FAIL", "PASS"])  # the failure stays visible
+        a["w4-4a"] = [self.run_("FAIL"), self.run_("FAIL"), self.run_()]
+        self.assertIn("too_many_attempts:w4-4a", w.evaluate_w4_gate(a, self.IDENT)[1]["problems"])
+
+    def test_reconnect_storm_on_4b_fails(self):
+        storm = report(host="native_host_connected", attempts=4)
+        self.assertEqual(w.evaluate_diagnosis("W4", storm, "native_host_connected")[0], "FAIL")
+        a = self.full()
+        a["w4-4b"] = [self.run_("FAIL", result={"host_signal": "native_host_connected"})]
+        self.assertEqual(w.evaluate_w4_gate(a, self.IDENT)[0], "FAIL")
+
+    def test_evidence_from_another_batch_or_not_windows_fails(self):
+        a = self.full()
+        a["c2-breaker_kept"] = [self.run_(batch="c2-20261202T000000Z")]
+        self.assertIn("other_candidate_or_batch:c2-breaker_kept", w.evaluate_w4_gate(a, self.IDENT)[1]["problems"])
+        a = self.full()
+        a["w4-4a"] = [self.run_(environment="simulated")]
+        self.assertIn("not_windows:w4-4a", w.evaluate_w4_gate(a, self.IDENT)[1]["problems"])
+
+    def test_w4_diagnosis_never_writes_the_w4_result_directly(self):
+        with tempfile.TemporaryDirectory() as root:
+            fresh_batch(root)
+            rep = report(env="simulated", host="native_host_not_registered")
+            w.store_diagnosis(root, "W4", rep, "native_host_not_registered", simulate=True)
+            names = os.listdir(w.task_dir(root, "W4"))
+            self.assertNotIn("result.json", names)
+            self.assertEqual(len([n for n in names if n.startswith("w4-4a-")]), 1)
+
+
+class FullScanTests(unittest.TestCase):
+    """Audit item 6: W7 and verdict scan every file of the batch, text logs included."""
+
+    def test_w1_log_is_stored_redacted(self):
+        with tempfile.TemporaryDirectory() as root:
+            fresh_batch(root)
+            name = w.save_log(root, "W1", "w1-core-output.txt",
+                              "package dir: C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\x\n" +
+                              os.path.join(os.path.expanduser("~"), "y") + "\n")
+            text = open(os.path.join(w.task_dir(root, "W1"), name), encoding="utf-8").read()
+            self.assertNotIn("RUNNER~1", text)
+            self.assertEqual(w.find_text_leaks(text), [])
+            self.assertEqual(w.scan_evidence(root), [])
+
+    def test_text_scanner_finds_real_shapes_and_ignores_test_noise(self):
+        for leak, kind in (("ghp_" + "a" * 36, "github_token"), ("AKIA" + "A" * 16, "aws_key"),
+                           ("mail leo.smith@gmail.com", "email"), ("C:\\Users\\Leo\\x", "windows_user_path"),
+                           ("Authorization: Bearer " + "x" * 30, "bearer_token"), ("Cookie: sid=1", "cookie_header"),
+                           ("https://chatgpt.com/c/abc", "chat_url_path")):
+            self.assertIn(kind, w.find_text_leaks("ok\n" + leak + "\n"), kind)
+        noise = ("test_x (tests.test_y.T.test_x) ... ok\nalice@example.com\nkiro@users.noreply.github.com\n"
+                 "Ran 425 tests in 248.9s\nOK\nC:\\Users\\<user>\\AppData\n")
+        self.assertEqual(w.find_text_leaks(noise), [])
+
+    def test_late_files_jsonl_and_unknown_types_are_covered(self):
+        with tempfile.TemporaryDirectory() as root:
+            fresh_batch(root)
+            d = w.task_dir(root, "W14")
+            with open(os.path.join(d, "w14-rounds.jsonl"), "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({"round": 1, "ok": True}) + "\n")
+                handle.write(json.dumps({"round": 2, "cookie": "sid=abc"}) + "\n")  # produced after W12/W14
+            open(os.path.join(d, "screen.png"), "wb").write(b"x")
+            found = w.scan_evidence(root)
+            self.assertIn(("W14/w14-rounds.jsonl", "credential"), found)
+            self.assertIn(("W14/screen.png", "unexpected_file_type"), found)
+
+    def test_verdict_rescans_even_after_a_clean_w7(self):
+        with tempfile.TemporaryDirectory() as root:
+            fresh_batch(root)
+            for task in ("W0",) + w.TASKS:
+                w.write_result(root, task, "PASS", simulate=True)
+            with open(os.path.join(w.task_dir(root, "W12"), "late.txt"), "w", encoding="utf-8") as handle:
+                handle.write("user leo.smith@gmail.com\n")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(w.main(["--root", root, "verdict"]), 1)
+            self.assertIn("LEAKS", out.getvalue())
+
+
+
+class HandoffCommandTests(unittest.TestCase):
+    """Audit item 7: every `py -3 <script> ...` command in CODEX-HANDOFF-2 names a real script and
+    only options that script's real --help accepts (scripts from the candidate ZIP or the repo)."""
+
+    LINE_RE = __import__("re").compile(r'py -3 (?:-m (\S+)|"?([^"\s]+\.py)"?)(.*)')
+
+    def setUp(self):
+        import zipfile
+        here = os.path.dirname(os.path.abspath(__file__))
+        self.text = open(os.path.join(here, "CODEX-HANDOFF-2.md"), encoding="utf-8").read()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.src = os.path.join(self.tmp.name, "src")
+        zipfile.ZipFile(os.path.join(w.REPO, "candidate", "rc15", w.CANDIDATES["2"]["zip"])).extractall(self.src)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def resolve(self, script):
+        rel = script.replace("\\", "/")
+        for prefix in ("$Src/", "$Cand/"):
+            if rel.startswith(prefix):
+                return os.path.join(self.src, rel[len(prefix):]), "package"
+        if rel.startswith("$"):
+            return None, "unknown_variable"
+        return os.path.join(w.REPO, rel), "repo"
+
+    def help_text(self, path, sub):
+        cmd = [sys.executable, path] + ([sub] if sub else []) + ["--help"]
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=60, cwd=self.src,
+                              env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+        return done.returncode, done.stdout + done.stderr
+
+    def test_every_command_exists_and_uses_known_options(self):
+        import re
+        checked, problems = 0, []
+        self.help_crashes = set()
+        for line in self.text.splitlines():
+            line = line.strip().lstrip("&").strip()
+            m = self.LINE_RE.search(line)
+            if not m or m.group(1):
+                continue  # `py -3 -m unittest` / `--version` lines
+            script, rest = m.group(2), m.group(3).split("#")[0].split("|")[0]
+            path, where = self.resolve(script)
+            if path is None or not os.path.isfile(path):
+                problems.append(("missing_script", script))
+                continue
+            with open(path, encoding="utf-8") as handle:
+                source = handle.read()
+            if "argparse" not in source:
+                # positional-only script (e.g. devtools_profile.py <dir>): no options may be passed
+                problems.extend(("unknown_option", script, None, f)
+                                for f in re.findall(r"(?<!\S)(--[a-z][a-z0-9-]*)", rest))
+                checked += 1
+                continue
+            tokens = rest.split()
+            # global options (e.g. --root X) come before the subcommand for w_harness.py
+            sub = None
+            j = 0
+            while j < len(tokens):
+                tok = tokens[j]
+                if tok.startswith("-"):
+                    j += 2 if j + 1 < len(tokens) and not tokens[j + 1].startswith("-") else 1
+                    continue
+                sub = tok
+                break
+            code, text = self.help_text(path, sub if sub and re.fullmatch(r"[a-z][a-z0-9-]*", sub) else None)
+            if code != 0:
+                code, text = self.help_text(path, None)
+            top_code, top = self.help_text(path, None)
+            if top_code != 0:
+                # --help itself crashes (known product defect, product frozen): read the declared options.
+                self.help_crashes.add(os.path.basename(path))
+                with open(path, encoding="utf-8") as handle:
+                    top = " ".join(re.findall(r'add_argument\(\s*"(--[a-z][a-z0-9-]*)"', handle.read()))
+            for flag in re.findall(r"(?<!\S)(--[a-z][a-z0-9-]*)", rest):
+                if flag not in text and flag not in top:
+                    problems.append(("unknown_option", script, sub, flag))
+            checked += 1
+        self.assertGreaterEqual(checked, 25)
+        self.assertEqual(problems, [])
+        # Reported, not fixed (product frozen): '%USERPROFILE%' in the help text breaks argparse.
+        self.assertEqual(self.help_crashes, {"install.py", "uninstall.py"})
 
 
 if __name__ == "__main__":

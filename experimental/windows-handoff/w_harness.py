@@ -28,8 +28,24 @@ from devtools_redact import find_leaks  # noqa: E402
 TASKS = tuple("W%d" % n for n in range(1, 15))
 STATUSES = ("PASS", "FAIL", "NOT_RUN", "BLOCKED")
 ACCEPTANCE_BASELINE = "6fb9e7ba1b09872da9ae677d38f2a00aa933099a"
-CANDIDATE_ZIP = "rc15-candidate-b156d5b.zip"
-CANDIDATE_SHA256 = "6a1860bad80c42a54740f3a18d165d51faf02e1f641e823177e80a5587338280"
+# Published candidate identities. Pinned here, never read from editable files.
+CANDIDATES = {
+    "1": {"zip": "rc15-candidate-b156d5b.zip",
+          "sha256": "6a1860bad80c42a54740f3a18d165d51faf02e1f641e823177e80a5587338280",
+          "build_commit": "b156d5b9d2b5c69021b5068bacd9bc81e663f327", "host_name": "com.agentrelay.host.rc15"},
+    "2": {"zip": "rc15-candidate-2-b032ad3.zip",
+          "sha256": "3ff3a4525a56ef0ec70585059fa7329d28a7d756391f38f596248c85bbfadb83",
+          "build_commit": "b032ad3b6e17150f56525dfa425f2f830e2f4501", "host_name": "com.agentrelay.host.rc15b"},
+}
+CANDIDATE_ZIP = CANDIDATES["1"]["zip"]          # candidate 1 (historical) names kept for older callers
+CANDIDATE_SHA256 = CANDIDATES["1"]["sha256"]
+# Paths whose content is the package; must be unchanged since the candidate's build commit.
+PACKAGE_PATHS = ("executors", "orchestrator", "approvals", "transport", "install.py", "uninstall.py",
+                 "install.bat", "uninstall.bat", "protocol", "windows_e2e_test", "tests", "docs",
+                 "README.md", "SKILL.md", "LICENSE", "MANIFEST.json")
+# Which candidate and acceptance batch every read/write of this process belongs to (set by main()).
+ACTIVE = {"candidate": "2", "batch": None}
+BATCH_RE = re.compile(r"^c2-\d{8}T\d{6}Z$")
 PINNED_MCP = "chrome-devtools-mcp@1.15.0"
 PINNED_INTEGRITY = "sha512-aTzn91oqq4e/uHE8NJvXF21yGS4svisILdBisKJ1jx1BZEuxRbuZTokCAYe2cD7KimB3MY/PTJH4gkIPMu67Pw=="
 
@@ -50,12 +66,82 @@ def today():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d")
 
 
+def set_context(candidate="2", batch=None):
+    if candidate not in CANDIDATES:
+        raise HarnessError("unknown_candidate")
+    if batch is not None and not BATCH_RE.match(batch):
+        raise HarnessError("bad_batch_id")
+    ACTIVE.update(candidate=candidate, batch=batch)
+
+
+def batches_dir(root):
+    return os.path.join(root, "evidence", "c2")
+
+
+def new_batch(root, now=None):
+    """W0 starts a candidate-2 acceptance batch and binds the candidate identity to it."""
+    stamp = (now or datetime.datetime.now(datetime.timezone.utc)).strftime("c2-%Y%m%dT%H%M%SZ")
+    path = os.path.join(batches_dir(root), stamp)
+    os.makedirs(path, exist_ok=False)
+    ident = CANDIDATES["2"]
+    with open(os.path.join(path, "batch.json"), "w", encoding="utf-8", newline="\n") as handle:
+        json.dump({"batch": stamp, "candidate": "2", "zip_name": ident["zip"], "zip_sha256": ident["sha256"],
+                   "build_commit": ident["build_commit"],
+                   "created_utc": datetime.datetime.now(datetime.timezone.utc).isoformat()},
+                  handle, indent=2, sort_keys=True)
+    with open(os.path.join(batches_dir(root), "CURRENT"), "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(stamp + "\n")
+    ACTIVE["batch"] = stamp
+    return stamp
+
+
+def current_batch(root):
+    """The batch this process works in: --batch, else evidence/c2/CURRENT. Identity re-checked."""
+    batch = ACTIVE.get("batch")
+    if batch is None:
+        try:
+            with open(os.path.join(batches_dir(root), "CURRENT"), encoding="utf-8") as handle:
+                batch = handle.read().strip()
+        except OSError:
+            raise HarnessError("no_batch: run env (W0) first") from None
+    if not BATCH_RE.match(batch or ""):
+        raise HarnessError("bad_batch_id")
+    try:
+        with open(os.path.join(batches_dir(root), batch, "batch.json"), encoding="utf-8") as handle:
+            info = json.load(handle)
+    except (OSError, ValueError):
+        raise HarnessError("batch_identity_missing") from None
+    ident = CANDIDATES["2"]
+    if (info.get("batch"), info.get("candidate"), info.get("zip_sha256"), info.get("build_commit")) != \
+            (batch, "2", ident["sha256"], ident["build_commit"]):
+        raise HarnessError("batch_identity_mismatch")
+    return batch
+
+
+def evidence_base(root, date=None):
+    if ACTIVE["candidate"] == "1":
+        return os.path.join(root, "evidence", date or today())  # historical layout, read as it is
+    return os.path.join(batches_dir(root), current_batch(root))
+
+
+def identity_fields():
+    ident = CANDIDATES[ACTIVE["candidate"]]
+    fields = {"candidate": ACTIVE["candidate"], "zip_sha256": ident["sha256"]}
+    if ACTIVE["candidate"] == "2":
+        fields["batch"] = ACTIVE["batch"]
+    return fields
+
+
 def task_dir(root, task, date=None):
     if task not in TASKS + ("W0",):
         raise HarnessError("unknown_task")
-    path = os.path.join(root, "evidence", date or today(), task)
+    path = os.path.join(evidence_base(root, date), task)
     os.makedirs(path, exist_ok=True)
     return path
+
+
+def stamp():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
 
 
 def local_commit(revision):
@@ -90,29 +176,78 @@ def find_evidence_leaks(body, *, w0_result=False):
             if checks.get("pinned_mcp") == PINNED_MCP:
                 checks["pinned_mcp"] = None
             body = dict(body, checks=checks)
-    return find_leaks(body)
+    return find_leaks(_mask_identity(body))
+
+
+def _mask_identity(obj):
+    """Published candidate hashes and build commits are public identity, not secrets: mask exact
+    matches only. (A local HEAD SHA stays exempt only as W0's top-level git_sha, see above.)"""
+    known = {v for c in CANDIDATES.values() for v in (c["sha256"], c["build_commit"])}
+    if isinstance(obj, dict):
+        return {k: (None if isinstance(v, str) and v in known else _mask_identity(v)) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [None if isinstance(v, str) and v in known else _mask_identity(v) for v in obj]
+    return obj
+
+
+# Real-credential / private-data shapes in TEXT logs (W1 output etc.). Deliberately specific so
+# ordinary test output is not flagged; JSON evidence is scanned by find_leaks as before.
+TEXT_LEAK_RES = (
+    ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b|\bgithub_pat_[A-Za-z0-9_]{40,}")),
+    ("aws_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----\s*[A-Za-z0-9+/=]{40,}")),
+    ("bearer_token", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{24,}")),
+    ("cookie_header", re.compile(r"(?im)^\s*(set-)?cookie\s*:\s*\S+=")),
+    ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@(?!example\.(?:com|org|net)\b|users\.noreply\.github\.com\b)"
+                        r"[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+    ("windows_user_path", re.compile(r"(?i)\b[a-z]:[\\/]+users[\\/]+(?!<)[^\\/\s<>\"']+")),
+    ("chat_url_path", re.compile(r"(?i)https?://(?:chatgpt\.com|muse\.ai)/[^\s\"'<>)]+")),
+)
+
+
+def find_text_leaks(text):
+    return sorted({name for name, rx in TEXT_LEAK_RES if rx.search(text or "")})
+
+
+def redact_paths(text, root=None):
+    """Replace the operator's home, acceptance root and repository paths before storing a log."""
+    out = text or ""
+    for path, label in ((root, "<root>"), (REPO, "<repo>"), (os.path.expanduser("~"), "<home>")):
+        if path:
+            for variant in {os.path.abspath(path), os.path.abspath(path).replace("\\", "/")}:
+                out = re.sub(re.escape(variant), label, out, flags=re.I)
+    # Any remaining user directory, including 8.3 short names (C:\Users\RUNNER~1\...) that
+    # %TEMP% often uses: the account name is private.
+    return re.sub(r"(?i)\b([a-z]:[\\/]+users[\\/]+)(?!<)[^\\/\s<>\"']+", r"\1<user>", out)
 
 
 def write_result(root, task, status, checks=None, notes="", simulate=False, date=None):
+    """result.json is the LATEST attempt; every attempt is also kept as attempt-<utc>.json."""
     if status not in STATUSES:
         raise HarnessError("bad_status")
+    if ACTIVE["candidate"] == "1" and not simulate:
+        raise HarnessError("candidate_1_evidence_is_historical_read_only")
     label = environment_label(simulate)
-    body = {"task": task, "status": status, "environment": label,
-            "recorded_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "checks": checks or {}, "notes": str(notes)}
+    base = task_dir(root, task, date)
+    body = dict({"task": task, "status": status, "environment": label,
+                 "recorded_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                 "checks": checks or {}, "notes": str(notes)}, **identity_fields())
     leaks = find_evidence_leaks(body, w0_result=task == "W0")
     if leaks:
         raise HarnessError("evidence_leak")
-    path = os.path.join(task_dir(root, task, date), "result.json")
+    text = json.dumps(body, indent=2, sort_keys=True)
+    with open(os.path.join(base, "attempt-%s.json" % stamp()), "x", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+    path = os.path.join(base, "result.json")
     with open(path, "w", encoding="utf-8", newline="\n") as handle:
-        json.dump(body, handle, indent=2, sort_keys=True)
+        handle.write(text)
     return path
 
 
 def load_results(root, date=None):
-    base = os.path.join(root, "evidence", date or today())
+    base = evidence_base(root, date)
     out = {}
-    for task in TASKS:
+    for task in ("W0",) + TASKS:
         path = os.path.join(base, task, "result.json")
         try:
             with open(path, "r", encoding="utf-8") as handle:
@@ -122,19 +257,25 @@ def load_results(root, date=None):
     return out
 
 
-def verdict(results):
-    """ACCEPTED only when every W1-W14 is a PASS recorded on Windows."""
+def verdict(results, identity=None, leaks=()):
+    """ACCEPTED only when W0 and every W1-W14 is a PASS recorded on Windows, every result
+    carries the expected candidate identity (and batch), and the evidence scan is clean."""
     rows, accepted = [], True
-    for task in TASKS:
+    for task in ("W0",) + TASKS:
         r = results.get(task)
         if r is None:
             status = "NOT_RUN"
         elif r.get("environment") != "windows_real_chrome":
             status = "NOT_WINDOWS"
+        elif identity is not None and any(r.get(k) != v for k, v in identity.items()):
+            status = "WRONG_CANDIDATE_OR_BATCH"
         else:
             status = r.get("status", "NOT_RUN")
         accepted &= status == "PASS"
         rows.append((task, status))
+    if leaks:
+        accepted = False
+        rows.append(("evidence_scan", "LEAKS"))
     return ("ACCEPTED" if accepted else "NOT_ACCEPTED"), rows
 
 
@@ -176,14 +317,39 @@ def evaluate_diagnosis(task, report, expect_host_signal=None):
     return ("PASS" if ok else "FAIL"), result
 
 
-def cmd_env(args):
-    info = {"platform": sys.platform, "python": sys.version.split()[0],
-            "git_sha": local_commit("HEAD") or "unavailable"}
+def _git_ok(*args):
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     try:
-        zip_sha = hash_file(os.path.join(REPO, "candidate", "rc15", CANDIDATE_ZIP))
-        info["candidate_zip_sha256"] = zip_sha if zip_sha == CANDIDATE_SHA256 else "mismatch"
-    except OSError:
-        info["candidate_zip_sha256"] = "unavailable"
+        return subprocess.run(["git", "-C", REPO, *args], capture_output=True, env=env, timeout=60).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def candidate_checks():
+    """Candidate 2 identity facts for W0: its ZIP, candidate 1 untouched, build commit, package paths."""
+    c1, c2 = CANDIDATES["1"], CANDIDATES["2"]
+    out = {}
+    for key, ident in (("candidate2_zip_sha256_ok", c2), ("candidate1_zip_unchanged", c1)):
+        try:
+            out[key] = hash_file(os.path.join(REPO, "candidate", "rc15", ident["zip"])) == ident["sha256"]
+        except OSError:
+            out[key] = False
+    out["build_commit_in_history"] = _git_ok("merge-base", "--is-ancestor", c2["build_commit"], "HEAD")
+    out["package_unchanged_since_build"] = out["build_commit_in_history"] and _git_ok(
+        "diff", "--quiet", c2["build_commit"], "HEAD", "--", *PACKAGE_PATHS)
+    return out
+
+
+def cmd_env(args):
+    if ACTIVE["candidate"] != "2":
+        raise HarnessError("candidate_1_evidence_is_historical_read_only")
+    if ACTIVE["batch"] is None:
+        new_batch(args.root)  # a fresh acceptance batch; --batch <id> re-runs W0 inside an existing one
+    else:
+        current_batch(args.root)
+    info = {"platform": sys.platform, "python": sys.version.split()[0],
+            "git_sha": local_commit("HEAD") or "unavailable", "candidate": "2", "batch": ACTIVE["batch"]}
+    info.update(candidate_checks())
     for name, cmd in (("node", ["node", "--version"]), ("npm", ["npm", "--version"]),
                       ("git_branch", ["git", "-C", REPO, "branch", "--show-current"]),
                       ("git_dirty", ["git", "-C", REPO, "status", "--porcelain"])):
@@ -193,12 +359,22 @@ def cmd_env(args):
         except (OSError, subprocess.TimeoutExpired):
             info[name] = "unavailable"
     info["pinned_mcp"] = PINNED_MCP
-    status = "PASS" if (sys.platform == "win32" and not args.simulate and info["git_dirty"] is False
-                        and info["git_sha"] != "unavailable"
-                        and info["candidate_zip_sha256"] == CANDIDATE_SHA256) else "FAIL"
+    ok = (sys.platform == "win32" and not args.simulate and info["git_dirty"] is False
+          and info["git_sha"] != "unavailable"
+          and all(info[k] is True for k in ("candidate2_zip_sha256_ok", "candidate1_zip_unchanged",
+                                            "build_commit_in_history", "package_unchanged_since_build")))
+    status = "PASS" if ok else "FAIL"
     path = write_result(args.root, "W0", status, info, "environment report", args.simulate)
-    print(json.dumps({"W0": status, "file": path}))
+    print(json.dumps({"W0": status, "batch": ACTIVE["batch"], "file": path}))
     return 0 if status == "PASS" else 1
+
+
+def cmd_batch(args):
+    """Print the current batch id and directory (for PowerShell: ConvertFrom-Json)."""
+    batch = current_batch(args.root)
+    print(json.dumps({"batch": batch, "dir": os.path.join(batches_dir(args.root), batch),
+                      "candidate": "2", "zip_sha256": CANDIDATES["2"]["sha256"]}))
+    return 0
 
 
 TEST_ID_RE = re.compile(r"^(FAIL|ERROR): (\S+) \(([A-Za-z0-9_.]+)\)")
@@ -220,7 +396,7 @@ def save_log(root, task, name, text):
     """Raw output next to result.json (plain text, for the operator; not JSON evidence)."""
     path = os.path.join(task_dir(root, task), name)
     with open(path, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write(text or "")
+        handle.write(redact_paths(text, root))
     return name
 
 
@@ -232,7 +408,7 @@ def cmd_w1(args):
     ok = code == 0 and counts and counts["failures"] == 0 and counts["errors"] == 0
     if args.dist:
         dcode, dout = run([sys.executable, os.path.join(REPO, "tests", "build_dist.py"), "--out",
-                           os.path.join(args.root, "dist-%s" % today()), "--verify"], REPO)
+                           os.path.join(args.root, "c2", "dist-%s" % current_batch(args.root)), "--verify"], REPO)
         checks["dist_verify_exit"] = dcode
         checks["dist_counts"] = parse_unittest_counts(dout)
         checks["dist_failing_tests"] = failing_tests(dout)
@@ -291,8 +467,40 @@ def store_diagnosis(root, task, report, expect_host_signal=None, simulate=False,
                   readiness_polls=readiness.get("polls"),
                   first_listed_after_seconds=readiness.get("first_listed_after_seconds"),
                   page_kinds=report.get("checks", {}).get("pages", {}).get("page_kinds"))
+    if task == "W4":
+        # 4a / 4b are attempts; only w4-gate writes W4's result.json.
+        store_attempt(root, "W4", "w4-%s" % W4_PHASE[expect_host_signal], status, checks, simulate)
+        return status, checks
     write_result(root, task, status, checks, notes, simulate)
     return status, checks
+
+
+W4_PHASE = {"native_host_not_registered": "4a", "native_host_connected": "4b", None: "unknown",
+            "native_host_disconnected": "unknown"}
+
+
+def store_attempt(root, task, kind, status, result, simulate=False):
+    """One attempt record (never overwritten) for gated tasks."""
+    body = dict({"kind": kind, "status": status, "environment": environment_label(simulate),
+                 "recorded_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                 "result": result}, **identity_fields())
+    if find_evidence_leaks(body):
+        raise HarnessError("evidence_leak")
+    path = os.path.join(task_dir(root, task), "%s-%s.json" % (kind, stamp()))
+    with open(path, "x", encoding="utf-8", newline="\n") as handle:
+        json.dump(body, handle, indent=2, sort_keys=True)
+    return path
+
+
+def load_attempts(root, task, prefix):
+    """All attempts of one kind, oldest first."""
+    base = task_dir(root, task)
+    out = []
+    for name in sorted(os.listdir(base)):
+        if name.startswith(prefix + "-") and name.endswith(".json"):
+            with open(os.path.join(base, name), encoding="utf-8") as handle:
+                out.append(json.load(handle))
+    return out
 
 
 # ---- candidate 2 (P0-A) breaker checks, run inside the persistent session ------------------
@@ -358,48 +566,63 @@ def evaluate_c2(name, sw, previous):
     return ("FAIL" if reasons else "PASS"), {"check": name, "facts": f, "reasons": reasons}
 
 
-def _c2_dir(root):
-    return task_dir(root, "W4")
+MAX_ATTEMPTS = {"w4-4a": 2, "w4-4b": 2}   # task book: one recovery re-run
+MAX_C2_ATTEMPTS = 3
 
 
 def load_c2(root):
-    """Latest stored result per candidate-2 check (today's W4 directory)."""
-    out = {}
-    base = _c2_dir(root)
-    for name in sorted(os.listdir(base)) if os.path.isdir(base) else []:
-        m = re.match(r"^c2-([a-z_]+)-\d+\.json$", name)
-        if m:
-            with open(os.path.join(base, name), encoding="utf-8") as handle:
-                out[m.group(1)] = json.load(handle)
-    return out
+    """Latest stored result per candidate-2 check in this batch's W4 directory."""
+    return {name: attempts[-1] for name in C2_CHECKS
+            for attempts in [load_attempts(root, "W4", "c2-" + name)] if attempts}
 
 
 def store_c2(root, name, status, checks, simulate=False):
-    body = {"check": name, "status": status, "environment": environment_label(simulate),
-            "recorded_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(), "result": checks}
-    if find_evidence_leaks(body):
-        raise HarnessError("evidence_leak")
-    path = os.path.join(_c2_dir(root), "c2-%s-%s.json" % (name, datetime.datetime.now().strftime("%H%M%S%f")))
-    with open(path, "w", encoding="utf-8", newline="\n") as handle:
-        json.dump(body, handle, indent=2, sort_keys=True)
-    return path
+    return store_attempt(root, "W4", "c2-" + name, status, dict(checks), simulate)
+
+
+def evaluate_w4_gate(attempts, identity):
+    """Pure. ``attempts``: kind -> list of attempt bodies (oldest first). W4 passes only when the
+    latest 4a and 4b passed (their criteria include the reconnect bound), every c2 check's latest
+    attempt passed, attempt limits hold, and everything is Windows evidence of this one batch."""
+    problems, history = [], {}
+    kinds = [("w4-4a", MAX_ATTEMPTS["w4-4a"]), ("w4-4b", MAX_ATTEMPTS["w4-4b"])] + \
+        [("c2-" + c, MAX_C2_ATTEMPTS) for c in C2_CHECKS]
+    for kind, limit in kinds:
+        runs = attempts.get(kind) or []
+        history[kind] = [r.get("status") for r in runs]
+        if not runs:
+            problems.append("missing:" + kind)
+            continue
+        if len(runs) > limit:
+            problems.append("too_many_attempts:" + kind)
+        if runs[-1].get("status") != "PASS":
+            problems.append("not_passed:" + kind)
+        for r in runs:
+            if r.get("environment") != "windows_real_chrome":
+                problems.append("not_windows:" + kind)
+                break
+            if any(r.get(k) != v for k, v in identity.items()):
+                problems.append("other_candidate_or_batch:" + kind)
+                break
+    b4 = (attempts.get("w4-4b") or [{}])[-1].get("result", {})
+    if attempts.get("w4-4b") and b4.get("host_signal") != "native_host_connected":
+        problems.append("4b_not_connected")
+    return ("PASS" if not problems else "FAIL"), {"problems": problems, "history": history}
 
 
 def cmd_w4_gate(args):
-    """W4 PASS only when every candidate-2 breaker check passed on Windows today."""
-    stored = load_c2(args.root)
-    missing = [c for c in C2_CHECKS if c not in stored]
-    failed = [c for c in C2_CHECKS if c in stored and stored[c]["status"] != "PASS"]
-    wrong_env = [c for c in C2_CHECKS if c in stored and stored[c]["environment"] != "windows_real_chrome"]
-    ok = not (missing or failed or wrong_env)
-    checks = {"missing": missing, "failed": failed, "not_windows": wrong_env, "checks": list(C2_CHECKS)}
-    write_result(args.root, "W4", "PASS" if ok else "FAIL", checks, "candidate 2 breaker gate", args.simulate)
-    print(json.dumps({"W4": "PASS" if ok else "FAIL", "checks": checks}))
-    return 0 if ok else 1
+    """W4 PASS only from 4a + 4b + all five c2 checks of this batch on Windows."""
+    attempts = {"w4-4a": load_attempts(args.root, "W4", "w4-4a"), "w4-4b": load_attempts(args.root, "W4", "w4-4b")}
+    for c in C2_CHECKS:
+        attempts["c2-" + c] = load_attempts(args.root, "W4", "c2-" + c)
+    status, checks = evaluate_w4_gate(attempts, identity_fields())
+    write_result(args.root, "W4", status, checks, "candidate 2 W4 gate", args.simulate)
+    print(json.dumps({"W4": status, "checks": checks}))
+    return 0 if status == "PASS" else 1
 
 
 # ---- persistent session: ONE MCP server, ONE MCP-launched Chrome, many observations -------
-SESSION_MAX_MINUTES = 300          # W12 + W14 run 2 h side by side; hard upper bound
+SESSION_MAX_MINUTES = 480          # S2 serves W5-W14 incl. W12 + W14 (2 h side by side); hard upper bound
 W3_MAX_ATTEMPTS = 3
 WAKE_HINT = ("worker not listed. In THIS test window open chrome://extensions, press the reload "
              "icon on 'Agent Relay Browser Adapter' (fires onInstalled, which starts the worker), "
@@ -704,6 +927,15 @@ def check_extension_identity(ext_dir, zip_path=None):
 
 
 def cmd_ident(args):
+    ident = CANDIDATES[ACTIVE["candidate"]]
+    try:
+        zip_ok = hash_file(args.zip) == ident["sha256"]
+    except OSError:
+        zip_ok = False
+    if not zip_ok:
+        raise HarnessError("zip_is_not_candidate_%s" % ACTIVE["candidate"])
+    if args.host_name != ident["host_name"]:
+        raise HarnessError("host_name_is_not_candidate_%s" % ACTIVE["candidate"])
     result = check_installed_identity(args.install_dir, args.zip, args.host_name)
     ext_problems = check_extension_identity(os.path.join(args.install_dir, "transport", "extension"))
     if getattr(args, "ext_dir", None):
@@ -977,45 +1209,94 @@ def cmd_w14_score(args):
     return 0 if result["status"] == "PASS" else 1
 
 
+GATED_TASKS = {"W0": "env", "W1": "w1", "W4": "w4-gate", "W7": "leakscan"}
+
+
 def cmd_record(args):
+    if args.task in GATED_TASKS and args.status == "PASS":
+        raise HarnessError("pass_for_%s_only_via_%s" % (args.task, GATED_TASKS[args.task]))
     path = write_result(args.root, args.task, args.status, {"operator_recorded": True},
                         args.note, args.simulate)
     print(json.dumps({args.task: args.status, "file": path}))
     return 0
 
 
-def cmd_leakscan(args):
-    base = os.path.join(args.root, "evidence", args.date or today())
+TEXT_SUFFIXES = (".txt", ".log", ".md", ".csv")
+
+
+def scan_evidence(root, date=None):
+    """Every file of the batch: JSON (keys and values, incl. .jsonl lines) and text logs."""
+    base = evidence_base(root, date)
     bad = []
     for dirpath, _dirs, names in os.walk(base):
-        for name in names:
+        for name in sorted(names):
+            path = os.path.join(dirpath, name)
+            rel = os.path.relpath(path, base).replace("\\", "/")
+            try:
+                with open(path, "r", encoding="utf-8") as handle:
+                    text = handle.read()
+            except (OSError, UnicodeError):
+                bad.append((rel, "unreadable"))
+                continue
             if name.endswith(".json"):
-                path = os.path.join(dirpath, name)
                 try:
-                    with open(path, "r", encoding="utf-8") as handle:
-                        data = json.load(handle)
-                except (OSError, ValueError):
-                    bad.append(("evidence JSON", "unreadable"))
+                    docs = [json.loads(text)]
+                except ValueError:
+                    bad.append((rel, "unreadable"))
                     continue
-                w0_result = os.path.relpath(path, base) == os.path.join("W0", "result.json")
-                leaks = find_evidence_leaks(data, w0_result=w0_result)
-                bad.extend(("evidence JSON", kind) for _, kind in leaks)
+            elif name.endswith(".jsonl"):
+                try:
+                    docs = [json.loads(line) for line in text.splitlines() if line.strip()]
+                except ValueError:
+                    bad.append((rel, "unreadable"))
+                    continue
+            elif name.endswith(TEXT_SUFFIXES) or name == "CURRENT":
+                bad.extend((rel, kind) for kind in find_text_leaks(text))
+                continue
+            else:
+                bad.append((rel, "unexpected_file_type"))
+                continue
+            w0 = rel.startswith("W0/")
+            for doc in docs:
+                bad.extend((rel, kind) for _, kind in find_evidence_leaks(doc, w0_result=w0))
+    return bad
+
+
+def cmd_leakscan(args):
+    """W7: full scan of the batch (all JSON, JSONL and text logs). Run it LAST, after W12/W14."""
+    bad = scan_evidence(args.root, args.date)
     print(json.dumps({"leaks": bad}))
+    if ACTIVE["candidate"] == "2" and (args.simulate or sys.platform == "win32"):
+        # W7 is recorded from the scan itself (never typed in); off Windows nothing is recorded.
+        write_result(args.root, "W7", "FAIL" if bad else "PASS",
+                     {"files_with_findings": len({f for f, _ in bad}), "finding_kinds": sorted({k for _, k in bad})},
+                     "full evidence scan", args.simulate)
     return 1 if bad else 0
 
 
 def cmd_verdict(args):
-    overall, rows = verdict(load_results(args.root, args.date))
-    print(json.dumps({"overall": overall, "tasks": dict(rows)}, indent=2))
+    """Re-scans the whole batch, then requires W0 and W1-W14 PASS with this candidate identity."""
+    leaks = scan_evidence(args.root, args.date)
+    identity = identity_fields() if ACTIVE["candidate"] == "2" else None
+    overall, rows = verdict(load_results(args.root, args.date), identity, leaks)
+    print(json.dumps({"overall": overall, "candidate": ACTIVE["candidate"], "batch": ACTIVE.get("batch"),
+                      "tasks": dict(rows), "leaks": leaks[:20]}, indent=2))
     return 0 if overall == "ACCEPTED" else 1
+
+
+SECOND_BROWSER_COMMANDS = ("diagnose", "soak", "w6-run")
 
 
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", required=True)
     parser.add_argument("--simulate", action="store_true", help="unit tests only; labels results 'simulated'")
+    parser.add_argument("--candidate", choices=sorted(CANDIDATES), default="2",
+                        help="2 = current acceptance (default); 1 = read historical candidate-1 evidence only")
+    parser.add_argument("--batch", default=None, help="candidate-2 batch id (default: evidence/c2/CURRENT)")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("env").set_defaults(fn=cmd_env)
+    sub.add_parser("env", help="W0; starts a new candidate-2 batch unless --batch is given").set_defaults(fn=cmd_env)
+    sub.add_parser("batch", help="print the current batch id and directory").set_defaults(fn=cmd_batch)
     p = sub.add_parser("w1")
     p.add_argument("--dist", action="store_true")
     p.set_defaults(fn=cmd_w1)
@@ -1101,6 +1382,11 @@ def build_parser():
 def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
+        set_context(args.candidate, args.batch)
+        if args.candidate == "2" and args.cmd in SECOND_BROWSER_COMMANDS and not args.simulate:
+            # Each of these launches its own Chrome on the dedicated profile: profile_in_use, or it
+            # closes the relay browser when it exits. Candidate 2 uses the persistent `session`.
+            raise HarnessError("use_session_for_candidate_2:%s" % args.cmd)
         return args.fn(args)
     except HarnessError as error:
         print(json.dumps({"refused": str(error)}))

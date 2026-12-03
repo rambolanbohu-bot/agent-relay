@@ -48,9 +48,11 @@ GitHub Actions 的 Linux 与 Windows 作业全部成功,其中包括:Windows 上
 - Candidate 2 安装到 `$Cand = $Root\cand2-install`,Native Host 连接名 `com.agentrelay.host.rc15b`,扩展目录 `$Root\cand2-ext`。**不覆盖** RC14(`com.agentrelay.host`)和 Candidate 1(`com.agentrelay.host.rc15`,`$Root\cand-install`)。
 - 两个候选的扩展 ID 相同(`jeelmedmciafjnfdpnjgbgipplcddhka`),同一个 Chrome 配置里同时只能加载其中一个。开始前,在 `$Root\profile` 的 `chrome://extensions` 中移除 Candidate 1 的已解压扩展(`$Root\cand-ext`),再加载 `$Root\cand2-ext`。
 - 只发预设非敏感消息,格式 `RC15-ACCEPT-<任务>-<8位hex>`。证据里不得出现聊天文本、URL 路径、标题、Cookie、令牌、截图、HAR。
-- PIN 只存在 `$Root\pin2.txt`(不提交、不上传、不写进报告)。
+- Candidate 2 的工作文件(会话控制文件 `s1.txt`/`s2.txt`、安装 PIN `pin.txt`、W13 测试 PIN、W1 单项复现输出)一律放在 `$Root\c2\`;PIN 只存在 `$Root\c2\pin.txt`(不提交、不上传、不写进报告,不覆盖 Candidate 1 的 `$Root\pin.txt`)。
+- 证据只写在本次验收批次 `$Batch`(`$Root\evidence\c2\c2-<UTC 时间>\`,由 W0 创建;见正文 W0)。Candidate 1 的 `$Root\evidence\<日期>\` 保持只读。
 - 不运行 `executor-*` 或任何 Kiro/GitHub 任务。正式执行器默认禁用,`poc_verified=false`。
 - **接力测试只能跑在 `$Cand` 上**。每个接力类任务前先通过 `ident`。
+- W3–W14 的诊断全部在持久会话里进行:S1(W3、W4a、C2-1 至 C2-4),S2(W4b 起直到 W14,`--max-minutes 480`)。不要另开 `diagnose`、`w6-run`、`soak`:它们会启动第二个 Chrome,Candidate 2 的 harness 也会拒绝执行。
 - MCP 诊断证据永远是 `authority:"none"`。
 - 不使用无限等待:所有长命令都有超时;单项超过预期 2 倍时间 → 记 `FAIL`,继续后面不依赖它的任务。
 
@@ -75,21 +77,21 @@ py -3 windows_e2e_test\make_test_extension.py --source "$Src\transport\extension
 
 | 序 | 任务 | 说明 | 依赖 | 预期耗时 |
 |---|---|---|---|---|
-| 1 | 环境准备 | 第 4 节全部命令;`w_harness.py env`(W0) | — | 15 分钟 |
-| 2 | W13 控制台代码页 | 安装前做,不写注册表 | W0 | 5 分钟 |
+| 1 | 环境准备 + W0 | 第 4 节命令;解压候选包到 `$Src`(第 2 节,**不安装**);`env` 新建批次,取得 `$Batch` | — | 15 分钟 |
+| 2 | W13 控制台代码页 | 只用 `$Src`,安装之前做,不写注册表 | W0 | 5 分钟 |
 | 3 | W1 核心套件 | 源码与干净发行目录 | W0 | 15 分钟 |
-| 4 | W2 MCP 启动、清理 | 探针与诊断 | W0 | 5 分钟 |
+| 4 | W2 MCP 启动、清理 | 探针与诊断(隔离临时配置,在任何会话之前) | W0 | 5 分钟 |
 | 5 | W3 扩展与 Service Worker | 持久会话 S1,用 `$Ext` | W2 | 10 分钟 |
-| 6 | W4 Native Host 与熔断 | 4a、C2-1 至 C2-4(S1,未注册)→ 安装 → 4b、C2-5(S2)→ `w4-gate`;**之后立即做 `ident`** | W3 | 25 分钟 |
+| 6 | W4 Native Host 与熔断 | S1:4a、C2-1 至 C2-4 → 安装 → S2:4b、C2-5 → `w4-gate`;**之后立即做 `ident`** | W3 | 25 分钟 |
 | 7 | W5 页面输入框识别 | S2,两站点登录后 | W4 | 10 分钟 |
 | 8 | W10 发行隔离 | 版本 1.0.3,权限三项 | W0 | 5 分钟 |
 | 9 | W6 回复生成/完成信号 | S2 中 `w6` | W5 | 15 分钟 |
 | 10 | W11 双向接力 6/6 | 三轮真实接力;无重复发送 | W5、W6 | 30 分钟 |
-| 11 | W8 故障注入(含 Native Host 断开) | 逐步操作 | W11 | 35 分钟 |
-| 12 | W9 MCP 故障不影响中继 | 三轮中途杀 MCP | W11 | 20 分钟 |
-| 13 | W7 脱敏检查 | 在所有证据产生后 | 前面各项 | 10 分钟 |
-| 14 | W12 两小时诊断 **+** W14 两小时真实自动协作 | 同时开始,在同一个 S2 浏览器里,分别判定 | W4、W5、W11 | 约 2 小时 20 分钟 |
-| 15 | 汇总与报告 | `w_harness.py verdict` | — | 10 分钟 |
+| 11 | W8 故障注入(含 Native Host 断开) | S2 中 `w5` 存证,逐步操作 | W11 | 35 分钟 |
+| 12 | W9 MCP 故障不影响中继 | **记 `BLOCKED`**(设计限制,见正文 W9);不要结束 `node.exe` | — | 1 分钟 |
+| 13 | W12 两小时诊断 **+** W14 两小时真实自动协作 | 同时开始,在同一个 S2 浏览器里,分别判定 | W4、W5、W11 | 约 2 小时 20 分钟 |
+| 14 | W7 最终脱敏 | W12、W14 全部结束后,扫描整个批次 | 前面各项 | 10 分钟 |
+| 15 | 汇总与报告 | `leakscan`(W7)→ `verdict`(再扫一次,核对候选与批次) | — | 10 分钟 |
 
 ## 4. 环境准备命令
 
@@ -104,11 +106,15 @@ MCP 安装(可复用 Candidate 1 已安装的、完整性一致的 1.15.0)、专
 
 ## 5. 证据保存与失败恢复
 
-- 证据目录:`$Root\evidence\<YYYYMMDD>\W<n>\`;W4 另有 `c2-*.json`;W1 另有 `w1-core-output.txt`、`w1-dist-output.txt`。
+- 证据目录:`$Batch\W<n>\`(`$Batch` 来自 W0)。每次尝试都另存一份 `attempt-<UTC>.json`,`result.json` 只是最新一次,历史不会被覆盖。W4 另有 `w4-4a-*.json`、`w4-4b-*.json`、`c2-*.json`,W4 的 `result.json` 只由 `w4-gate` 写入;W1 另有已脱敏的 `w1-core-output.txt`、`w1-dist-output.txt`。
 - 手工结论:`w_harness.py --root $Root record --task Wn --status PASS|FAIL|BLOCKED --note "<80 字符内,不含聊天内容>"`。
 - 任何一项失败:**原样记录失败现象与退出码,不要修改代码或测试,不要重试到通过**;只允许按该任务的"恢复"栏清理后重跑**一次**(W4 的 `c2` 检查按其说明最多 3 次),每次结果都写进 note。
 - 出现 `UNCERTAIN`:停止该任务,不重发同一 nonce,按 RC14 对账流程处理。
-- 全部结束后:`py -3 "$Cand\uninstall.py" --dest $Cand`;移除 `$Ext`;`$Root\evidence` 保留给用户。
+- 全部结束后**只清理本次测试创建的资源**:
+  1. 在 S2 输入 `quit`,再用 W2 的 `Test-Owned` 确认计数为 0(有残留只按该函数结束,不按启动时间批量结束 Chrome);
+  2. `py -3 "$Cand\uninstall.py" --dest $Cand`(只删除 Candidate 2 的目录和注册表项);
+  3. 在 `$Root\profile` 的 `chrome://extensions` 中移除 `$Root\cand2-ext`,再删除 `$Ext`、`$Src` 与 `$Root\c2\` 下的 PIN 文件;
+  4. **保留**:`$Root\profile`(经用户授权复用,内含测试账号登录)、`$Root\evidence\`(含 Candidate 1 与本次批次)、Candidate 1 的安装与 `$Root\repo`。要删除专用配置,必须由用户另行明确要求。
 
 ## 6. 最终报告模板
 
@@ -117,6 +123,7 @@ MCP 安装(可复用 Candidate 1 已安装的、完整性一致的 1.15.0)、专
 Candidate 2 ZIP SHA-256(实测):
 Candidate 1 ZIP SHA-256(实测,必须未变):
 W0 环境:Windows 版本 / Python / Node / Chrome / Git 版本:
+验收批次(`batch` 命令输出):
 W1…W14:状态 + result.json 路径 + 一句话原因(FAIL/BLOCKED 必填)
 W4 c2 检查:breaker_open / still_quiet / breaker_kept / breaker_reset / link_confirmed 各自结果
 无重复发送(W8、W11、W14 的 file_log verify):
@@ -125,7 +132,7 @@ W4 c2 检查:breaker_open / still_quiet / breaker_kept / breaker_reset / link_co
 残留进程检查结果:
 总判定(w_harness.py verdict 的输出原文):ACCEPTED / NOT_ACCEPTED
 ```
-只能写 `ACCEPTED`(W1–W14 全部 PASS)或 `NOT_ACCEPTED`。
+只能写 `ACCEPTED`(W0 与 W1–W14 全部 PASS、全部属于同一批次与 Candidate 2、最终扫描无命中)或 `NOT_ACCEPTED`。W9 目前是 `BLOCKED`,所以在 W9 的设计问题解决之前,结果必然是 `NOT_ACCEPTED`。
 
 ---
 
