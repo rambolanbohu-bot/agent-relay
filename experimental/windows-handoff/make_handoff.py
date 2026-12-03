@@ -4,14 +4,16 @@
                                        from candidate/rc15/BUILD-INFO.json
     candidate 2 (historical, frozen):  HANDOFF-HEADER-2.md.tmpl + TASKBOOK-2.md -> CODEX-HANDOFF-2.md
                                        from candidate/rc15/BUILD-INFO-2.json
-    candidate 3 (current):             HANDOFF-HEADER-3.md.tmpl + TASKBOOK.md -> CODEX-HANDOFF-3.md
+    candidate 3 (historical, frozen):  HANDOFF-HEADER-3.md.tmpl + TASKBOOK-3.md -> CODEX-HANDOFF-3.md
                                        from candidate/rc15/BUILD-INFO-3.json
+    candidate 4 (current):             HANDOFF-HEADER-4.md.tmpl + TASKBOOK.md -> CODEX-HANDOFF-4.md
+                                       from candidate/rc15/BUILD-INFO-4.json
 
-    python make_handoff.py [--candidate 1|2|3]         # default 1
-    python make_handoff.py --candidate 3 --check       # exit 1 if out of date
+    python make_handoff.py [--candidate 1|2|3|4]       # default 1
+    python make_handoff.py --candidate 4 --check       # exit 1 if out of date
 
 TASKBOOK-1.md is the task book Codex used for candidate 1 (commit d53bda3); TASKBOOK-2.md the one for
-candidate 2 (commit 52b1e35). The handoffs regenerated from them are byte-identical to those commits'.
+candidate 2 (commit 52b1e35), TASKBOOK-3.md the one for candidate 3 (commit f0d924b). The handoffs regenerated from them are byte-identical to those commits'.
 """
 import argparse
 import json
@@ -26,7 +28,9 @@ CANDIDATES = {
     "2": {"info": os.path.join(REPO, "candidate", "rc15", "BUILD-INFO-2.json"),
           "header": "HANDOFF-HEADER-2.md.tmpl", "taskbook": "TASKBOOK-2.md", "out": "CODEX-HANDOFF-2.md"},
     "3": {"info": os.path.join(REPO, "candidate", "rc15", "BUILD-INFO-3.json"),
-          "header": "HANDOFF-HEADER-3.md.tmpl", "taskbook": "TASKBOOK.md", "out": "CODEX-HANDOFF-3.md"},
+          "header": "HANDOFF-HEADER-3.md.tmpl", "taskbook": "TASKBOOK-3.md", "out": "CODEX-HANDOFF-3.md"},
+    "4": {"info": os.path.join(REPO, "candidate", "rc15", "BUILD-INFO-4.json"),
+          "header": "HANDOFF-HEADER-4.md.tmpl", "taskbook": "TASKBOOK.md", "out": "CODEX-HANDOFF-4.md"},
 }
 BUILD_INFO = CANDIDATES["1"]["info"]
 OUT = os.path.join(HERE, CANDIDATES["1"]["out"])

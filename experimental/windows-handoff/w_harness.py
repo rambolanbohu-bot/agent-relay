@@ -25,7 +25,13 @@ sys.path.insert(0, os.path.join(REPO, "tests"))
 
 from devtools_redact import find_leaks  # noqa: E402
 
-TASKS = tuple("W%d" % n for n in range(1, 15))
+TASKS = tuple("W%d" % n for n in range(1, 16))   # W15 (customer-mode authorization) from candidate 4
+
+
+def tasks_for(candidate):
+    """The tasks a candidate's verdict requires: W15 exists from candidate 4 on, so earlier
+    candidates' verdicts are computed exactly as before."""
+    return TASKS if candidate not in ("1", "2", "3") else TASKS[:14]
 STATUSES = ("PASS", "FAIL", "NOT_RUN", "BLOCKED")
 ACCEPTANCE_BASELINE = "6fb9e7ba1b09872da9ae677d38f2a00aa933099a"
 # Published candidate identities. Pinned here, never read from editable files.
@@ -39,9 +45,12 @@ CANDIDATES = {
     "3": {"zip": "rc15-candidate-3-2ae459d.zip",
           "sha256": "3784b11b84f05dc7443caf371ed3c754357ad05c4ab1947bff5064eca511b915",
           "build_commit": "2ae459dd64e0eb122ca5931075e8de10877a7522", "host_name": "com.agentrelay.host.rc15c"},
+    "4": {"zip": "rc15-candidate-4-99a5e10.zip",
+          "sha256": "63c4445586f9ad961e831df28b2c643dc6079e30f1c55567c4ec000ee3c5dbfb",
+          "build_commit": "99a5e10a6d8a26950b06b4cd63ec331f3d883c06", "host_name": "com.agentrelay.host.rc15d"},
 }
-CURRENT_CANDIDATE = "3"            # the only candidate this harness writes evidence for
-BATCHED = ("2", "3")               # candidates whose evidence lives in acceptance batches
+CURRENT_CANDIDATE = "4"            # the only candidate this harness writes evidence for
+BATCHED = ("2", "3", "4")          # candidates whose evidence lives in acceptance batches
 CANDIDATE_ZIP = CANDIDATES["1"]["zip"]          # candidate 1 (historical) names kept for older callers
 CANDIDATE_SHA256 = CANDIDATES["1"]["sha256"]
 # Paths whose content is the package; must be unchanged since the candidate's build commit.
@@ -330,11 +339,14 @@ def load_results(root, date=None):
     return out
 
 
-def verdict(results, identity=None, leaks=()):
-    """ACCEPTED only when W0 and every W1-W14 is a PASS recorded on Windows, every result
-    carries the expected candidate identity (and batch), and the evidence scan is clean."""
+def verdict(results, identity=None, leaks=(), tasks=None):
+    """ACCEPTED only when W0 and every required task (W1-W15 for candidate 4, W1-W14 before)
+    is a PASS recorded on Windows, every result carries the expected candidate identity (and
+    batch), and the evidence scan is clean."""
     rows, accepted = [], True
-    for task in ("W0",) + TASKS:
+    if tasks is None:
+        tasks = tasks_for(identity.get("candidate") if identity else ACTIVE["candidate"])
+    for task in ("W0",) + tuple(tasks):
         r = results.get(task)
         if r is None:
             status = "NOT_RUN"
@@ -1007,7 +1019,9 @@ def check_installed_identity(install_dir, zip_path, host_name="com.agentrelay.ho
 
 
 # Extension identity for candidates 2 and 3 (P0-A: bounded reconnects need chrome.storage.session).
-EXPECTED_EXTENSION_VERSION = "1.0.3"
+# Extension version per candidate (candidate 4: user authorization popup, 1.0.4).
+EXTENSION_VERSION_BY_CANDIDATE = {"2": "1.0.3", "3": "1.0.3", "4": "1.0.4"}
+EXPECTED_EXTENSION_VERSION = EXTENSION_VERSION_BY_CANDIDATE[CURRENT_CANDIDATE]
 EXPECTED_EXTENSION_PERMISSIONS = ("nativeMessaging", "storage", "tabs")
 EXPECTED_HOST_PERMISSIONS = ("https://chatgpt.com/*", "https://muse.ai/*")
 
@@ -1024,7 +1038,7 @@ def check_extension_identity(ext_dir, zip_path=None):
         manifest = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError):
         return ["extension_manifest_unreadable"]
-    if manifest.get("version") != EXPECTED_EXTENSION_VERSION:
+    if manifest.get("version") != EXTENSION_VERSION_BY_CANDIDATE.get(ACTIVE["candidate"], EXPECTED_EXTENSION_VERSION):
         problems.append("extension_version_is_%s" % str(manifest.get("version"))[:20])
     if tuple(sorted(manifest.get("permissions") or [])) != EXPECTED_EXTENSION_PERMISSIONS:
         problems.append("extension_permissions_differ")
@@ -1058,7 +1072,7 @@ def cmd_ident(args):
         os.path.normcase(os.path.abspath(args.install_dir)) != os.path.normcase(
             os.path.abspath(os.path.join(os.path.expanduser("~"), "agent-relay-skill")))),
         extension_identity_problems=ext_problems,
-        extension_expected={"version": EXPECTED_EXTENSION_VERSION,
+        extension_expected={"version": EXTENSION_VERSION_BY_CANDIDATE.get(ACTIVE["candidate"]),
                             "permissions": list(EXPECTED_EXTENSION_PERMISSIONS)})
     ok = result["ok"] and checks["install_dir_not_rc14"] and not ext_problems
     label = environment_label(args.simulate)
@@ -1650,7 +1664,7 @@ def cmd_leakscan(args):
 
 
 def cmd_verdict(args):
-    """Re-scans the whole batch, then requires W0 and W1-W14 PASS with this candidate identity."""
+    """Re-scans the whole batch, then requires W0 and every required task PASS with this candidate identity."""
     leaks = scan_evidence(args.root, args.date)
     identity = identity_fields() if ACTIVE["candidate"] in BATCHED else None
     overall, rows = verdict(load_results(args.root, args.date), identity, leaks)
@@ -1667,8 +1681,8 @@ def build_parser():
     parser.add_argument("--root", required=True)
     parser.add_argument("--simulate", action="store_true", help="unit tests only; labels results 'simulated'")
     parser.add_argument("--candidate", choices=sorted(CANDIDATES), default=CURRENT_CANDIDATE,
-                        help="3 = current acceptance (default); 1 and 2 = read their historical evidence only")
-    parser.add_argument("--batch", default=None, help="batch id, e.g. c3-<UTC> (default: evidence/c<N>/CURRENT)")
+                        help="4 = current acceptance (default); 1, 2 and 3 = read their historical evidence only")
+    parser.add_argument("--batch", default=None, help="batch id, e.g. c4-<UTC> (default: evidence/c<N>/CURRENT)")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("env", help="W0; starts a new candidate-2 batch unless --batch is given").set_defaults(fn=cmd_env)
     sub.add_parser("batch", help="print the current batch id and directory").set_defaults(fn=cmd_batch)
@@ -1744,8 +1758,8 @@ def build_parser():
     p.add_argument("--install-dir", required=True)
     p.add_argument("--zip", required=True)
     p.add_argument("--host-name", default=None,
-                   help="connection name; default: the candidate's own (3: com.agentrelay.host.rc15c, "
-                        "2: .rc15b, 1: .rc15)")
+                   help="connection name; default: the candidate's own (4: com.agentrelay.host.rc15d, "
+                        "3: .rc15c, 2: .rc15b, 1: .rc15)")
     p.add_argument("--ext-dir", default=None, help="the extension directory Chrome loads ($Ext)")
     p.set_defaults(fn=cmd_ident)
     p = sub.add_parser("w6-run")

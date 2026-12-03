@@ -24,3 +24,11 @@
 - `DIFF-2-TO-3.txt`: 5 changed files, nothing added or removed: `install.py`, `uninstall.py` (help text only), `tests/test_console_encoding.py`, `tests/test_health_read_only.py`, `tests/test_executor_supervision.py`. Extension 1.0.3 and the Native Host are byte-identical to candidate 2.
 - `BUILD-INFO-3.json`: build commit and tree, fixes, test and CI results, extension identity, connection name `com.agentrelay.host.rc15c`.
 - Still HOLD: not a release, not Windows-accepted. Executors disabled, `poc_verified=false`. Acceptance task book: `experimental/windows-handoff/CODEX-HANDOFF-3.md`.
+
+## Candidate 4 (supersedes candidate 3 for acceptance; candidates 1-3 are kept unchanged)
+
+- `rc15-candidate-4-99a5e10.zip`: built twice from the fixed commit `99a5e10a6d8a26950b06b4cd63ec331f3d883c06` (branch `kiro/rc15-candidate-4`); both builds were byte-identical.
+- `rc15-candidate-4-99a5e10.zip.sha256`: `63c4445586f9ad961e831df28b2c643dc6079e30f1c55567c4ec000ee3c5dbfb`.
+- `MANIFEST-4.json` (copy of the ZIP's), `FILE-LIST-4.txt`, `DIFF-3-TO-4.txt` (8 added, 24 changed, 0 removed), `BUILD-INFO-4.json`.
+- P0-A and P0-B fixed: explicit user authorization from the extension popup, dormant content script, chat-level grants, verified data boundaries. Extension 1.0.4, same id, no new permission; Native Host exe unchanged. Connection name `com.agentrelay.host.rc15d`.
+- Still HOLD: not a release, not Windows-accepted. Executors disabled, `poc_verified=false`. Acceptance task book: `experimental/windows-handoff/CODEX-HANDOFF-4.md`.

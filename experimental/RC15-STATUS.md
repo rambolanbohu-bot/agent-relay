@@ -221,3 +221,11 @@ Codex 报告 W3 FAIL(`not_listed`)。查明两个 Agent Relay 自身缺陷:诊�
 - 稳定性:`experimental/repeat_tests.py` 在 CI 两个平台上并行重复运行三个模块,另以 Candidate 2 原测试作阳性对照(必须检出连接重置)。
 - 同类潜在问题(未在本轮范围内,未改):`tests/test_executor_security.py::ResourceTests::test_monitor_recovers_once_stuck_calls_finish` 最后一次轮询期望成功但预算 0.05 秒;`tests/test_adapter_nonce.py` 的模拟扩展同样把空闲超时当 EOF。CI 中尚未观察到失败。
 
+
+## 13. Candidate 4(分支 `kiro/rc15-candidate-4`,HOLD)
+
+- 起因:Candidate 3 Windows 真机 Gate A 核心客户模式 FAIL(Codex 在真实客户浏览器安装、发送之前发现,并正确停止):P0-A 自动绑定(唯一标签页、Host `tab_id`、内容脚本消息都能建立绑定);P0-B 页面加载即观察并转交未授权聊天正文。Candidate 3 的结论与证据不改。
+- 修复(构建提交 `99a5e10`):只有用户在扩展弹窗授权的聊天才可读写;授权绑定标签页、顶层框架、documentId、聊天身份、代际、协作会话、有效期;内容脚本默认休眠、只读本次事务的新回复;后台、Native Host、编排器三层边界。设计:`docs/AUTHORIZATION-MODEL.md`;用户指南:`docs/USER-GUIDE-zh.md`、`USER-GUIDE-en.md`。
+- ZIP `rc15-candidate-4-99a5e10.zip`,SHA-256 `63c44455…dbfb`,两次构建一致;构建目录核心测试 450 项 0 失败。扩展 1.0.4,权限不变,exe 不变。
+- 测试稳定性(只改测试):`test_executor_security`(并发测试的写线程失败时会让读线程无限循环,导致 Windows 上 61/150 与 600 秒挂起;成功路径轮询与 0.05 秒竞争)、`test_adapter_nonce`(模拟扩展把空闲超时当 EOF)。即 Candidate 3 报告里登记的两项同类潜在问题。
+- 验收工具:当前候选 4(连接名 `.rc15d`,批次 `evidence\c4\c4-<UTC>`),新增 W15 客户模式授权与隐私;Candidate 1–3 证据只读;`TASKBOOK-3.md` 冻结。交接:`CODEX-HANDOFF-4.md`。
