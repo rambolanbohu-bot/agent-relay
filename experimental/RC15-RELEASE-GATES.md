@@ -21,7 +21,9 @@
 | G12 | 长时间无人值守 ≥2 小时(W12) | NOT_RUN | 云端 soak 只有秒级,不算 |
 | G12b | 两小时真实持续接力(W14,与 W12 分别判定) | NOT_RUN | 需要 Windows 真机;`w14-score` 要求 ≥2h、≥20 轮、成功率≥95%、重复与重发为 0 |
 | G13 | Windows 控制台代码页实测(W13) | NOT_RUN(CI 已在 Windows 运行器上通过 cp1252 回归测试) | 真机 cp437/cp1252 待测 |
-| G14 | Kiro Web 真实 PoC(11 项检查,正式) | **未通过(部分真实结果,见下)** | 有限连通性 PoC 已在一次性私有仓库做:API 标签触发(创建时/事后)、启动识别、分支与 PR 关联、结果回传**有效**;`/kiro` API 评论**未触发**;分支保护 **BLOCKED**(免费套餐);适配器审批提交、P5 闭环、人工标签、credits 均 NOT_RUN。详见 `kiro-poc/RESULTS-limited-connectivity.md`。**有限 PoC 通过 ≠ 正式接入通过**,不生成 PoC 证据文件 |
+| G14 | Kiro Web 正式 PoC | **未通过;有限连通性 PoC 已完成并保留证据** | 规范与能力清单:`docs/KIRO-WEB-INTEGRATION-SPEC.md`。**首选触发=GitHub Issue + `kiro` 标签(R)**;`/kiro` API 评论未验证、不作默认。仍缺:经审批链的适配器 PoC(任务书 `kiro-poc/PHASE2-APPROVAL-POC.md`,等所有者 PIN)、人工标签、credits。**分支保护永久 BLOCKED**(免费套餐,不重复尝试)。`poc_verified=false`,执行器默认禁用 |
+| G14b | 执行器已知缺陷:预检失败被记成 UNCERTAIN 且无法释放名额(规范 5.1,已复现,`expectedFailure` 测试已加) | **OPEN,冻结中未修** | 需所有者/Codex 决定;不影响 Windows 验收 |
+| G14c | 候选 2 构建方案(`experimental/CANDIDATE-2-BUILD-PLAN.md`) | 方案已写,**未构建** | 触发条件 A–E |
 | G15 | 执行器接入生产使用 | **关闭** | 必须 G14 通过且证据哈希写入配置;默认禁用 |
 | G16 | harness 原件(`rc14v5_b4_harness.js`、`rc14v6_stop_harness.js`)与清单一致 | **BLOCKED** | 缺原始发行 ZIP;见 RC15-STATUS 第 1 节 |
 | G17 | 冻结 RC14 ZIP(`81f3505b…`)可复现 | 不可复现 | ZIP 不在仓库;当前构建是新候选 |

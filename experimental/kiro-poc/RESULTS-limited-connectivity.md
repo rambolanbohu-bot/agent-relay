@@ -47,3 +47,12 @@
 ## 对"正式接入"的结论
 
 有限连通性 PoC **部分通过**:标签触发、启动识别、分支与 PR 关联、结果回传(只改一个文件、内容正确)在真实 Kiro Web 上成立。**这不等于正式接入通过**:分支保护 BLOCKED、审批路径未验证、评论触发无效、credits 未测、人工标签未测。`docs/poc/kiro-web-poc.json` **不生成**,`poc_verified` 保持 false,执行器继续默认禁用,正式仓库继续被拒绝。
+
+
+## 附:分支保护限制记录(不要重复尝试)
+
+所有者确认免费套餐无法给私有仓库设置分支保护。官方文档同样写明:受保护分支(及规则集)在公共仓库对 GitHub Free 可用,私有仓库需要 Pro/Team/Enterprise([REST 文档](https://docs.github.com/en/rest/branches/branch-protection)、[规则集文档](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets))。已作的决定:不购买 Pro/Team,不把仓库改为公开,不再试图通过 API 开启保护(会得到 403 并浪费一次尝试)。因此"Kiro 无法直推默认分支"这一项**无法用本仓库验证**;本次观察到的只是事实:Kiro 通过分支和 PR 工作,两个仓库的 `main` 未变,这**不是**保护被强制的证据。该验收项永久标 BLOCKED,直到有付费套餐的所有者另行决定。
+
+## 附:收尾期只读检查(Codex 提交)
+
+`03091ac` 之后 Codex 的提交 `f65244d`、`d53bda3` 只改 `experimental/`(W0 验收工具、任务书、`devtools_redact.find_leaks` 加了对敏感键名的检查),与本分支同一提交链,已用 rebase 接上(无冲突、未覆盖)。

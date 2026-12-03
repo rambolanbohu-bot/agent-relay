@@ -71,6 +71,16 @@ class PocMaterialsTests(unittest.TestCase):
             text = handle.read()
         self.assertEqual(TaskSpec("POC-1", "o/poc", "Add HELLO-KIRO.md", text).task_id, "POC-1")
 
+    def test_second_poc_task_text_also_passes_and_differs(self):
+        from executor_base import TaskSpec
+        texts = []
+        for name in ("hello-kiro.spec.md", "hello-kiro-2.spec.md"):
+            with open(os.path.join(HERE, name), encoding="utf-8") as handle:
+                texts.append(handle.read())
+            TaskSpec("POC-X", "o/poc", "Add file", texts[-1])
+        self.assertNotEqual(texts[0], texts[1])
+        self.assertIn("HELLO-KIRO-2.md", texts[1])
+
     def test_runbook_documents_every_required_check(self):
         self.assertEqual(len(policy.REQUIRED_POC_CHECKS), 11)
         with open(os.path.join(HERE, "POC-RUNBOOK.md"), encoding="utf-8") as handle:
@@ -114,3 +124,28 @@ class PreflightTests(unittest.TestCase):
         gh.issues.append({"number": 1, "state": "open", "title": "x", "body": "", "labels": []})
         result = self.pf.preflight("o/agent-relay-poc-1", self.Api(gh.runner))
         self.assertFalse(result["checks"]["no_existing_issues_or_prs"])
+
+
+class MakeDecisionTests(unittest.TestCase):
+    def test_decision_carries_the_params_verbatim_and_matches_the_digest(self):
+        import json
+        import tempfile
+        import make_decision
+        from approval_bridge import params_digest
+        params = {"action": "executor_task", "executor": "kiro_web_github", "repo": "o/agent-relay-poc-x",
+                  "task_id": "T1", "spec_sha256": "a" * 64, "title": "t", "spec_file": "executor/T1.spec.md",
+                  "trigger": "label", "scope": {"actions": ["create_issue"]}}
+        decision = make_decision.build(params, "P-1", "OP-1")
+        self.assertEqual(decision["operation_params"], params)
+        self.assertEqual(params_digest(decision["operation_params"]), params_digest(params))
+        self.assertEqual(decision["options"], ["dispatch", "skip"])
+        with self.assertRaises(ValueError):
+            make_decision.build({"action": "write_file"}, "P-1", "OP-1")
+        with tempfile.TemporaryDirectory() as tmp:
+            pf, out = os.path.join(tmp, "p.json"), os.path.join(tmp, "d.json")
+            with open(pf, "w") as handle:
+                json.dump(params, handle)
+            self.assertEqual(make_decision.main(["--params-file", pf, "--project-id", "P-1",
+                                                 "--operation-id", "OP-1", "--out", out]), 0)
+            self.assertEqual(make_decision.main(["--params-file", pf, "--project-id", "P-1",
+                                                 "--operation-id", "OP-1", "--out", out]), 1)  # never overwrite

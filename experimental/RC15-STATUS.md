@@ -4,6 +4,11 @@
 
 证据等级:**S** 模拟(假 MCP 传输、假 GitHub);**C** 云端 Linux 无头 Chrome for Testing 151 + 真实上游 `chrome-devtools-mcp@1.15.0`;**W** Windows 真机(本分支为 0);**K** 真实 Kiro Web(本分支为 0)。
 
+## 0d. Kiro 接入阶段收尾
+
+决策:**GitHub Issue + `kiro` 标签**为首选触发;`/kiro` API 评论保留为未验证、非默认;不购买 Pro/Team,不改公开;不降低安全标准;`poc_verified=false`,执行器默认禁用;有限 PoC 证据全部保留。已产出:技术规范 `docs/KIRO-WEB-INTEGRATION-SPEC.md`(含已验证/未验证清单与已知缺口)、阶段 2 审批链 PoC 任务书 `experimental/kiro-poc/PHASE2-APPROVAL-POC.md`(含 `make_decision.py`)、候选 2 构建方案 `experimental/CANDIDATE-2-BUILD-PLAN.md`、分支保护限制记录(含官方文档出处)。只读检查了 Codex 的 `f65244d`、`d53bda3`(同一提交链,rebase 接上,未覆盖)。
+新发现并**复现**的执行器缺陷(冻结中未修,已加 `expectedFailure` 测试):预检阶段失败被记成 UNCERTAIN,且没有受支持的方式释放该仓库的名额。
+
 ## 0c. 第五阶段后半:Kiro Web 有限连通性 PoC(真实)
 
 测试私有仓库 `rambolanbohu-bot/agent-relay-kiro-poc` 已由所有者创建;免费套餐不支持私有仓库分支保护,所有者授权把"基础连通性"与"正式安全验收"分开(分支保护相关项 BLOCKED,不购买、不改公开)。结果见 `experimental/kiro-poc/RESULTS-limited-connectivity.md`:API 标签触发有效(创建时与事后加),Kiro 约 30 秒内评论并带会话链接,约 1 分钟内给出分支与 PR(只改 `HELLO-KIRO.md`,内容正确),并发两个任务互不串线;`/kiro` API 评论未触发;官方仓库与 PoC 仓库的 `main` 前后 SHA 均未变化。

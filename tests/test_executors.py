@@ -503,9 +503,6 @@ class CoreIsolationTests(unittest.TestCase):
         self.assertIn('EXECUTION_WHITELIST = ("write_file",)', run_py)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class StartEvidenceTests(unittest.TestCase):
     """Only the Kiro bot's own comment counts as a start signal (observed on a real PoC repo)."""
@@ -542,3 +539,36 @@ class StartEvidenceTests(unittest.TestCase):
     def test_silence_still_becomes_suspected_not_failed(self):
         self.ex._clock = lambda: 1000.0 + 99999
         self.assertEqual(self.ex.status(self.handle)["state"], "NEEDS_ATTENTION_SUSPECTED")
+
+
+class KnownDefectTests(unittest.TestCase):
+    """Documented, reproduced, NOT fixed (code freeze). See docs/KIRO-WEB-INTEGRATION-SPEC.md section 5.1.
+    These pin today's behaviour; when the defect is fixed the expectedFailure marker must be removed."""
+
+    def make(self, tmp):
+        def dead(args, input_text=None):
+            raise OSError("gh not installed")  # fails during the read-only preflight: nothing was written
+        return KiroGitHubExecutor(os.path.join(tmp, "l.jsonl"), authorizer=lambda s: True,
+                                  api=GitHubApi(dead))
+
+    def test_current_behaviour_a_failure_before_any_write_is_recorded_as_uncertain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ex = self.make(tmp)
+            with self.assertRaises(ExecutorError):
+                ex.submit(spec())
+            self.assertEqual(task_states(ex.ledger_path)["exec-T1"], "UNCERTAIN")
+            file_log.send_reconciled(ex.ledger_path, "exec-T1", "failed", reason="operator confirmed")
+            self.assertEqual(open_tasks(ex.ledger_path, "o/r"), ["exec-T1"])  # slot is NOT released
+
+    @unittest.expectedFailure
+    def test_desired_behaviour_a_failure_before_any_write_is_definitely_not_sent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ex = self.make(tmp)
+            with self.assertRaises(ExecutorError):
+                ex.submit(spec())
+            self.assertEqual(task_states(ex.ledger_path)["exec-T1"], "FAILED")
+            self.assertEqual(open_tasks(ex.ledger_path, "o/r"), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
