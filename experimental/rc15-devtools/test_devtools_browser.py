@@ -187,10 +187,11 @@ class ProfileTests(Base):
             st_mode = 0o040755  # a directory, not a symlink: only the reparse attribute gives it away
             st_file_attributes = b.FILE_ATTRIBUTE_REPARSE_POINT
 
+        parent = os.path.dirname(self.profile)  # long-path form, as verify_profile walks it (not 8.3 tmp)
         with mock.patch.object(b.os, "name", "nt"), \
-                mock.patch.object(b.os, "lstat", lambda p: Stat() if p == self.tmp else real_lstat(p)), \
+                mock.patch.object(b.os, "lstat", lambda p: Stat() if b._same_path(p, parent) else real_lstat(p)), \
                 mock.patch.object(b, "_long_path", lambda p: p):
-            self.assertTrue(b._is_link(self.tmp))
+            self.assertTrue(b._is_link(parent))
             with self.assertRaises(DevToolsUnavailable) as ctx:
                 b.verify_profile(self.profile)
             self.assertEqual(ctx.exception.reason, "profile_path_has_link")

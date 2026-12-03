@@ -97,7 +97,11 @@ class RealControlledBrowser(unittest.TestCase):
             before = check_pages(s, EXT_ID)
             self.assertEqual(before["status"], "pass")
             self.assertGreaterEqual(before["page_kinds"]["web_page"], 1)
-            self.assertEqual(self.attached(), {"mcp_clients": 1, "devtools_clients": 1, "browser_processes": 1})
+            seen = b.default_platform().cmdlines("chrome.exe" if os.name == "nt" else b.CHROME_NAMES)
+            self.assertEqual(self.attached(), {"mcp_clients": 1, "devtools_clients": 1, "browser_processes": 1},
+                             "chrome command lines seen=%d, mentioning the profile=%d, main=%d" % (
+                                 len(seen), sum(b._mentions(c, "--user-data-dir=", self.profile) for c in seen),
+                                 sum("--type=" not in c for c in seen)))
             # MCP force-killed: the browser stays, same identity, tab kept.
             s._client.proc.kill()
             s._client.proc.wait(timeout=10)

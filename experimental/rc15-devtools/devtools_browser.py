@@ -169,10 +169,12 @@ class WindowsPlatform:
     def cmdlines(self, name):
         # Fixed process name only; paths are filtered in Python.
         assert name == "chrome.exe"
-        data = self._ps("@(Get-CimInstance Win32_Process -Filter \"Name='%s'\" | "
-                        "ForEach-Object { [string]$_.CommandLine }) | ConvertTo-Json -Compress" % name)
-        rows = data if isinstance(data, list) else ([data] if isinstance(data, str) else [])
-        return [r for r in rows if isinstance(r, str)]
+        # No double quotes in the script: they would have to survive powershell.exe -Command quoting.
+        data = self._ps("@(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq '%s' } | "
+                        "ForEach-Object { [pscustomobject]@{c=[string]$_.CommandLine} }) | "
+                        "ConvertTo-Json -Compress" % name)
+        rows = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
+        return [r["c"] for r in rows if isinstance(r, dict) and isinstance(r.get("c"), str)]
 
     def devtools_clients(self, port):
         data = self._ps(
