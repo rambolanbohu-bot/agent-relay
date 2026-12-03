@@ -98,6 +98,14 @@ py -3 experimental\windows-handoff\w_harness.py --root $Root w1 --dist
 ```
 预期:核心套件在源码仓库和在 `build_dist` 生成的干净发行目录里都 `failures=0 errors=0`(云端 Linux 参考:发行目录内 327 项通过,7 项跳过)。
 PASS:两次都零失败零错误。FAIL:任何失败;记录失败测试名,**不要改测试**。Windows 专有失败(如路径、换行、BAT)是重要发现,原样记录。
+失败时(P0-C):`result.json` 的 `core_failing_tests` / `dist_failing_tests` 记录失败测试的编号,完整输出保存在同目录的 `w1-core-output.txt` / `w1-dist-output.txt`。把这三个文件和每个失败测试的单独复现结果一起交回:
+```powershell
+Set-Location "$Root\repo"
+py -3 -m unittest -v <失败测试编号,例如 tests.test_install.TestX.test_y> 2>&1 | Tee-Object "$Root\w1-repro-src.txt"
+Set-Location (Get-ChildItem "$Root\dist-*" | Select-Object -Last 1).FullName
+py -3 -m unittest -v <同一编号> 2>&1 | Tee-Object "$Root\w1-repro-dist.txt"
+```
+旧的 W1 失败如果没有这些文件:`$Root\repo\tests\test-output-rc4.txt`(源码运行)和 `$Root\dist-<日期>\tests\test-output-rc4.txt`(发行目录运行)是 `run_tests.py` 自己写的原始日志,用 `Select-String -Path <文件> -Pattern '^(FAIL|ERROR):'` 取出测试名。
 恢复:删除 `$Root\dist-*` 后重跑。
 
 ### W2 上游 MCP 启动、清理、探针

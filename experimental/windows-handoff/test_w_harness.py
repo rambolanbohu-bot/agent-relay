@@ -575,5 +575,38 @@ class PersistentSessionTests(unittest.TestCase):
             self.assertEqual(w.evaluate_diagnosis("W3", rep)[0], "FAIL")
 
 
+
+class W1EvidenceTests(unittest.TestCase):
+    """P0-C: a W1 FAIL must carry the failing test ids and the raw logs, so the root cause
+    can be located from evidence instead of guessed."""
+
+    OUT = ("test_a (tests.test_x.T.test_a) ... ok\n"
+           "FAIL: test_b (tests.test_x.T.test_b)\n------\nAssertionError: secret text here\n"
+           "ERROR: test_c (tests.test_y.U.test_c)\n"
+           "Tests run: 3, failures: 1, errors: 1, skipped: 0\nSUITE: FAIL\n")
+
+    def test_failing_ids_are_extracted_without_message_text(self):
+        self.assertEqual(w.failing_tests(self.OUT), ["FAIL tests.test_x.T.test_b", "ERROR tests.test_y.U.test_c"])
+        self.assertEqual(w.failing_tests("ERROR: setUpClass (tests.test_z.V)"),
+                         ["ERROR tests.test_z.V.setUpClass"])
+        self.assertEqual(w.failing_tests("nothing failed"), [])
+
+    def test_w1_fail_records_ids_and_keeps_logs(self):
+        import argparse
+        with tempfile.TemporaryDirectory() as root, \
+                patch.object(w, "run", side_effect=[(1, self.OUT), (1, self.OUT)]):
+            code = w.cmd_w1(argparse.Namespace(root=root, dist=True, simulate=True))
+            self.assertEqual(code, 1)
+            result = json.load(open(os.path.join(w.task_dir(root, "W1"), "result.json"), encoding="utf-8"))
+            self.assertEqual(result["status"], "FAIL")
+            self.assertEqual(result["checks"]["core_failing_tests"],
+                             ["FAIL tests.test_x.T.test_b", "ERROR tests.test_y.U.test_c"])
+            self.assertEqual(result["checks"]["dist_failing_tests"], result["checks"]["core_failing_tests"])
+            self.assertNotIn("secret text", json.dumps(result))
+            for name in ("w1-core-output.txt", "w1-dist-output.txt"):
+                with open(os.path.join(w.task_dir(root, "W1"), name), encoding="utf-8") as handle:
+                    self.assertIn("AssertionError", handle.read())
+
+
 if __name__ == "__main__":
     unittest.main()

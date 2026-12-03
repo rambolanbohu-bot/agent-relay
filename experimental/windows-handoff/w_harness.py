@@ -201,16 +201,42 @@ def cmd_env(args):
     return 0 if status == "PASS" else 1
 
 
+TEST_ID_RE = re.compile(r"^(FAIL|ERROR): (\S+) \(([A-Za-z0-9_.]+)\)")
+
+
+def failing_tests(text, limit=50):
+    """unittest FAIL/ERROR headers -> ["FAIL module.Class.test", ...]. Only identifiers,
+    never assertion text, so the list is safe for result.json."""
+    out = []
+    for line in (text or "").splitlines():
+        m = TEST_ID_RE.match(line.strip())
+        if m:
+            name = m.group(3) if m.group(3).endswith(m.group(2)) else m.group(3) + "." + m.group(2)
+            out.append("%s %s" % (m.group(1), name))
+    return out[:limit]
+
+
+def save_log(root, task, name, text):
+    """Raw output next to result.json (plain text, for the operator; not JSON evidence)."""
+    path = os.path.join(task_dir(root, task), name)
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text or "")
+    return name
+
+
 def cmd_w1(args):
     code, out = run([sys.executable, os.path.join(REPO, "tests", "run_tests.py"), "--suite", "core"], REPO)
     counts = parse_unittest_counts(out)
-    checks = {"core_suite_exit": code, "counts": counts}
+    checks = {"core_suite_exit": code, "counts": counts, "core_failing_tests": failing_tests(out),
+              "core_log": save_log(args.root, "W1", "w1-core-output.txt", out)}
     ok = code == 0 and counts and counts["failures"] == 0 and counts["errors"] == 0
     if args.dist:
         dcode, dout = run([sys.executable, os.path.join(REPO, "tests", "build_dist.py"), "--out",
                            os.path.join(args.root, "dist-%s" % today()), "--verify"], REPO)
         checks["dist_verify_exit"] = dcode
         checks["dist_counts"] = parse_unittest_counts(dout)
+        checks["dist_failing_tests"] = failing_tests(dout)
+        checks["dist_log"] = save_log(args.root, "W1", "w1-dist-output.txt", dout)
         ok = ok and dcode == 0
     print(json.dumps({"W1": "PASS" if ok else "FAIL", "checks": checks}))
     write_result(args.root, "W1", "PASS" if ok else "FAIL", checks, "", args.simulate)
