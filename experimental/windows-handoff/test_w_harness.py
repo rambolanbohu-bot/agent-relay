@@ -1492,3 +1492,162 @@ class IdentCommandTests(unittest.TestCase):
         self.assertIn("ext_host_permissions_differ", out["checks"]["extension_identity_problems"])
         self.assertIn("loaded:ext_manifest_not_candidate", out["checks"]["extension_identity_problems"])
         self.assertEqual(len(stored), 1)
+
+
+class BatchBindingTests(unittest.TestCase):
+    """The batch a process resolves (explicit --batch or CURRENT) is the batch stamped into every
+    record it writes. Before the fix, CURRENT was read for the directory but identity_fields()
+    stamped "batch": null, so gates and verdict compared against nothing."""
+
+    HARNESS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "w_harness.py")
+
+    def setUp(self):
+        import datetime
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        t0 = datetime.datetime(2026, 12, 3, 10, 0, 0, tzinfo=datetime.timezone.utc)
+        w.set_context("2", None)
+        self.a = w.new_batch(self.root, now=t0)
+        w.set_context("2", None)
+        self.b = w.new_batch(self.root, now=t0 + datetime.timedelta(seconds=1))  # CURRENT -> b
+        w.set_context("2", None)
+
+    def tearDown(self):
+        w.set_context("2", None)
+        self.tmp.cleanup()
+
+    def cli(self, *args):
+        done = subprocess.run([sys.executable, self.HARNESS, "--root", self.root, "--simulate", *args],
+                              capture_output=True, text=True, timeout=120,
+                              env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+        return done.returncode, done.stdout + done.stderr
+
+    def records(self, batch, task):
+        base = os.path.join(w.batches_dir(self.root), batch, task)
+        if not os.path.isdir(base):
+            return []
+        out = []
+        for name in sorted(os.listdir(base)):
+            with open(os.path.join(base, name), encoding="utf-8") as handle:
+                out.append((name, json.load(handle)))
+        return out
+
+    def test_implicit_current_is_stamped_into_the_record(self):
+        code, out = self.cli("record", "--task", "W2", "--status", "FAIL", "--note", "implicit")
+        self.assertEqual(code, 0, out)
+        recs = self.records(self.b, "W2")
+        self.assertEqual({r["batch"] for _, r in recs}, {self.b})  # was None before the fix
+        self.assertEqual(self.records(self.a, "W2"), [])
+
+    def test_explicit_batch_wins_over_current(self):
+        code, out = self.cli("--batch", self.a, "record", "--task", "W2", "--status", "FAIL", "--note", "explicit")
+        self.assertEqual(code, 0, out)
+        self.assertEqual({r["batch"] for _, r in self.records(self.a, "W2")}, {self.a})
+        self.assertEqual(self.records(self.b, "W2"), [])
+        code, out = self.cli("--batch", "c2-20990101T000000Z", "record", "--task", "W2", "--status", "FAIL")
+        self.assertEqual(code, 4)
+        self.assertIn("batch_identity_missing", out)
+
+    def test_in_process_attempt_and_result_writers_bind_before_stamping(self):
+        w.store_attempt(self.root, "W9", "browser-check", "FAIL", {"verified": False}, simulate=True)
+        self.assertEqual(w.ACTIVE["batch"], self.b)
+        w.set_context("2", None)
+        w.write_result(self.root, "W2", "FAIL", {}, "x", simulate=True)
+        self.assertEqual({r["batch"] for _, r in self.records(self.b, "W9") + self.records(self.b, "W2")},
+                         {self.b})
+        w.set_context("2", None)
+        with self.assertRaises(w.HarnessError) as ctx:
+            w.identity_fields()  # never stamps null
+        self.assertEqual(str(ctx.exception), "batch_not_bound")
+
+    def test_a_running_process_stays_in_its_batch_when_another_starts_a_new_one(self):
+        import datetime
+        w.write_result(self.root, "W3", "FAIL", {}, "before", simulate=True)  # binds this process to b
+        self.assertEqual(w.ACTIVE["batch"], self.b)
+        code, out = self.cli("env")  # another process: new batch, CURRENT moves
+        newest = json.loads(out.strip().splitlines()[-1])["batch"]
+        self.assertNotEqual(newest, self.b)
+        with open(os.path.join(w.batches_dir(self.root), "CURRENT"), encoding="utf-8") as handle:
+            self.assertEqual(handle.read().strip(), newest)
+        w.write_result(self.root, "W3", "FAIL", {}, "after", simulate=True)
+        notes = [r.get("notes") for n, r in self.records(self.b, "W3") if n.startswith("attempt-")]
+        self.assertEqual(notes, ["before", "after"])
+        self.assertEqual(self.records(newest, "W3"), [])
+
+    def test_parallel_processes_write_into_one_batch_without_overwriting(self):
+        procs = [subprocess.Popen([sys.executable, self.HARNESS, "--root", self.root, "--simulate", "record",
+                                   "--task", "W5", "--status", "FAIL", "--note", "p%d" % i],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1")) for i in range(8)]
+        for p in procs:
+            p.communicate(timeout=120)
+            self.assertEqual(p.returncode, 0)
+        attempts = [r for n, r in self.records(self.b, "W5") if n.startswith("attempt-")]
+        self.assertEqual(sorted(r["notes"] for r in attempts), sorted("p%d" % i for i in range(8)))
+        self.assertEqual({r["batch"] for r in attempts}, {self.b})
+
+    def test_current_is_replaced_atomically_while_readers_resolve_it(self):
+        import threading
+        stop, seen, errors = threading.Event(), set(), []
+
+        def reader():
+            while not stop.is_set():
+                try:
+                    seen.add(w._read_current(self.root))
+                except Exception as error:  # a partial or missing CURRENT would land here
+                    errors.append(repr(error))
+        threads = [threading.Thread(target=reader) for _ in range(3)]
+        for t in threads:
+            t.start()
+        for i in range(200):
+            w._write_current(self.root, self.a if i % 2 else self.b)
+        stop.set()
+        for t in threads:
+            t.join(timeout=30)
+        self.assertEqual(errors, [])
+        self.assertLessEqual(seen, {self.a, self.b})
+
+    def test_recovery_on_a_later_date_uses_the_same_batch(self):
+        w.write_result(self.root, "W6", "FAIL", {}, "day 1", simulate=True)
+        w.set_context("2", None)  # a new process on the next day
+        with patch.object(w, "today", return_value="20261205"):
+            w.write_result(self.root, "W6", "FAIL", {}, "day 3", simulate=True)
+            self.assertEqual(w.load_results(self.root)["W6"]["notes"], "day 3")
+        self.assertEqual([r["notes"] for n, r in self.records(self.b, "W6") if n.startswith("attempt-")],
+                         ["day 1", "day 3"])
+        self.assertFalse(os.path.exists(os.path.join(self.root, "evidence", "20261205")))
+
+    def test_verdict_checks_the_bound_batch_and_flags_unbound_history(self):
+        good = {"environment": "windows_real_chrome", "status": "PASS", "candidate": "2",
+                "zip_sha256": w.CANDIDATES["2"]["sha256"]}
+        results = {t: dict(good, batch=self.b) for t in ("W0",) + w.TASKS}
+        results["W1"] = dict(good, batch=None)        # written before the fix
+        results["W2"] = dict(good, batch=self.a)      # another batch's record
+        overall, rows = w.verdict(results, {"candidate": "2", "zip_sha256": good["zip_sha256"], "batch": self.b})
+        rows = dict(rows)
+        self.assertEqual(overall, "NOT_ACCEPTED")
+        self.assertEqual((rows["W0"], rows["W1"], rows["W2"], rows["W3"]),
+                         ("PASS", "UNBOUND_BATCH_RERUN", "WRONG_CANDIDATE_OR_BATCH", "PASS"))
+
+    def test_verdict_command_without_batch_binds_current(self):
+        code, out = self.cli("verdict")
+        doc = json.loads(out[out.index("{"):])
+        self.assertEqual(doc["batch"], self.b)  # was null: identity compared against nothing
+
+    def test_history_is_kept_byte_for_byte(self):
+        legacy_dir = os.path.join(w.batches_dir(self.root), self.b, "W1")
+        os.makedirs(legacy_dir)
+        legacy = json.dumps({"task": "W1", "status": "PASS", "batch": None}).encode()
+        with open(os.path.join(legacy_dir, "attempt-20261203T103000000000Z-000.json"), "wb") as handle:
+            handle.write(legacy)
+        c1 = os.path.join(self.root, "evidence", "20261130", "W2")
+        os.makedirs(c1)
+        with open(os.path.join(c1, "result.json"), "wb") as handle:
+            handle.write(b'{"task": "W2", "status": "PASS"}')
+        self.cli("record", "--task", "W1", "--status", "FAIL", "--note", "rerun")
+        self.cli("--batch", self.a, "record", "--task", "W1", "--status", "FAIL", "--note", "other")
+        with open(os.path.join(legacy_dir, "attempt-20261203T103000000000Z-000.json"), "rb") as handle:
+            self.assertEqual(handle.read(), legacy)
+        with open(os.path.join(c1, "result.json"), "rb") as handle:
+            self.assertEqual(handle.read(), b'{"task": "W2", "status": "PASS"}')
+        self.assertEqual(len([n for n, _ in self.records(self.b, "W1") if n.startswith("attempt-")]), 2)

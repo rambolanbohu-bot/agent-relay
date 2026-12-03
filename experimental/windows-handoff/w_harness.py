@@ -89,21 +89,53 @@ def new_batch(root, now=None):
                    "build_commit": ident["build_commit"],
                    "created_utc": datetime.datetime.now(datetime.timezone.utc).isoformat()},
                   handle, indent=2, sort_keys=True)
-    with open(os.path.join(batches_dir(root), "CURRENT"), "w", encoding="utf-8", newline="\n") as handle:
-        handle.write(stamp + "\n")
+    _write_current(root, stamp)
     ACTIVE["batch"] = stamp
     return stamp
 
 
-def current_batch(root):
-    """The batch this process works in: --batch, else evidence/c2/CURRENT. Identity re-checked."""
-    batch = ACTIVE.get("batch")
-    if batch is None:
+def _write_current(root, stamp):
+    """Replace CURRENT atomically, so a reader in another process never sees a partial id. On
+    Windows the replace fails while a reader has the file open: retry briefly."""
+    import time as _time
+    target = os.path.join(batches_dir(root), "CURRENT")
+    tmp = "%s.%d.tmp" % (target, os.getpid())
+    with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(stamp + "\n")
+    for attempt in range(50):
         try:
-            with open(os.path.join(batches_dir(root), "CURRENT"), encoding="utf-8") as handle:
-                batch = handle.read().strip()
+            os.replace(tmp, target)
+            return
+        except PermissionError:
+            if attempt == 49:
+                raise
+            _time.sleep(0.05)
+
+
+def _read_current(root):
+    import time as _time
+    path = os.path.join(batches_dir(root), "CURRENT")
+    for attempt in range(50):
+        try:
+            with open(path, encoding="utf-8") as handle:
+                return handle.read().strip()
+        except PermissionError:  # Windows: being replaced right now
+            if attempt == 49:
+                raise
+            _time.sleep(0.05)
         except OSError:
             raise HarnessError("no_batch: run env (W0) first") from None
+
+
+def current_batch(root):
+    """The batch this process works in: --batch, else evidence/c2/CURRENT. Identity re-checked.
+
+    The resolved id is BOUND to the process (ACTIVE["batch"]) on first use: identity_fields()
+    stamps it into every record, and a later `env` in another process that moves CURRENT cannot
+    move this process's remaining writes to a different batch."""
+    batch = ACTIVE.get("batch")
+    if batch is None:
+        batch = _read_current(root)
     if not BATCH_RE.match(batch or ""):
         raise HarnessError("bad_batch_id")
     try:
@@ -115,6 +147,7 @@ def current_batch(root):
     if (info.get("batch"), info.get("candidate"), info.get("zip_sha256"), info.get("build_commit")) != \
             (batch, "2", ident["sha256"], ident["build_commit"]):
         raise HarnessError("batch_identity_mismatch")
+    ACTIVE["batch"] = batch
     return batch
 
 
@@ -128,6 +161,9 @@ def identity_fields():
     ident = CANDIDATES[ACTIVE["candidate"]]
     fields = {"candidate": ACTIVE["candidate"], "zip_sha256": ident["sha256"]}
     if ACTIVE["candidate"] == "2":
+        if ACTIVE["batch"] is None:
+            # Never stamp "batch": null; callers resolve the batch (current_batch) first.
+            raise HarnessError("batch_not_bound")
         fields["batch"] = ACTIVE["batch"]
     return fields
 
@@ -281,6 +317,10 @@ def verdict(results, identity=None, leaks=()):
             status = "NOT_RUN"
         elif r.get("environment") != "windows_real_chrome":
             status = "NOT_WINDOWS"
+        elif identity is not None and "batch" in identity and r.get("batch") is None and \
+                all(r.get(k) == v for k, v in identity.items() if k != "batch"):
+            # Written before the batch-binding fix ("batch": null): kept as history, never a PASS.
+            status = "UNBOUND_BATCH_RERUN"
         elif identity is not None and any(r.get(k) != v for k, v in identity.items()):
             status = "WRONG_CANDIDATE_OR_BATCH"
         else:
@@ -493,12 +533,13 @@ W4_PHASE = {"native_host_not_registered": "4a", "native_host_connected": "4b", N
 
 def store_attempt(root, task, kind, status, result, simulate=False):
     """One attempt record (never overwritten) for gated tasks."""
+    base = task_dir(root, task)  # resolves and binds the batch before identity_fields()
     body = dict({"kind": kind, "status": status, "environment": environment_label(simulate),
                  "recorded_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                  "result": result}, **identity_fields())
     if find_evidence_leaks(body):
         raise HarnessError("evidence_leak")
-    return write_new(task_dir(root, task), kind, json.dumps(body, indent=2, sort_keys=True))
+    return write_new(base, kind, json.dumps(body, indent=2, sort_keys=True))
 
 
 def load_attempts(root, task, prefix):
@@ -982,10 +1023,11 @@ def cmd_ident(args):
                             "permissions": list(EXPECTED_EXTENSION_PERMISSIONS)})
     ok = result["ok"] and checks["install_dir_not_rc14"] and not ext_problems
     label = environment_label(args.simulate)
+    base = task_dir(args.root, "W0")  # binds the batch first
     body = dict({"environment": label, "identity": "PASS" if ok else "FAIL", "checks": checks}, **identity_fields())
     if find_evidence_leaks(body):
         raise HarnessError("evidence_leak")
-    write_new(task_dir(args.root, "W0"), "identity", json.dumps(body, indent=2, sort_keys=True))
+    write_new(base, "identity", json.dumps(body, indent=2, sort_keys=True))
     print(json.dumps({"identity": "PASS" if ok else "FAIL", "checks": checks}))
     return 0 if ok else 1
 

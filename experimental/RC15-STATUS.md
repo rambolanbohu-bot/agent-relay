@@ -143,6 +143,8 @@
 | D10 `Executor` 生命周期里 `FAILED` 为终态:PR 关闭后重新打开会被误判 | 已知限制,未处理 |
 | D15 `install.py --help`、`uninstall.py --help` 崩溃:帮助文字里的 `%USERPROFILE%` 被 argparse 当作格式符 | **后续维护项,未修**(产品冻结;不重建 Candidate 2)。验收命令不使用 `--help`,不受影响;`HandoffCommandTests` 把这两个脚本列为已知 `--help` 崩溃,改为读取其声明的选项。修复方法:帮助文字里写 `%%USERPROFILE%%` |
 | D16 验收工具 `ident` 的证据里有 33 个字符的键 `install_dir_is_candidate_not_rc14`,被脱敏扫描当作令牌:真机上每次 `ident` 都会以 `evidence_leak` 拒绝 | **已修**(只改 `experimental/`):键与两个扩展问题码改短;新增端到端测试(真实 Candidate 2 ZIP,PASS 与 FAIL 都能写入证据),另有测试保证所有拒绝原因码和门禁问题码都能通过扫描 |
+| D17 W13 真机 FAIL:`tests/test_console_encoding.py` 只读取响应状态(`conn.getresponse().status`)就关闭连接,响应正文未读。带未读数据关闭会让客户端发 RST;HTTP/1.1 保持连接的服务线程正在 `readline()` 等下一个请求,收到 `ConnectionResetError`(Windows 为 WinError 10054),`socketserver` 打印 traceback。测试本身通过 | **未修(包内文件,等待批准)**。Linux 复现 33/60 次;最小修复(先 `response.read()` 再断言状态、再关闭)在临时副本上 0/60,3 项测试全部通过,cp1252 断言与 PIN 输出不变。修改它会改变 Candidate 2 包内文件(`MANIFEST.json` 中的哈希),需要新候选构建;W13 维持 FAIL,门禁不放宽 |
+| D18 验收工具:`current_batch()` 从 `CURRENT` 解析出批次后没有写回 `ACTIVE["batch"]`,`identity_fields()` 因此给除 `env` 以外的命令写入 `"batch": null`;不带 `--batch` 的 `verdict` 也拿空值比对 | **已修**(只改 `experimental/`):解析结果绑定到进程;`identity_fields()` 拒绝空批次;`CURRENT` 原子替换(Windows 上重试);修复前的记录保留,`verdict` 标为 `UNBOUND_BATCH_RERUN`。10 项回归测试,其中 7 项在旧代码上失败 |
 
 ## 5b. 首次 GitHub Actions(Windows 运行器)运行的结果与处理
 

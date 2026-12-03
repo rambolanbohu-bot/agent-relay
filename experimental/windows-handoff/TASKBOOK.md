@@ -101,6 +101,7 @@ py -3 experimental\windows-handoff\w_harness.py --root $Root env
 $Batch = (py -3 experimental\windows-handoff\w_harness.py --root $Root batch | ConvertFrom-Json).dir
 ```
 `env` 新建一个 Candidate 2 验收批次 `$Root\evidence\c2\c2-<UTC 时间>\`,并把候选身份(ZIP 名、SHA-256 `3ff3a452…fadb83`、构建提交 `b032ad3…`)写进 `batch.json`。之后的所有命令都写入、读取这个批次(`evidence\c2\CURRENT` 指向它),跨日期、隔天恢复都不变;要显式指定时加 `--batch c2-…`。新开 PowerShell 窗口后,要用上面第二行重新取得 `$Batch`。Candidate 1 的历史证据在 `$Root\evidence\<日期>\`,不会被读写。W0 重跑:`py -3 … --root $Root --batch <同一批次> env`。
+**批次绑定修复(提交 `b81b266` 之后):** 修复前,除 `env` 以外的命令虽然写进了 `CURRENT` 指向的目录,记录里的 `batch` 却是空值。现在每个进程第一次解析出的批次都会写进它的每条记录;同一进程不会因为别处运行了 `env` 而换批次。修复前写下的记录原样保留,`verdict` 把它们标为 `UNBOUND_BATCH_RERUN`(不算 PASS)。处理方法:在**同一批次**里重跑这些任务(例如 `c2-20261203T102710Z` 中的 W1、W2、W10、W13),新结果成为 `result.json`,旧尝试文件不删除。
 
 PASS:平台 win32;工作树干净(`git_dirty=false`);本地提交 SHA 可核实;`candidate2_zip_sha256_ok`、`candidate1_zip_unchanged`、`build_commit_in_history`、`package_unchanged_since_build` 全部为 `true`。
 
