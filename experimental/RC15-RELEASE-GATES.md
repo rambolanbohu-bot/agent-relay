@@ -6,6 +6,7 @@
 |---|---|---|---|
 | G1 | 核心测试在 Git 仓库与干净发行目录通过(Linux + Windows) | **PASS(CI)** | 提交 `b855441`,CI 运行 `47006681275`,12/12 作业成功(我与 ChatGPT 各自核实) |
 | G1b | 冻结候选 `1d84bba` 的 CI(运行 `47012589697`) | 见 `candidate/rc15/BUILD-INFO.json` 与最终报告 | 单次查询结果,不在此预先声称 |
+| G1d | 候选 ZIP 与分支顶端的差异:候选 `b156d5b` 之后 `executors/kiro_github.py` 修了"无证据报 RUNNING"(见 RESULTS-limited-connectivity.md)。候选 ZIP 保持可追溯、不改;**若执行器要进入验收,必须重建新候选**(Windows W1–W14 不涉及执行器,不受影响) | 已记录 | CODEX-HANDOFF 的核对命令只检查冻结提交到构建提交之间无逻辑差异,仍然成立 |
 | G1c | 候选安装包已构建,哈希与文件清单已记录 | **完成(构建后)** | `candidate/rc15/`;**这不是发布,也不是真机验收** |
 | G2 | RC14 基线在 Windows 真机复现(W1) | NOT_RUN | 需要 Windows 真机 |
 | G3 | 上游 MCP 在 Windows 真实启动、清理(W2) | NOT_RUN | 同上 |
@@ -20,7 +21,7 @@
 | G12 | 长时间无人值守 ≥2 小时(W12) | NOT_RUN | 云端 soak 只有秒级,不算 |
 | G12b | 两小时真实持续接力(W14,与 W12 分别判定) | NOT_RUN | 需要 Windows 真机;`w14-score` 要求 ≥2h、≥20 轮、成功率≥95%、重复与重发为 0 |
 | G13 | Windows 控制台代码页实测(W13) | NOT_RUN(CI 已在 Windows 运行器上通过 cp1252 回归测试) | 真机 cp437/cp1252 待测 |
-| G14 | Kiro Web 真实 PoC(11 项检查) | **BLOCKED(授权已给,卡在仓库创建)** | 执行者凭据 `POST /user/repos` 返回 HTTP 403(已实测),Kiro Agent 应用安装只能所有者做;清单见 `kiro-poc/OWNER-CHECKLIST.md`。无任何仓库、issue、评论被创建,无 credits 消耗 |
+| G14 | Kiro Web 真实 PoC(11 项检查,正式) | **未通过(部分真实结果,见下)** | 有限连通性 PoC 已在一次性私有仓库做:API 标签触发(创建时/事后)、启动识别、分支与 PR 关联、结果回传**有效**;`/kiro` API 评论**未触发**;分支保护 **BLOCKED**(免费套餐);适配器审批提交、P5 闭环、人工标签、credits 均 NOT_RUN。详见 `kiro-poc/RESULTS-limited-connectivity.md`。**有限 PoC 通过 ≠ 正式接入通过**,不生成 PoC 证据文件 |
 | G15 | 执行器接入生产使用 | **关闭** | 必须 G14 通过且证据哈希写入配置;默认禁用 |
 | G16 | harness 原件(`rc14v5_b4_harness.js`、`rc14v6_stop_harness.js`)与清单一致 | **BLOCKED** | 缺原始发行 ZIP;见 RC15-STATUS 第 1 节 |
 | G17 | 冻结 RC14 ZIP(`81f3505b…`)可复现 | 不可复现 | ZIP 不在仓库;当前构建是新候选 |

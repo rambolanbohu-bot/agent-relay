@@ -1,0 +1,180 @@
+{
+  "1": {
+    "branches": [
+      "add-hello-kiro",
+      "agent-relay/add-hello-kiro",
+      "main"
+    ],
+    "comments": [
+      {
+        "author": "kiro-agent[bot]",
+        "author_type": "Bot",
+        "len": 297,
+        "mentions_kiro_command": true,
+        "sha8": "e4e96056"
+      },
+      {
+        "author": "rambolanbohu-bot",
+        "author_type": "User",
+        "len": 5,
+        "mentions_kiro_command": true,
+        "sha8": "7291d69a"
+      }
+    ],
+    "events": [
+      {
+        "actor": "rambolanbohu-bot",
+        "actor_type": "User",
+        "event": "labeled"
+      }
+    ],
+    "issue": 1,
+    "kiro_session_ids": [
+      "c14629f2-977d-4e87-9130-aaa2a8682fa2"
+    ],
+    "labels": [
+      "kiro"
+    ],
+    "pull_requests": [
+      {
+        "author": "kiro-agent[bot]",
+        "head": "agent-relay/add-hello-kiro",
+        "mentions_issue": false,
+        "number": 6,
+        "state": "open"
+      },
+      {
+        "author": "kiro-agent[bot]",
+        "head": "add-hello-kiro",
+        "mentions_issue": true,
+        "number": 2,
+        "state": "open"
+      }
+    ],
+    "state": "open",
+    "untrusted_external_data": true
+  },
+  "3": {
+    "branches": [
+      "add-hello-kiro",
+      "agent-relay/add-hello-kiro",
+      "main"
+    ],
+    "comments": [
+      {
+        "author": "rambolanbohu-bot",
+        "author_type": "User",
+        "len": 5,
+        "mentions_kiro_command": true,
+        "sha8": "7291d69a"
+      },
+      {
+        "author": "rambolanbohu-bot",
+        "author_type": "User",
+        "len": 28,
+        "mentions_kiro_command": true,
+        "sha8": "62cfed70"
+      }
+    ],
+    "events": [],
+    "issue": 3,
+    "kiro_session_ids": [],
+    "labels": [],
+    "pull_requests": [
+      {
+        "author": "kiro-agent[bot]",
+        "head": "agent-relay/add-hello-kiro",
+        "mentions_issue": false,
+        "number": 6,
+        "state": "open"
+      },
+      {
+        "author": "kiro-agent[bot]",
+        "head": "add-hello-kiro",
+        "mentions_issue": false,
+        "number": 2,
+        "state": "open"
+      }
+    ],
+    "state": "open",
+    "untrusted_external_data": true
+  },
+  "4": {
+    "branches": [
+      "add-hello-kiro",
+      "agent-relay/add-hello-kiro",
+      "main"
+    ],
+    "comments": [
+      {
+        "author": "kiro-agent[bot]",
+        "author_type": "Bot",
+        "len": 297,
+        "mentions_kiro_command": true,
+        "sha8": "c7a26ca1"
+      }
+    ],
+    "events": [
+      {
+        "actor": "rambolanbohu-bot",
+        "actor_type": "User",
+        "event": "labeled"
+      }
+    ],
+    "issue": 4,
+    "kiro_session_ids": [
+      "a11fc76b-ab87-44ba-a5f3-530bc28dbbc3"
+    ],
+    "labels": [
+      "kiro"
+    ],
+    "pull_requests": [
+      {
+        "author": "kiro-agent[bot]",
+        "head": "agent-relay/add-hello-kiro",
+        "mentions_issue": true,
+        "number": 6,
+        "state": "open"
+      },
+      {
+        "author": "kiro-agent[bot]",
+        "head": "add-hello-kiro",
+        "mentions_issue": false,
+        "number": 2,
+        "state": "open"
+      }
+    ],
+    "state": "open",
+    "untrusted_external_data": true
+  },
+  "5": {
+    "branches": [
+      "add-hello-kiro",
+      "agent-relay/add-hello-kiro",
+      "main"
+    ],
+    "comments": [],
+    "events": [],
+    "issue": 5,
+    "kiro_session_ids": [],
+    "labels": [],
+    "pull_requests": [
+      {
+        "author": "kiro-agent[bot]",
+        "head": "agent-relay/add-hello-kiro",
+        "mentions_issue": false,
+        "number": 6,
+        "state": "open"
+      },
+      {
+        "author": "kiro-agent[bot]",
+        "head": "add-hello-kiro",
+        "mentions_issue": false,
+        "number": 2,
+        "state": "open"
+      }
+    ],
+    "state": "open",
+    "untrusted_external_data": true
+  }
+}

@@ -15,6 +15,7 @@ class FakeGitHub:
         self.log = []                  # (method, path)
         self.fail_next_post = None     # ("http", 422) | ("lost", None) | ("timeout", None)
         self.check_runs = {}
+        self.issue_comments = {}   # issue number -> list of comment dicts (as returned by GET)
 
     def runner(self, args, input_text=None):
         assert args[0] == "api"
@@ -40,6 +41,9 @@ class FakeGitHub:
             return 0, json.dumps(self.repo), ""
         if "/branches/" in path:
             return 0, json.dumps({"protected": self.protected}), ""
+        m = re.fullmatch(r"repos/[^/]+/[^/]+/issues/(\d+)/comments(\?.*)?", path)
+        if m and method == "GET":
+            return 0, json.dumps(self.issue_comments.get(int(m.group(1)), [])), ""
         m = re.fullmatch(r"repos/[^/]+/[^/]+/issues/(\d+)", path)
         if m:
             return 0, json.dumps(next(i for i in self.issues if i["number"] == int(m.group(1)))), ""
@@ -64,6 +68,12 @@ class FakeGitHub:
                  "labels": [{"name": n} for n in body.get("labels", [])]}
         self.issues.append(issue)
         return issue
+
+    def kiro_starts(self, number, session="c14629f2-977d-4e87-9130-aaa2a8682fa2"):
+        """Kiro's observed start signal: a comment from its bot with a session link."""
+        self.issue_comments.setdefault(number, []).append(
+            {"user": {"login": "kiro-agent[bot]", "type": "Bot"},
+             "body": "Taking a look.\n<a href=\"https://app.kiro.dev/session/%s\">View</a>" % session})
 
     def add_pr(self, number, body, head_ref="kiro/feature-1", state="open",
                merged=False, base_ref="main", repo="o/r", files=(), sha="abc1234"):

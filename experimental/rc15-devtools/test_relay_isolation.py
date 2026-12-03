@@ -38,7 +38,7 @@ class IsolationTests(unittest.TestCase):
         """The DevTools diagnostics are not part of the relay or the executors."""
         for path in ROOT.rglob("*.py"):
             rel = path.relative_to(ROOT).parts
-            if rel[0] in ("experimental", ".git"):
+            if rel[0] in ("experimental", ".git", "build", "candidate"):
                 continue
             names = imports_of(path)
             self.assertFalse(names & {"devtools_probe", "devtools_session",

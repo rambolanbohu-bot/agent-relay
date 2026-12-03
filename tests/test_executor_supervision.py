@@ -95,7 +95,9 @@ class PollTests(Base):
     def test_successful_poll_records_heartbeat_and_state(self):
         handle = self.submit()
         self.assertEqual(self.mon.poll_once(self.executor, "exec-T1", handle),
-                         {"poll": "ok", "state": "RUNNING"})
+                         {"poll": "ok", "state": "SUBMITTED"})  # no start evidence yet: not RUNNING
+        self.gh.kiro_starts(1)
+        self.assertEqual(self.mon.poll_once(self.executor, "exec-T1", handle)["state"], "RUNNING")
         self.assertEqual(task_states(self.ledger)["exec-T1"], "RUNNING")
         self.assertEqual(self.mon.tasks()["exec-T1"]["last_poll_ok"], 1000.0)
 

@@ -4,6 +4,11 @@
 
 证据等级:**S** 模拟(假 MCP 传输、假 GitHub);**C** 云端 Linux 无头 Chrome for Testing 151 + 真实上游 `chrome-devtools-mcp@1.15.0`;**W** Windows 真机(本分支为 0);**K** 真实 Kiro Web(本分支为 0)。
 
+## 0c. 第五阶段后半:Kiro Web 有限连通性 PoC(真实)
+
+测试私有仓库 `rambolanbohu-bot/agent-relay-kiro-poc` 已由所有者创建;免费套餐不支持私有仓库分支保护,所有者授权把"基础连通性"与"正式安全验收"分开(分支保护相关项 BLOCKED,不购买、不改公开)。结果见 `experimental/kiro-poc/RESULTS-limited-connectivity.md`:API 标签触发有效(创建时与事后加),Kiro 约 30 秒内评论并带会话链接,约 1 分钟内给出分支与 PR(只改 `HELLO-KIRO.md`,内容正确),并发两个任务互不串线;`/kiro` API 评论未触发;官方仓库与 PoC 仓库的 `main` 前后 SHA 均未变化。
+**据此修了一处真实缺陷**:此前无 PR 时无证据地报 `RUNNING`;现在只有看到 `kiro-agent[bot]` 的启动评论才报 `RUNNING`,否则 `SUBMITTED`。正式安全检查未改。**有限 PoC 通过不等于正式接入通过**;执行器仍默认禁用。
+
 ## 0b. 第五阶段:Kiro Web 真实接入与任务书补充
 
 - **CI**:提交 `de477e1` 的运行 `47014073116` 为 `completed/success`(12/12,单次查询)。

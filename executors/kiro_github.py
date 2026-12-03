@@ -42,6 +42,7 @@ ALLOWED_REQUESTS = (
     ("GET", re.compile(r"^repos/[^/]+/[^/]+/branches/[^/]+$")),
     ("GET", re.compile(r"^repos/[^/]+/[^/]+/issues(\?.*)?$")),
     ("GET", re.compile(r"^repos/[^/]+/[^/]+/issues/\d+$")),
+    ("GET", re.compile(r"^repos/[^/]+/[^/]+/issues/\d+/comments(\?.*)?$")),
     ("GET", re.compile(r"^repos/[^/]+/[^/]+/pulls(\?.*)?$")),
     ("GET", re.compile(r"^repos/[^/]+/[^/]+/pulls/\d+$")),
     ("GET", re.compile(r"^repos/[^/]+/[^/]+/pulls/\d+/files(\?.*)?$")),
@@ -92,6 +93,11 @@ class GitHubApi:
             raise ExecutorError("github_bad_json") from None
 
 
+# Observed on a real PoC repository (2026-12-03): Kiro Web answers a triggered issue with a
+# comment from this bot account that carries a link to its session. That comment is the only
+# API-visible evidence that a task STARTED; without it "running" would be a guess.
+KIRO_BOT_LOGINS = ("kiro-agent[bot]",)
+SESSION_RE = re.compile(r"https://app\.kiro\.dev/session/([0-9a-fA-F-]{36})")
 SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._/\-]{1,100}$")
 
 
@@ -224,10 +230,23 @@ class KiroGitHubExecutor(Executor):
                 out.append(pr)
         return out
 
+    def _start_evidence(self, handle):
+        """(started, session_id) from the Kiro bot's own comment. Only the login, account type
+        and a UUID-shaped link are read; the comment text is never copied."""
+        comments = self.api.request(
+            "GET", "repos/%s/issues/%d/comments?per_page=100" % (handle["repo"], handle["issue"]))
+        for comment in comments if isinstance(comments, list) else []:
+            user = comment.get("user") or {}
+            if user.get("login") in KIRO_BOT_LOGINS and user.get("type") == "Bot":
+                match = SESSION_RE.search(comment.get("body") or "")
+                return True, match.group(1).lower() if match else None
+        return False, None
+
     def _status(self, handle):
         issue = self.api.request("GET", "repos/%s/issues/%d" % (handle["repo"], handle["issue"]))
         prs = self._linked_prs(handle, issue)
-        result = {"issue_state": issue.get("state"),
+        started, session = self._start_evidence(handle)
+        result = {"issue_state": issue.get("state"), "kiro_started": started, "kiro_session_id": session,
                   "issue_comments": issue.get("comments", 0),
                   "linked_pr_numbers": [p["number"] for p in prs]}
         if any(p.get("merged_at") for p in prs):
@@ -241,8 +260,12 @@ class KiroGitHubExecutor(Executor):
         else:
             created = handle.get("created_ts")
             age = (self._clock() - created) if created else None
-            state = "NEEDS_ATTENTION_SUSPECTED" if age is not None and age > self.stall_after \
-                else "RUNNING"
+            if age is not None and age > self.stall_after:
+                state = "NEEDS_ATTENTION_SUSPECTED"
+            else:
+                # RUNNING only with evidence that Kiro picked the task up; otherwise it is
+                # merely submitted (waiting). No guessing.
+                state = "RUNNING" if started else "SUBMITTED"
         result["state"] = state
         return result
 
