@@ -6,7 +6,8 @@ name: ci
 #   dist          builds a clean release directory from the Git tree and runs the
 #                 core suite INSIDE it (a source checkout is not a release)
 #   controlled-browser  W9 option A against the runner's real Chrome + pinned MCP
-#                 (fixture pages, no accounts)
+#                 (fixture pages, no accounts), and the candidate-4 authorization
+#                 tests with synthetic chat pages
 # User-machine tests (logged-in sites, real relay, live Kiro) are NOT run here.
 # See experimental/windows-handoff/CODEX-HANDOFF-2.md. A green run is never Windows
 # acceptance of the browser extension or Native Host.
@@ -176,6 +177,23 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
           RC15_REAL_REQUIRED: "1"
         run: python -m unittest -v test_devtools_browser test_real_browser_lifecycle
+      - name: candidate 4 user authorization and chat privacy, real Chrome, synthetic pages
+        # Synthetic chatgpt.com / muse.ai pages via request interception; no network, no account.
+        # Linux also runs the real native_host.py + adapter.py end to end. Includes the candidate-3
+        # positive control (the old defects must show up in the same browser).
+        working-directory: tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          RC15_REAL_REQUIRED: "1"
+          AUTH_SCREENSHOT: ${{ runner.temp }}/popup-${{ matrix.os }}.png
+        run: python -m unittest -v test_authorization_real
+      - name: popup screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: popup-${{ matrix.os }}
+          path: ${{ runner.temp }}/popup-${{ matrix.os }}.png
+          if-no-files-found: ignore
       - name: full W9 procedure through the harness (labelled simulated)
         working-directory: experimental/windows-handoff
         env:
