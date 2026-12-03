@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -132,6 +133,9 @@ class ConcurrencyTests(Base):
                         errors.append(error.reason)
                 except Exception as error:  # a torn line would surface as ValueError
                     errors.append(type(error).__name__)
+                # Readers poll, they do not spin: three hot loops on the ledger lock starved the
+                # writer on a loaded Windows runner (61/150 appends in 60 s, CI run 47212151088).
+                time.sleep(0.001)
 
         threads = [threading.Thread(target=writer)] + [threading.Thread(target=reader) for _ in range(3)]
         for t in threads:
