@@ -21,6 +21,10 @@ jobs:
   core:
     name: core (${{ matrix.os }}, batch ${{ matrix.batch }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      AGENT_RELAY_TEST_LIVE: "1"
+      PYTHONUNBUFFERED: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -40,6 +44,7 @@ jobs:
   experimental:
     name: experimental (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -58,6 +63,10 @@ jobs:
   dist:
     name: clean release directory (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      AGENT_RELAY_TEST_LIVE: "1"
+      PYTHONUNBUFFERED: "1"
     strategy:
       fail-fast: false
       matrix:

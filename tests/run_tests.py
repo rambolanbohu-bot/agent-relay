@@ -131,10 +131,13 @@ def main(argv=None):
     suite = unittest.TestSuite()
     for name in modules:
         suite.addTests(loader.loadTestsFromName(name))
-    stream = io.StringIO()
+    # AGENT_RELAY_TEST_LIVE=1 streams each test name to stderr as it starts, so a
+    # hang in CI shows which test it is (the default buffers until the end).
+    live = os.environ.get("AGENT_RELAY_TEST_LIVE") == "1"
+    stream = sys.stderr if live else io.StringIO()
     runner = unittest.TextTestRunner(stream=stream, verbosity=2)
     result = runner.run(suite)
-    buf.write(stream.getvalue())
+    buf.write("(live output streamed to stderr)\n" if live else stream.getvalue())
     buf.write("\n")
     buf.write(f"Tests run: {result.testsRun}, "
               f"failures: {len(result.failures)}, "
