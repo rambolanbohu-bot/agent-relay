@@ -182,3 +182,11 @@
 ## 8. W3 阻塞修复(分支 `kiro/fix-devtools-session`)
 
 Codex 报告 W3 FAIL(`not_listed`)。查明两个 Agent Relay 自身缺陷:诊断只在启动浏览器的那一次 `list_pages` 采样一次;解析器不认识带标题的页面行。另有两项上游行为:`about:blank` 覆盖启动页设置,以及专用配置只能被一个浏览器独占。修复限于诊断层与验收工具,扩展和 Native Host 未改。根因、证据、恢复命令见 `rc15-devtools/W3-LIFECYCLE.md`。云端真实 Chrome 证据见 `rc15-devtools/results/w3-lifecycle-cloud-20261203.json`(**不是 Windows 证据**)。W3 仍需在 Windows 上用持久会话重跑。
+
+## 9. Candidate 2(分支 `kiro/rc15-candidate-2`,HOLD)
+
+- 固定构建提交 `b032ad3b6e17150f56525dfa425f2f830e2f4501`,合并了 W3 会话修复、P0-A 扩展重连熔断(1.0.3)、P0-B 执行器修复、W1 测试隔离修复及衔接改动。
+- `candidate/rc15/rc15-candidate-2-b032ad3.zip`,SHA-256 `3ff3a4525a56ef0ec70585059fa7329d28a7d756391f38f596248c85bbfadb83`。两次构建结果一致;构建目录内核心测试 425 项,0 失败。
+- CI 运行 47050979570:13/13 成功,包括"Windows 单进程 + 值为空的 Git 配置"(即 Candidate 1 W1 的失败条件)。
+- Candidate 1 原件、哈希与证据保留。更正后的 Candidate 1 真机历史:W0、W2、W3、W10、W13 PASS,W1 FAIL。
+- 交接:`experimental/windows-handoff/CODEX-HANDOFF-2.md`。Candidate 2 的 W0–W14 尚未在 Windows 上执行。

@@ -763,5 +763,77 @@ class Candidate2TaskBookTests(unittest.TestCase):
         self.assertIn("com.agentrelay.host.rc15", self.book("TASKBOOK-1.md"))
 
 
+
+class Candidate2IntegrityTests(unittest.TestCase):
+    """Candidate 2 artifacts describe each other exactly, and the package still equals the build commit."""
+
+    def setUp(self):
+        import make_handoff
+        self.info_path = make_handoff.CANDIDATES["2"]["info"]
+        self.dir = os.path.dirname(self.info_path)
+        if not os.path.exists(self.info_path):
+            self.skipTest("candidate 2 not built yet")
+        with open(self.info_path, encoding="utf-8") as handle:
+            self.info = json.load(handle)
+        self.zip = os.path.join(self.dir, self.info["zip_name"])
+        sys.path.insert(0, os.path.join(w.REPO, "tests"))
+
+    def manifest(self, path):
+        import zipfile
+        return json.loads(zipfile.ZipFile(path).read("MANIFEST.json"))["files"]
+
+    def test_hash_sidecar_and_info_agree(self):
+        import hashlib
+        with open(self.zip, "rb") as handle:
+            digest = hashlib.sha256(handle.read()).hexdigest()
+        self.assertEqual(digest, self.info["zip_sha256"])
+        with open(self.zip + ".sha256", encoding="utf-8") as handle:
+            self.assertEqual(handle.read().split()[0], digest)
+        self.assertEqual(self.info["supersedes"]["zip_sha256"],
+                         "6a1860bad80c42a54740f3a18d165d51faf02e1f641e823177e80a5587338280")
+
+    def test_package_check_identity_and_no_dev_content(self):
+        import zipfile
+        import check_package
+        self.assertEqual(check_package.check_zip(self.zip), [])
+        names = zipfile.ZipFile(self.zip).namelist()
+        self.assertFalse([n for n in names if n.split("/")[0] in ("experimental", "candidate", ".git", ".github")])
+        ext = json.loads(zipfile.ZipFile(self.zip).read("transport/extension/manifest.json"))
+        self.assertEqual((ext["version"], sorted(ext["permissions"])),
+                         (w.EXPECTED_EXTENSION_VERSION, list(w.EXPECTED_EXTENSION_PERMISSIONS)))
+
+    def test_file_list_and_diff_match_the_manifests(self):
+        files = self.manifest(self.zip)
+        with open(os.path.join(self.dir, "FILE-LIST-2.txt"), encoding="utf-8") as handle:
+            rows = [line.rstrip("\n").split("\t") for line in handle if not line.startswith("#")]
+        self.assertEqual({r[0]: r[1] for r in rows}, files)
+        self.assertEqual(len(rows), self.info["manifest_file_count"])
+        old = self.manifest(os.path.join(self.dir, self.info["supersedes"]["zip_name"]))
+        with open(os.path.join(self.dir, "DIFF-1-TO-2.txt"), encoding="utf-8") as handle:
+            diff = [line.rstrip("\n").split("\t") for line in handle if not line.startswith("#")]
+        expect = sorted([("ADDED", p) for p in set(files) - set(old)] + [("REMOVED", p) for p in set(old) - set(files)]
+                        + [("CHANGED", p) for p in set(files) & set(old) if files[p] != old[p]])
+        self.assertEqual(sorted((r[0], r[1]) for r in diff), expect)
+
+    def test_hold_disabled_and_not_verified(self):
+        self.assertIn("HOLD", self.info["status"])
+        self.assertIn("NOT A RELEASE", self.info["status"])
+        self.assertEqual((self.info["executors_default"], self.info["poc_verified"]), ("disabled", False))
+        self.assertEqual(self.info["mcp_evidence_authority"], "none")
+        self.assertEqual(self.info["core_tests_inside_built_directory"]["failures"], 0)
+
+    def test_package_unchanged_since_the_build_commit(self):
+        import build_dist
+        if not os.path.isdir(os.path.join(w.REPO, ".git")):
+            self.skipTest("needs a Git checkout")
+        at_build = build_dist.release_paths(w.REPO, self.info["source_commit"])
+        at_head = build_dist.release_paths(w.REPO, "HEAD")
+        self.assertEqual(at_head, at_build)
+
+    def test_handoff_two_is_current(self):
+        import make_handoff
+        self.assertEqual(make_handoff.main(["--candidate", "2", "--check"]), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

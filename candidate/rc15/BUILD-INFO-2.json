@@ -1,0 +1,86 @@
+{
+  "branch": "kiro/rc15-candidate-2",
+  "ci_for_build_commit": {
+    "conclusion": "success",
+    "includes": "Windows single-process core suite with empty-valued Git config (the candidate-1 W1 condition)",
+    "jobs": "13/13 success",
+    "note": "GitHub Actions; not a user-machine acceptance",
+    "run": 47050979570
+  },
+  "cloud_real_chrome": {
+    "devtools_suite": "11/11",
+    "extension_reconnect_suite": "5/5",
+    "note": "Linux headless Chrome 151; not Windows evidence"
+  },
+  "core_tests_inside_built_directory": {
+    "errors": 0,
+    "failures": 0,
+    "run": 425,
+    "skip_reason": "8 need a Git checkout (.git); 5 are opt-in real-Chrome tests",
+    "skipped": 13
+  },
+  "deterministic_rebuild_identical": true,
+  "diff_from_candidate_1": {
+    "added": 10,
+    "changed": 20,
+    "file": "DIFF-1-TO-2.txt",
+    "removed": 0
+  },
+  "executors_default": "disabled",
+  "extension": {
+    "id": "jeelmedmciafjnfdpnjgbgipplcddhka",
+    "permissions": [
+      "nativeMessaging",
+      "storage",
+      "tabs"
+    ],
+    "version": "1.0.3"
+  },
+  "fixes": [
+    "W3: DevTools MCP persistent session (outside the package)",
+    "P0-A: extension 1.0.3 bounded, confirmed native-host reconnects with persisted circuit breaker",
+    "P0-B: executor state A/B/C handling, approved operator release, 12th PoC check branch_protection_enforced",
+    "W1: test isolation (empty-valued Git config preserved)"
+  ],
+  "freeze_commit": "b032ad3b6e17150f56525dfa425f2f830e2f4501",
+  "host_exe_sha256": "0e6a9748685d48e435a7f07775bdb9ba020f1348661a154b9276e3bc37bf36de",
+  "host_exe_unchanged_from_candidate_1": true,
+  "manifest_file_count": 130,
+  "manifest_total_bytes": 1921801,
+  "mcp_evidence_authority": "none",
+  "merged_fix_branches": {
+    "kiro/fix-devtools-session": "269d2ea",
+    "kiro/fix-executor-p0": "48cd66c",
+    "kiro/fix-extension-reconnect": "67b79e9",
+    "kiro/fix-w1-env-isolation": "1c47080",
+    "kiro/rc15-candidate-2-plan": "7fc38ad"
+  },
+  "native_host_name_for_acceptance": "com.agentrelay.host.rc15b",
+  "not_in_package": [
+    "experimental/",
+    "candidate/",
+    ".git",
+    ".github",
+    ".gitattributes",
+    ".gitignore"
+  ],
+  "poc_verified": false,
+  "software": {
+    "chrome_devtools_mcp": "1.15.0 (integrity pinned in w_harness)",
+    "node": "^20.19.0 || ^22.12.0 || >=23 (MCP diagnostics, JS tests)",
+    "python": "3.11+ (CI: 3.11 and 3.12.10)",
+    "third_party_python_packages": "none"
+  },
+  "source_commit": "b032ad3b6e17150f56525dfa425f2f830e2f4501",
+  "source_tree": "df39117670befd2d44281b5f61f918399eb93936",
+  "status": "RC15 CANDIDATE 2 - HOLD - NOT A RELEASE - NOT WINDOWS-ACCEPTED",
+  "supersedes": {
+    "kept": true,
+    "zip_name": "rc15-candidate-b156d5b.zip",
+    "zip_sha256": "6a1860bad80c42a54740f3a18d165d51faf02e1f641e823177e80a5587338280"
+  },
+  "zip_bytes": 630155,
+  "zip_entries": 131,
+  "zip_name": "rc15-candidate-2-b032ad3.zip",
+  "zip_sha256": "3ff3a4525a56ef0ec70585059fa7329d28a7d756391f38f596248c85bbfadb83"
+}
