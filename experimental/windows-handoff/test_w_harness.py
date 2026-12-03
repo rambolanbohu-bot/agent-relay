@@ -826,6 +826,10 @@ class Candidate2IntegrityTests(unittest.TestCase):
         import build_dist
         if not os.path.isdir(os.path.join(w.REPO, ".git")):
             self.skipTest("needs a Git checkout")
+        present = subprocess.run(["git", "-C", w.REPO, "cat-file", "-e", self.info["source_commit"] + "^{commit}"],
+                                 capture_output=True)
+        if present.returncode != 0:
+            self.skipTest("build commit not in this (shallow) clone; CI fetches full history")
         at_build = build_dist.release_paths(w.REPO, self.info["source_commit"])
         at_head = build_dist.release_paths(w.REPO, "HEAD")
         self.assertEqual(at_head, at_build)
