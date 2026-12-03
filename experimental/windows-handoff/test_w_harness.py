@@ -608,5 +608,49 @@ class W1EvidenceTests(unittest.TestCase):
                     self.assertIn("AssertionError", handle.read())
 
 
+
+class ExtensionIdentityTests(unittest.TestCase):
+    """Candidate 2: ident checks the extension version and exact permissions."""
+
+    def write(self, root, **over):
+        manifest = {"manifest_version": 3, "version": "1.0.3",
+                    "permissions": ["nativeMessaging", "tabs", "storage"],
+                    "host_permissions": ["https://chatgpt.com/*", "https://muse.ai/*"]}
+        manifest.update(over)
+        os.makedirs(root, exist_ok=True)
+        raw = json.dumps(manifest).encode("utf-8")
+        with open(os.path.join(root, "manifest.json"), "wb") as handle:
+            handle.write(raw)
+        return raw
+
+    def test_candidate_two_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.write(tmp)
+            self.assertEqual(w.check_extension_identity(tmp), [])
+            self.write(tmp, version="1.0.2")
+            self.assertEqual(w.check_extension_identity(tmp), ["extension_version_is_1.0.2"])
+            self.write(tmp, permissions=["nativeMessaging", "tabs"])
+            self.assertEqual(w.check_extension_identity(tmp), ["extension_permissions_differ"])
+            self.write(tmp, permissions=["nativeMessaging", "tabs", "storage", "debugger"])
+            self.assertEqual(w.check_extension_identity(tmp), ["extension_permissions_differ"])
+            self.write(tmp, host_permissions=["<all_urls>"])
+            self.assertEqual(w.check_extension_identity(tmp), ["extension_host_permissions_differ"])
+            self.assertEqual(w.check_extension_identity(os.path.join(tmp, "none")),
+                             ["extension_manifest_unreadable"])
+
+    def test_loaded_copy_must_match_the_candidate_zip(self):
+        import zipfile
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = self.write(os.path.join(tmp, "ext"))
+            zp = os.path.join(tmp, "c.zip")
+            with zipfile.ZipFile(zp, "w") as zf:
+                zf.writestr("transport/extension/manifest.json", raw + b" ")
+            self.assertEqual(w.check_extension_identity(os.path.join(tmp, "ext"), zp),
+                             ["extension_manifest_differs_from_candidate"])
+
+    def test_repository_extension_is_the_candidate_two_extension(self):
+        self.assertEqual(w.check_extension_identity(os.path.join(w.REPO, "transport", "extension")), [])
+
+
 if __name__ == "__main__":
     unittest.main()

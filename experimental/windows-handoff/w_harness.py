@@ -554,12 +554,50 @@ def check_installed_identity(install_dir, zip_path, host_name="com.agentrelay.ho
     return {"ok": not problems, "problems": problems[:20], "checked": len(files)}
 
 
+# Candidate 2 extension identity (P0-A: bounded reconnects need chrome.storage.session).
+EXPECTED_EXTENSION_VERSION = "1.0.3"
+EXPECTED_EXTENSION_PERMISSIONS = ("nativeMessaging", "storage", "tabs")
+EXPECTED_HOST_PERMISSIONS = ("https://chatgpt.com/*", "https://muse.ai/*")
+
+
+def check_extension_identity(ext_dir, zip_path=None):
+    """Version and exact permissions of an extension directory; with ``zip_path`` the
+    manifest must also be byte-identical to the candidate's. Returns a list of problems."""
+    import zipfile
+    problems = []
+    path = os.path.join(ext_dir, "manifest.json")
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read()
+        manifest = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError):
+        return ["extension_manifest_unreadable"]
+    if manifest.get("version") != EXPECTED_EXTENSION_VERSION:
+        problems.append("extension_version_is_%s" % str(manifest.get("version"))[:20])
+    if tuple(sorted(manifest.get("permissions") or [])) != EXPECTED_EXTENSION_PERMISSIONS:
+        problems.append("extension_permissions_differ")
+    if tuple(sorted(manifest.get("host_permissions") or [])) != EXPECTED_HOST_PERMISSIONS:
+        problems.append("extension_host_permissions_differ")
+    if zip_path:
+        with zipfile.ZipFile(zip_path) as zf:
+            if zf.read("transport/extension/manifest.json") != raw:
+                problems.append("extension_manifest_differs_from_candidate")
+    return problems
+
+
 def cmd_ident(args):
     result = check_installed_identity(args.install_dir, args.zip, args.host_name)
+    ext_problems = check_extension_identity(os.path.join(args.install_dir, "transport", "extension"))
+    if getattr(args, "ext_dir", None):
+        # The copy Chrome actually loads ($Ext, made by make_test_extension.py).
+        ext_problems += ["loaded:" + p for p in check_extension_identity(args.ext_dir, args.zip)]
     checks = dict(result, install_dir_is_candidate_not_rc14=(
         os.path.normcase(os.path.abspath(args.install_dir)) != os.path.normcase(
-            os.path.abspath(os.path.join(os.path.expanduser("~"), "agent-relay-skill")))))
-    ok = result["ok"] and checks["install_dir_is_candidate_not_rc14"]
+            os.path.abspath(os.path.join(os.path.expanduser("~"), "agent-relay-skill")))),
+        extension_identity_problems=ext_problems,
+        extension_expected={"version": EXPECTED_EXTENSION_VERSION,
+                            "permissions": list(EXPECTED_EXTENSION_PERMISSIONS)})
+    ok = result["ok"] and checks["install_dir_is_candidate_not_rc14"] and not ext_problems
     label = environment_label(args.simulate)
     path = os.path.join(task_dir(args.root, "W0"), "identity-%s.json" % datetime.datetime.now().strftime("%H%M%S"))
     body = {"environment": label, "identity": "PASS" if ok else "FAIL", "checks": checks}
@@ -901,6 +939,7 @@ def build_parser():
     p.add_argument("--install-dir", required=True)
     p.add_argument("--zip", required=True)
     p.add_argument("--host-name", default="com.agentrelay.host.rc15")
+    p.add_argument("--ext-dir", default=None, help="the extension directory Chrome loads ($Ext)")
     p.set_defaults(fn=cmd_ident)
     p = sub.add_parser("w6-run")
     p.add_argument("--node", required=True)
