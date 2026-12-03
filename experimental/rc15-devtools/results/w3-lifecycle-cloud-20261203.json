@@ -1,0 +1,132 @@
+{
+ "after_close": {
+  "profile_exit_type": "Normal",
+  "test_browser_processes": 0,
+  "unrelated_browser_still_running": true
+ },
+ "authority": "none",
+ "chrome": "151.0.7922.10",
+ "environment": "cloud_linux_headless",
+ "fixed_settle30_fresh": [
+  {
+   "first_listed_after_seconds": 1.9,
+   "polls": 2,
+   "sw": "pass",
+   "worker_state": "active"
+  },
+  {
+   "first_listed_after_seconds": 1.9,
+   "polls": 2,
+   "sw": "pass",
+   "worker_state": "active"
+  },
+  {
+   "first_listed_after_seconds": 1.9,
+   "polls": 2,
+   "sw": "pass",
+   "worker_state": "active"
+  },
+  {
+   "first_listed_after_seconds": 1.8,
+   "polls": 2,
+   "sw": "pass",
+   "worker_state": "active"
+  }
+ ],
+ "mcp": "chrome-devtools-mcp 1.15.0",
+ "mcp_killed": {
+  "browser_after_5s": 0,
+  "browser_before": 1
+ },
+ "note": "NOT Windows evidence; local fixture pages only; no real accounts",
+ "old_single_sample_fresh": [
+  "not_listed",
+  "not_listed",
+  "not_listed",
+  "not_listed"
+ ],
+ "old_titled_tabs": {
+  "pages": "unparseable",
+  "sw": "unparseable"
+ },
+ "persistent_mcp": {
+  "browser_processes_for_profile": 1,
+  "final_host_signal": "native_host_not_registered",
+  "final_reconnect_attempts": 124,
+  "idle_trace_10s": [
+   "active",
+   "active",
+   "active",
+   "active",
+   "active",
+   "active",
+   "active",
+   "active",
+   "active",
+   "active",
+   "active",
+   "active"
+  ],
+  "readiness": {
+   "first_listed_after_seconds": 1.9,
+   "polls": 2,
+   "worker_state": "active"
+  },
+  "tabs_after_rounds": {
+   "browser_internal": 1,
+   "extension_page": 0,
+   "web_page": 2
+  },
+  "w3_rounds": [
+   {
+    "page_kinds": {
+     "browser_internal": 1,
+     "extension_page": 0,
+     "web_page": 2
+    },
+    "same_browser_pid": true,
+    "service_worker": "pass",
+    "w3_simulated_label": "FAIL",
+    "worker_state": "active"
+   },
+   {
+    "page_kinds": {
+     "browser_internal": 1,
+     "extension_page": 0,
+     "web_page": 2
+    },
+    "same_browser_pid": true,
+    "service_worker": "pass",
+    "w3_simulated_label": "FAIL",
+    "worker_state": "active"
+   },
+   {
+    "page_kinds": {
+     "browser_internal": 1,
+     "extension_page": 0,
+     "web_page": 2
+    },
+    "same_browser_pid": true,
+    "service_worker": "pass",
+    "w3_simulated_label": "FAIL",
+    "worker_state": "active"
+   }
+  ]
+ },
+ "recorded_utc": "2026-12-03",
+ "schema": "rc15-w3-lifecycle-evidence-v1",
+ "second_mcp_same_profile": {
+  "first_listed_after_seconds": null,
+  "polls": 1,
+  "reason": "profile_in_use",
+  "status": "unavailable",
+  "waited_seconds": 0.6,
+  "window_seconds": 10.0,
+  "worker_state": "unavailable"
+ },
+ "startup_pages_kinds": {
+  "browser_internal": 1,
+  "extension_page": 0,
+  "web_page": 0
+ }
+}

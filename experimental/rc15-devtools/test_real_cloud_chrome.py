@@ -220,3 +220,60 @@ class RealRecovery(unittest.TestCase):
         self.assertEqual(check_pages(session, EXT_ID)["status"], "unavailable")
         self.assertLess(time.monotonic() - started, 30)
         self.assertEqual(session.state, "unavailable")
+
+
+TITLED = b"<title>Fixture (titled) page</title><p>x</p>"
+
+
+class TitledHandler(Handler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.end_headers()
+        self.wfile.write(TITLED)
+
+
+@unittest.skipUnless(all(os.environ.get(k) for k in NEEDED),
+                     "real cloud Chrome not configured (opt-in)")
+class RealLifecycle(unittest.TestCase):
+    """W3 root causes against the real server: titled pages, launch race, profile reuse."""
+
+    def test_fresh_profile_titled_tabs_and_single_owner(self):
+        import shutil
+        import tempfile
+        from devtools_diagnostics import observe_service_worker
+        from devtools_session import create_dedicated_profile
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TitledHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        profile = create_dedicated_profile(os.path.join(tempfile.mkdtemp(), "profile"))
+        flags = ("--executablePath=" + os.environ["RC15_REAL_CHROME"], "--chromeArg=--no-sandbox",
+                 "--chromeArg=--disable-crash-reporter",
+                 "--chromeArg=--load-extension=" + os.environ["RC15_REAL_EXT"],
+                 "--chromeArg=--disable-features=DisableLoadExtensionCommandLineSwitch")
+        session = DevToolsSession(os.environ["RC15_REAL_NODE"], os.environ["RC15_REAL_ENTRY"],
+                                  extra_flags=flags, dedicated_profile=profile, timeout=60)
+        session.start()
+        try:
+            report = collect(session, EXT_ID, "cloud_linux_headless", settle_seconds=30)
+            self.assertEqual(report["checks"]["service_worker"]["status"], "pass")
+            self.assertEqual(report["checks"]["service_worker"]["worker_state"], "active")
+            self.assertTrue(report["checks"]["pages"]["only_internal_pages"])  # upstream about:blank
+            url = "http://127.0.0.1:%d/t" % server.server_address[1]
+            session._client.request("tools/call", {"name": "new_page", "arguments": {"url": url}})
+            pages = check_pages(session, EXT_ID)
+            self.assertEqual(pages["status"], "pass")  # was 'unparseable' with any titled tab
+            self.assertEqual(pages["page_kinds"]["web_page"], 1)
+            self.assertNotIn("Fixture", json.dumps(pages))
+            second = DevToolsSession(os.environ["RC15_REAL_NODE"], os.environ["RC15_REAL_ENTRY"],
+                                     extra_flags=flags, dedicated_profile=profile, timeout=60)
+            second.start()
+            try:
+                summary, _ = observe_service_worker(second, EXT_ID, 10)
+                self.assertEqual(summary["reason"], "profile_in_use")
+            finally:
+                second.close()
+            self.assertEqual(check_pages(session, EXT_ID)["page_kinds"]["web_page"], 1)  # tab survived
+        finally:
+            session.close()
+            server.shutdown()
+            shutil.rmtree(os.path.dirname(profile), ignore_errors=True)

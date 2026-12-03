@@ -98,6 +98,14 @@ py -3 experimental\windows-handoff\w_harness.py --root $Root w1 --dist
 ```
 预期:核心套件在源码仓库和在 `build_dist` 生成的干净发行目录里都 `failures=0 errors=0`(云端 Linux 参考:发行目录内 327 项通过,7 项跳过)。
 PASS:两次都零失败零错误。FAIL:任何失败;记录失败测试名,**不要改测试**。Windows 专有失败(如路径、换行、BAT)是重要发现,原样记录。
+失败时(P0-C):`result.json` 的 `core_failing_tests` / `dist_failing_tests` 记录失败测试的编号,完整输出保存在同目录的 `w1-core-output.txt` / `w1-dist-output.txt`。把这三个文件和每个失败测试的单独复现结果一起交回:
+```powershell
+Set-Location "$Root\repo"
+py -3 -m unittest -v <失败测试编号,例如 tests.test_install.TestX.test_y> 2>&1 | Tee-Object "$Root\w1-repro-src.txt"
+Set-Location (Get-ChildItem "$Root\dist-*" | Select-Object -Last 1).FullName
+py -3 -m unittest -v <同一编号> 2>&1 | Tee-Object "$Root\w1-repro-dist.txt"
+```
+旧的 W1 失败如果没有这些文件:`$Root\repo\tests\test-output-rc4.txt`(源码运行)和 `$Root\dist-<日期>\tests\test-output-rc4.txt`(发行目录运行)是 `run_tests.py` 自己写的原始日志,用 `Select-String -Path <文件> -Pattern '^(FAIL|ERROR):'` 取出测试名。
 恢复:删除 `$Root\dist-*` 后重跑。
 
 ### W2 上游 MCP 启动、清理、探针
@@ -114,30 +122,42 @@ PASS:以上全部成立,且两条命令都在 60 秒内结束。FAIL:探针非 p
 恢复:`Get-Process chrome | Where-Object { $_.StartTime -gt <测试开始时间> } | Stop-Process`(只停测试期间启动的进程,不要停你自己的浏览器)。
 记录:`record --task W2 --status ...`(此项无自动评估,因为残留检查依赖你的机器)。
 
-### W3 扩展与 Service Worker(有头 Chrome,专用配置)
+### W3 扩展与 Service Worker(有头 Chrome,专用配置,持久会话)
+W3–W6、W11、W12 的观察一律在**一个持久会话**里做(根因与证据:`experimental/rc15-devtools/W3-LIFECYCLE.md`)。一次 `diagnose` 会启动一个新 Chrome 并在结束时关掉它,而且上游总会额外打开 `about:blank`,覆盖"启动时打开特定网页"的设置。
 ```powershell
-py -3 experimental\windows-handoff\w_harness.py --root $Root diagnose --task W3 --node $Node --entry $Entry --profile "$Root\profile" --headed
+# 先只关闭使用 "$Root\profile" 的 Chrome 窗口
+New-Item -ItemType File -Force "$Root\s1.txt" | Out-Null
+py -3 experimental\windows-handoff\w_harness.py --root $Root session --node $Node --entry $Entry --profile "$Root\profile" --headed --control-file "$Root\s1.txt"
+# 另一个 PowerShell 窗口(等第一个窗口输出 "session": "ready" 之后):
+Add-Content "$Root\s1.txt" "pages"
+Add-Content "$Root\s1.txt" "w3"
 ```
-PASS:`extension=pass`,`service_worker=pass` 且 `worker_listed=true`。
-说明:MV3 Service Worker 可能休眠而未列出。先在测试账号的 chatgpt.com 页面刷新一次再重试,最多 3 次;3 次都未列出才 FAIL(`not_listed`)。
+PASS:`extension=pass`,`service_worker=pass` 且 `worker_listed=true`(判定没有改)。
+未列出时:在**会话窗口**打开 `chrome://extensions`,重新加载 "Agent Relay Browser Adapter"(触发 `onInstalled`,Worker 随之启动),然后再输入 `w3`;同一浏览器内最多 3 次。3 次都未列出才 FAIL(`not_listed`,并记下 `worker_state`)。刷新聊天页**不会**唤醒 Worker:`content.js` 只在一条回复完成时才给它发消息。
+报告 `profile_in_use`:还有别的 Chrome 窗口在使用测试配置,关闭它后重新启动会话,不要循环重试。
 
 ### W4 Native Host 信号(候选包,连接名 `com.agentrelay.host.rc15`)
 候选包的解压目录记作 `$Src`,安装目录 `$Cand`,候选专用扩展目录 `$Root\cand-ext`(见 CODEX-HANDOFF 的"候选包安装")。顺序固定:先**未注册**,再**注册**。
 ```powershell
-# 4a 未注册:扩展已按 cand-ext 加载,但还没运行 install.py
-py -3 experimental\windows-handoff\w_harness.py --root $Root diagnose --task W4 --node $Node --entry $Entry --profile "$Root\profile" --headed --expect-host-signal native_host_not_registered
-# 4b 注册:在 $Src 里安装(并存、不覆盖 RC14),然后重载扩展或重启测试 Chrome
+# 4a 未注册(仍在 W3 的会话 S1 中;扩展已按 cand-ext 加载,但还没运行 install.py)
+Add-Content "$Root\s1.txt" "w4 native_host_not_registered"
+Add-Content "$Root\s1.txt" "quit"
+# 4b 注册:在 $Src 里安装(并存、不覆盖 RC14)
 Set-Location $Src
 py -3 install.py --dest $Cand --host-name com.agentrelay.host.rc15      # 记下一次性 PIN,写入 $Root\pin.txt 前先确认该文件不会被提交
 Set-Location "$Root\repo"
-py -3 experimental\windows-handoff\w_harness.py --root $Root diagnose --task W4 --node $Node --entry $Entry --profile "$Root\profile" --headed --expect-host-signal native_host_connected
+# 新会话 S2(新浏览器,控制台日志从零开始,所以 4b 的重连计数不受 4a 影响);W5 及后续任务都用 S2
+New-Item -ItemType File -Force "$Root\s2.txt" | Out-Null
+py -3 experimental\windows-handoff\w_harness.py --root $Root session --node $Node --entry $Entry --profile "$Root\profile" --headed --skill-root $Cand --max-minutes 300 --control-file "$Root\s2.txt"
+Add-Content "$Root\s2.txt" "w4 native_host_connected"
 ```
 PASS:4a、4b 的期望都成立;4b 重连次数 ≤ 1。W4 的 `result.json` 以最后一次为准,两次证据文件都保留。
 恢复:`py -3 "$Cand\uninstall.py" --dest $Cand`(只删候选自己的注册表项和文件,RC14 不受影响)。
 
 ### W5 真实页面输入框识别(不发消息)
+在会话 S2 的窗口里打开并登录测试账号的 chatgpt.com 与 muse.ai(各一个标签页),然后:
 ```powershell
-py -3 experimental\windows-handoff\w_harness.py --root $Root diagnose --task W5 --node $Node --entry $Entry --profile "$Root\profile" --headed
+Add-Content "$Root\s2.txt" "w5"
 ```
 PASS:chatgpt 与 muse 各至少一个页面且 `composer_count ≥ 1`。
 同时人工记录(写进 `note`):`selector_fallback_groups` 非空(页面已变,RC14 选择器只靠后备命中)、`composer_kind`(`rich_contenteditable` 即富文本输入框)、`ambiguous_composer`、`*_tabs` 是否出现歧义。这些是发现,不影响 PASS,但**必须如实写入**。
@@ -221,7 +241,7 @@ py -3 "$Cand\transport\adapter.py" --skill-root $Cand health --site chatgpt
 py -3 "$Cand\transport\adapter.py" --skill-root $Cand health --site muse
 py -3 "$Cand\orchestrator\run.py" --skill-root $Cand create --topic "RC15 W11 relay" --project-id P-W11 --mode discussion
 ```
-按 `docs\START-HERE-English.md` 的工作流用 `advance` 推进 3 轮;每条发出的文本用预设格式 `RC15-ACCEPT-W11-R<轮次>-<8位hex>`,回复必须是真实模型回复(不得伪造、不得复用)。每轮前后各运行一次 `diagnose --task W5` 存证(只观察)。
+按 `docs\START-HERE-English.md` 的工作流用 `advance` 推进 3 轮;每条发出的文本用预设格式 `RC15-ACCEPT-W11-R<轮次>-<8位hex>`,回复必须是真实模型回复(不得伪造、不得复用)。每轮前后各在会话 S2 输入一次 `w5` 存证(只观察;接力与诊断用同一个浏览器,不要另开 `diagnose`)。
 PASS(全部成立):
 - 6 次发送、6 次真实回复,每条有 Native Host 回执,作者、`message_id`、内容哈希正确,nonce 全部唯一;
 - `py -3 "$Cand\orchestrator\file_log.py" verify --log "$Cand\orchestrator\state\discussion.jsonl"` 输出 `"ok": true`;
@@ -232,7 +252,7 @@ FAIL:少于 6/6,或出现重复、`UNCERTAIN` 被自动重发、作者错误。�
 
 ### W12 长时间无人值守(默认 2 小时)
 ```powershell
-py -3 experimental\windows-handoff\w_harness.py --root $Root soak --node $Node --entry $Entry --profile "$Root\profile" --hours 2 --interval 60
+Add-Content "$Root\s2.txt" "soak 2 60"      # 在会话 S2 中运行,W14 的接力跑在同一个浏览器里
 ```
 期间:不要操作该 Chrome;`$Cand` 保持运行(同时进行 W14,见下);每 30 分钟用 `$Cand` 的 `run.py status` 与 `adapter.py health` 各查一次并记录(只读)。**W12 只证明 MCP 诊断两小时稳定,不证明两小时真实协作能力,后者只看 W14。**
 PASS:soak `completed` 且 `mcp_unavailable_rounds=0`;无 `flapping`/`reconnect_storm`;健康检查全程 ok;结束时没有残留的 node/chrome(同 W2 检查)。
@@ -283,6 +303,8 @@ py -3 experimental\windows-handoff\w_harness.py --root $Root verdict
 |---|---|
 | `list_pages` 报 target closed | 确认 `HOME`/`USERPROFILE` 可写;关闭其他占用同一专用配置的 Chrome |
 | `forbidden_flag` / `profile_not_dedicated` | 这是安全守卫生效,不是故障;用 `devtools_profile.py` 重新创建专用目录 |
-| 专用配置被占用 | 完全退出 Chrome(任务管理器确认),再运行 |
+| 专用配置被占用 / `profile_in_use` | 只关闭使用测试配置的 Chrome 窗口,再启动会话;W3–W14 期间只保留一个会话 |
+| 只看到 `about:blank` / `only_internal_pages=true` | 上游行为(Puppeteer 追加 `about:blank`,覆盖启动页设置)。在会话窗口里手动打开测试站点 |
+| `worker_state=not_observed` | 在会话窗口 `chrome://extensions` 重新加载扩展后再 `w3`(最多 3 次);不要刷新聊天页代替 |
 | MCP 反复 `unavailable` | 熔断已打开(最多重连 2 次);修复原因后重新运行命令即可,不要循环重试 |
 | 任何 `UNCERTAIN` | 停止,不重发,记录 nonce,走 RC14 对账流程 |
