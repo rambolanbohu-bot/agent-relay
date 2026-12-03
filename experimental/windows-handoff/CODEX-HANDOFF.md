@@ -82,7 +82,7 @@ MCP 安装、专用配置、证据目录规则见下面"任务书正文"的第 1
 ## 5. 证据保存与失败恢复
 
 - 证据目录:`$Root\evidence\<YYYYMMDD>\W<n>\`,每项至少有 `result.json`;诊断证据 `evidence-*.json`(已脱敏,`authority:"none"`)。
-- 手工结论:`w_harness.py --root $Root record --task Wn --status PASS|FAIL|BLOCKED --note "<150 字内,不含聊天内容>"`。
+- 手工结论:`w_harness.py --root $Root record --task Wn --status PASS|FAIL|BLOCKED --note "<80 字符内,不含聊天内容>"`。
 - 任何一项失败:**记录原样的失败现象与退出码,不要修改代码或测试,不要重试到通过**;只允许按该任务的"恢复"栏做清理后重跑**一次**,两次结果都要写进 note。
 - 出现 `UNCERTAIN`:停止该任务,不重发同一 nonce,按 RC14 对账流程处理。
 - 全部结束后:`py -3 "$Cand\uninstall.py" --dest $Cand`;关闭并删除 `$Root\profile`、`$Cand`、`$Ext`;`$Root\evidence` 保留给用户。
@@ -189,10 +189,14 @@ py -3 "$Cand\orchestrator\run.py" --skill-root $Cand executors                  
 ## 2. 任务
 
 状态只能是 `PASS / FAIL / NOT_RUN / BLOCKED`。最终判定:W1–W14 全部 PASS 才是 `ACCEPTED`,否则 `NOT_ACCEPTED`。(W1–W10 为原任务,W11–W13 为第三阶段新增,W14 为第五阶段新增:两小时真实持续接力,与 W12 的诊断稳定性**分别判定,互相不能替代**。)
-记录手工结论:`w_harness.py --root $Root record --task Wn --status PASS|FAIL|BLOCKED --note "<150字内,不含聊天内容>"`。
+记录手工结论:`w_harness.py --root $Root record --task Wn --status PASS|FAIL|BLOCKED --note "<80字符内,不含聊天内容>"`。
 
 ### W0 环境报告(前置)
 `py -3 experimental\windows-handoff\w_harness.py --root $Root env`
+
+首次独立验收在基线 `6fb9e7ba1b09872da9ae677d38f2a00aa933099a` 因 `evidence_leak` 中止。
+恢复时复用已有验收根目录，从含修复的干净检出运行 W0；核对 `result.json` 中的完整提交 SHA、候选 ZIP SHA-256 和 `git_dirty=false`，再继续 W1。候选 ZIP 沿用原件，W1–W14 仍须在 Windows 真机执行。
+
 PASS:平台 win32,工作树无改动(`git_dirty=false`)。
 
 ### W1 复现 RC14 基线与 RC15 核心测试
@@ -251,7 +255,7 @@ PASS:chatgpt 与 muse 各至少一个页面且 `composer_count ≥ 1`。
 ```powershell
 # 终端 A:有界采样(默认 10 分钟,上限 30 分钟),每 3 秒一对样本,chatgpt 与 muse 各跑一轮(分两次运行)
 py -3 experimental\windows-handoff\w_harness.py --root $Root w6-run --node $Node --entry $Entry --profile "$Root\profile" --skill-root $Cand --site chatgpt --samples "$Root\w6-chatgpt.jsonl" --minutes 10
-# 终端 B(同时):用 RC14 发送至少 10 条预设消息(RC15-ACCEPT-W6-<hex>),让页面经历"空闲→生成中→完成"多次
+# 终端 B(同时):用已安装的 RC15 候选（`$Cand`）发送至少 10 条预设消息(RC15-ACCEPT-W6-<hex>),让页面经历"空闲→生成中→完成"多次
 # 采样结束后把完成真值补进样本(用回执),再打分:
 py -3 experimental\windows-handoff\w_harness.py --root $Root w6-annotate --samples "$Root\w6-chatgpt.jsonl" --outbox "$Cand\orchestrator\state\native_host\outbox.jsonl"
 py -3 experimental\windows-handoff\w_harness.py --root $Root w6-score --samples "$Root\w6-chatgpt.jsonl.annotated"
@@ -269,6 +273,8 @@ FAIL 处理:原样记录指标与 `reasons`,**不要改 `content.js` 或阈值**
 ```powershell
 py -3 experimental\windows-handoff\w_harness.py --root $Root leakscan
 ```
+W7 与写入使用同一规则扫描证据 JSON 的键、值、备注和嵌套内容。保留本次 W0 使用的检出，以便复核提交 SHA。
+
 PASS:输出 `{"leaks": []}`,且人工抽查两个 `evidence-*.json`:无 URL、标题、邮箱、令牌、聊天文本。FAIL:任何命中。命中证据文件立即删除。
 然后 `record --task W7 --status PASS|FAIL`。
 
@@ -278,11 +284,11 @@ PASS:输出 `{"leaks": []}`,且人工抽查两个 `evidence-*.json`:无 URL、�
 |---|---|---|---|
 | a | 关闭并重开 chatgpt 标签页 | 页面计数恢复,不报告歧义 | `$Cand` 的 `run.py status` 正常 |
 | b | 等 Service Worker 休眠(约 30 秒无活动) | `service_worker.status` 可为 `not_listed`(不是失败) | 之后 `health` 仍 ok |
-| c | 同站再开第二个 chatgpt 标签页 | `ambiguous_chatgpt_tabs=true` | RC14 适配器报 `ambiguous_site_tabs_explicit_binding_required`,不发送 |
+| c | 同站再开第二个 chatgpt 标签页 | `ambiguous_chatgpt_tabs=true` | 候选适配器报 `ambiguous_site_tabs_explicit_binding_required`,不发送 |
 | d | 刷新页面中途 | 控制台/网络计数变化 | 不产生重复消息 |
 | e | 关闭 Chrome 再启动 | 诊断先 `unavailable` 后恢复 | 未确认发送保持 `UNCERTAIN` |
-| f | **焦点隔离**:先把一个无关窗口(如记事本)置前,运行诊断 `diagnose --task W5`,再运行一次 RC14 后台发送 | 诊断的 `page_focused`/`page_hidden` 只是读数;前台窗口不变 | 用下方 PowerShell 记录前后前台窗口标题,必须相同;Chrome 窗口没有跳到前台 |
-| g | **多窗口**:在另一个 Chrome 窗口里开第二个 chatgpt 标签页 | `ambiguous_chatgpt_tabs=true` | RC14 适配器拒绝发送(需要显式绑定),不向错误标签页发送 |
+| f | **焦点隔离**:先把一个无关窗口(如记事本)置前,运行诊断 `diagnose --task W5`,再运行一次 候选后台发送 | 诊断的 `page_focused`/`page_hidden` 只是读数;前台窗口不变 | 用下方 PowerShell 记录前后前台窗口标题,必须相同;Chrome 窗口没有跳到前台 |
+| g | **多窗口**:在另一个 Chrome 窗口里开第二个 chatgpt 标签页 | `ambiguous_chatgpt_tabs=true` | 候选适配器拒绝发送(需要显式绑定),不向错误标签页发送 |
 
 前台窗口记录(只记录标题长度和哈希,不要保存标题原文,可能含私人信息):
 ```powershell

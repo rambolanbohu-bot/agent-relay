@@ -82,7 +82,7 @@ MCP 安装、专用配置、证据目录规则见下面"任务书正文"的第 1
 ## 5. 证据保存与失败恢复
 
 - 证据目录:`$Root\evidence\<YYYYMMDD>\W<n>\`,每项至少有 `result.json`;诊断证据 `evidence-*.json`(已脱敏,`authority:"none"`)。
-- 手工结论:`w_harness.py --root $Root record --task Wn --status PASS|FAIL|BLOCKED --note "<150 字内,不含聊天内容>"`。
+- 手工结论:`w_harness.py --root $Root record --task Wn --status PASS|FAIL|BLOCKED --note "<80 字符内,不含聊天内容>"`。
 - 任何一项失败:**记录原样的失败现象与退出码,不要修改代码或测试,不要重试到通过**;只允许按该任务的"恢复"栏做清理后重跑**一次**,两次结果都要写进 note。
 - 出现 `UNCERTAIN`:停止该任务,不重发同一 nonce,按 RC14 对账流程处理。
 - 全部结束后:`py -3 "$Cand\uninstall.py" --dest $Cand`;关闭并删除 `$Root\profile`、`$Cand`、`$Ext`;`$Root\evidence` 保留给用户。

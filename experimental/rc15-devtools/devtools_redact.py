@@ -21,6 +21,9 @@ BEARER_RE = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=\-]{8,}")
 SECRET_PAIR_RE = re.compile(
     r"(?i)\b(token|secret|password|passwd|pin|cookie|set-cookie|authorization|"
     r"api[_-]?key|session)\b\s*[:=]\s*\S+")
+SECRET_KEY_RE = re.compile(
+    r"(?i)(?:token|secret|password|passwd|pin|cookie|set[-_]cookie|authorization|"
+    r"api[_-]?key|session)")
 LONG_TOKEN_RE = re.compile(r"\b[A-Za-z0-9_\-+/=]{32,}\b")
 
 MAX_STRING = 80
@@ -80,7 +83,10 @@ def find_leaks(obj, _path="$"):
             if not isinstance(key, str) or len(key) > 60:
                 leaks.append((_path, "bad_key"))
                 continue
-            leaks.extend(find_leaks(value, _path + "." + key))
+            leaks.extend(find_leaks(key, _path + ".<key>"))
+            if SECRET_KEY_RE.fullmatch(key):
+                leaks.append((_path + ".<key>", "credential"))
+            leaks.extend(find_leaks(value, _path + ".<value>"))
     elif isinstance(obj, (list, tuple)):
         for index, value in enumerate(obj):
             leaks.extend(find_leaks(value, "%s[%d]" % (_path, index)))

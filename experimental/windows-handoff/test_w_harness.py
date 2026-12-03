@@ -2,6 +2,9 @@
 import json
 import os
 import sys
+import subprocess
+from pathlib import Path
+from unittest.mock import patch
 import tempfile
 import unittest
 
@@ -118,10 +121,6 @@ class EvaluationTests(unittest.TestCase):
         self.assertIsNone(w.parse_unittest_counts("nothing"))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class HandoffTests(unittest.TestCase):
     INFO = {"FREEZE_COMMIT": "1d84bba2c0e34b10881313630ee4bcf9fecf4386", "SOURCE_COMMIT": "a" * 40,
             "ZIP_NAME": "rc15-candidate-aaaaaaa.zip", "ZIP_SHA256": "b" * 64}
@@ -217,7 +216,7 @@ class QuantifiedW6Tests(unittest.TestCase):
     def test_too_few_or_one_sided_samples_fail(self):
         self.assertIn("too_few_samples", w.score_w6(self.good()[:10])["reasons"])
         one_sided = [_pair(False, "idle") for _ in range(40)]
-        self.assertIn("not_enough_samples_per_generation_state", w.score_w6(one_sided)["reasons"])
+        self.assertIn("too_few_per_generation_state", w.score_w6(one_sided)["reasons"])
 
     def test_misclassified_generation_state_fails(self):
         pairs = self.good()
@@ -349,15 +348,95 @@ class W6CollectionTests(unittest.TestCase):
         self.assertEqual(w.find_health_truth({"streaming": "yes"}), {})
 
     def test_completion_truth_comes_from_receipts_only(self):
-        lines = [json.dumps({"ts": "2026-12-03T00:00:10+00:00", "origin": "x",
-                             "msg": {"type": "send_result", "ok": True}}),
-                 "not json",
-                 json.dumps({"ts": "2026-12-03T00:00:30+00:00", "type": "reply_complete"}),
-                 json.dumps({"ts": "2026-12-03T00:01:10+00:00", "type": "send_result", "ok": True}),
-                 json.dumps({"ts": "2026-12-03T00:01:00+00:00", "type": "send_result", "ok": False})]
-        events = w.parse_outbox_events(lines)
-        self.assertEqual([k for _t, k in events], ["sent", "complete", "sent"])
-        mk = lambda t: {"t": t, "truth": {"completed": None}}
-        out = w.annotate_completed([mk("2026-12-03T00:00:05+00:00"), mk("2026-12-03T00:00:20+00:00"),
-                                    mk("2026-12-03T00:00:40+00:00"), mk("2026-12-03T00:01:20+00:00")], events)
+        def line(second, kind, site="chatgpt.com", **extra):
+            return json.dumps({
+                "ts": "2026-12-03T00:00:%02d+00:00" % second,
+                "direction": "extension_to_coordinator",
+                "envelope": dict(type=kind, origin="https://" + site, **extra),
+            })
+
+        events = w.parse_outbox_events([
+            line(10, "send_result", ok=True), "not json",
+            line(20, "reply_complete", site="muse.ai"),
+            line(30, "reply_complete"),
+            line(45, "send_result", ok=False),
+            line(50, "send_result", ok=True),
+        ])
+        samples = [{"t": "2026-12-03T00:00:%02d+00:00" % second,
+                    "site": "chatgpt", "truth": {}} for second in (5, 20, 40, 55)]
+        out = w.annotate_completed(samples, events)
         self.assertEqual([s["truth"]["completed"] for s in out], [None, False, True, False])
+
+
+class EvidenceRegressionTests(unittest.TestCase):
+    def test_full_w0_command_then_w7_scan(self):
+        with tempfile.TemporaryDirectory() as root:
+            cmd = [sys.executable, w.__file__, "--root", root]
+            windows = sys.platform == "win32"
+            if not windows:
+                cmd.append("--simulate")
+            done = subprocess.run(cmd + ["env"], cwd=w.REPO, capture_output=True,
+                                  text=True, encoding="utf-8", timeout=180)
+            report = json.loads(done.stdout)
+            path = Path(report["file"])
+            evidence = json.loads(path.read_text(encoding="utf-8"))
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=w.REPO, text=True).strip()
+            self.assertEqual(evidence["checks"]["git_sha"], head)
+            self.assertEqual(evidence["checks"]["candidate_zip_sha256"], w.CANDIDATE_SHA256)
+            self.assertEqual(evidence["environment"], "windows_real_chrome" if windows else "simulated")
+            self.assertEqual(done.returncode, 0 if report["W0"] == "PASS" else 1)
+            if not windows:
+                self.assertEqual(report["W0"], "FAIL")
+            scan = subprocess.run(cmd + ["leakscan", "--date", path.parents[1].name],
+                                  capture_output=True, text=True, timeout=90)
+            self.assertEqual((scan.returncode, json.loads(scan.stdout)), (0, {"leaks": []}))
+
+    def test_fixed_baseline_resolves_to_local_commit(self):
+        if w.local_commit(w.ACCEPTANCE_BASELINE) is None:
+            self.skipTest("acceptance baseline unavailable in a shallow checkout")
+        with tempfile.TemporaryDirectory() as root:
+            w.write_result(root, "W0", "FAIL", {"git_sha": w.ACCEPTANCE_BASELINE}, simulate=True)
+            self.assertEqual(w.main(["--root", root, "leakscan"]), 0)
+
+    def test_write_and_rescan_reject_same_sensitive_values(self):
+        cases = (
+            ({"git_sha": "a" * 40}, "", "W0"),
+            ({"candidate_zip_sha256": "a" * 64}, "", "W0"),
+            ({"outer": {"git_sha": w.local_commit("HEAD")}}, "", "W0"),
+            ({"git_sha": w.local_commit("HEAD")}, "", "W1"),
+            ({}, "fingerprint " + "b" * 64, "W0"),
+            ({}, "ghp_" + "q" * 36, "W1"),
+            ({}, "Bearer fictitious-1234", "W1"),
+            ({"outer": [{"cookie": "fake"}]}, "", "W1"),
+            ({"outer": {"api_key": "fake"}}, "", "W1"),
+            ({"outer": {"authorization": "fake"}}, "", "W1"),
+            ({"outer": {"ghp_" + "z" * 36: True}}, "", "W1"),
+            ({}, "x" * 500 + " Cookie: fake", "W1"),
+        )
+        for checks, notes, task in cases:
+            with self.subTest(task=task), tempfile.TemporaryDirectory() as root:
+                with self.assertRaisesRegex(w.HarnessError, "evidence_leak"):
+                    w.write_result(root, task, "FAIL", checks, notes, simulate=True)
+                path = Path(w.task_dir(root, task)) / "result.json"
+                self.assertFalse(path.exists())
+                path.write_text(json.dumps(dict(task=task, checks=checks, notes=notes)), encoding="utf-8")
+                self.assertEqual(w.main(["--root", root, "leakscan"]), 1)
+
+    def test_windows_label_is_refused_off_windows(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(w.sys, "platform", "linux"):
+            self.assertEqual(w.main(["--root", root, "record", "--task", "W2", "--status", "PASS"]), 4)
+            self.assertFalse((Path(root) / "evidence").exists())
+
+    def test_known_failure_reasons_and_w1_dist_key_are_scannable(self):
+        cases = [
+            ("W1", {"dist_verify_exit": 1}),
+            ("W6", {"reasons": ["too_few_per_generation_state", "false_stable_before_completion"]}),
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            for task, checks in cases:
+                w.write_result(root, task, "FAIL", checks, simulate=True)
+            self.assertEqual(w.main(["--root", root, "leakscan"]), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

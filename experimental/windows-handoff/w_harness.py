@@ -27,6 +27,9 @@ from devtools_redact import find_leaks  # noqa: E402
 
 TASKS = tuple("W%d" % n for n in range(1, 15))
 STATUSES = ("PASS", "FAIL", "NOT_RUN", "BLOCKED")
+ACCEPTANCE_BASELINE = "6fb9e7ba1b09872da9ae677d38f2a00aa933099a"
+CANDIDATE_ZIP = "rc15-candidate-b156d5b.zip"
+CANDIDATE_SHA256 = "6a1860bad80c42a54740f3a18d165d51faf02e1f641e823177e80a5587338280"
 PINNED_MCP = "chrome-devtools-mcp@1.15.0"
 PINNED_INTEGRITY = "sha512-aTzn91oqq4e/uHE8NJvXF21yGS4svisILdBisKJ1jx1BZEuxRbuZTokCAYe2cD7KimB3MY/PTJH4gkIPMu67Pw=="
 
@@ -36,10 +39,10 @@ class HarnessError(Exception):
 
 
 def environment_label(simulate=False):
-    if sys.platform == "win32":
-        return "windows_real_chrome"
     if simulate:
         return "simulated"
+    if sys.platform == "win32":
+        return "windows_real_chrome"
     raise HarnessError("not_windows: refusing to write a windows_real_chrome result on " + sys.platform)
 
 
@@ -55,14 +58,49 @@ def task_dir(root, task, date=None):
     return path
 
 
+def local_commit(revision):
+    """Resolve a harness-selected revision against the local checkout."""
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    try:
+        result = subprocess.run(
+            ["git", "--no-replace-objects", "-C", REPO, "rev-parse", "--verify",
+             revision + "^{commit}"],
+            capture_output=True, text=True, encoding="ascii", errors="replace",
+            env=env, timeout=60, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    sha = result.stdout.rstrip("\r\n")
+    return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else None
+
+
+def find_evidence_leaks(body, *, w0_result=False):
+    """Scan the entire document, including keys, with fixed W0 metadata exceptions."""
+    if w0_result and isinstance(body, dict) and body.get("task") == "W0":
+        checks = body.get("checks")
+        if isinstance(checks, dict):
+            checks = dict(checks)
+            sha = checks.get("git_sha")
+            if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha):
+                if sha == local_commit("HEAD") or (
+                    sha == ACCEPTANCE_BASELINE and sha == local_commit(ACCEPTANCE_BASELINE)
+                ):
+                    checks["git_sha"] = None
+            if checks.get("candidate_zip_sha256") == CANDIDATE_SHA256:
+                checks["candidate_zip_sha256"] = None
+            if checks.get("pinned_mcp") == PINNED_MCP:
+                checks["pinned_mcp"] = None
+            body = dict(body, checks=checks)
+    return find_leaks(body)
+
+
 def write_result(root, task, status, checks=None, notes="", simulate=False, date=None):
     if status not in STATUSES:
         raise HarnessError("bad_status")
     label = environment_label(simulate)
     body = {"task": task, "status": status, "environment": label,
             "recorded_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "checks": checks or {}, "notes": str(notes)[:500]}
-    leaks = find_leaks({"checks": body["checks"]})
+            "checks": checks or {}, "notes": str(notes)}
+    leaks = find_evidence_leaks(body, w0_result=task == "W0")
     if leaks:
         raise HarnessError("evidence_leak")
     path = os.path.join(task_dir(root, task, date), "result.json")
@@ -139,9 +177,14 @@ def evaluate_diagnosis(task, report, expect_host_signal=None):
 
 
 def cmd_env(args):
-    info = {"platform": sys.platform, "python": sys.version.split()[0]}
+    info = {"platform": sys.platform, "python": sys.version.split()[0],
+            "git_sha": local_commit("HEAD") or "unavailable"}
+    try:
+        zip_sha = hash_file(os.path.join(REPO, "candidate", "rc15", CANDIDATE_ZIP))
+        info["candidate_zip_sha256"] = zip_sha if zip_sha == CANDIDATE_SHA256 else "mismatch"
+    except OSError:
+        info["candidate_zip_sha256"] = "unavailable"
     for name, cmd in (("node", ["node", "--version"]), ("npm", ["npm", "--version"]),
-                      ("git_sha", ["git", "-C", REPO, "rev-parse", "HEAD"]),
                       ("git_branch", ["git", "-C", REPO, "branch", "--show-current"]),
                       ("git_dirty", ["git", "-C", REPO, "status", "--porcelain"])):
         try:
@@ -150,7 +193,9 @@ def cmd_env(args):
         except (OSError, subprocess.TimeoutExpired):
             info[name] = "unavailable"
     info["pinned_mcp"] = PINNED_MCP
-    status = "PASS" if sys.platform == "win32" and info.get("git_dirty") is False else "FAIL"
+    status = "PASS" if (sys.platform == "win32" and not args.simulate and info["git_dirty"] is False
+                        and info["git_sha"] != "unavailable"
+                        and info["candidate_zip_sha256"] == CANDIDATE_SHA256) else "FAIL"
     path = write_result(args.root, "W0", status, info, "environment report", args.simulate)
     print(json.dumps({"W0": status, "file": path}))
     return 0 if status == "PASS" else 1
@@ -164,7 +209,7 @@ def cmd_w1(args):
     if args.dist:
         dcode, dout = run([sys.executable, os.path.join(REPO, "tests", "build_dist.py"), "--out",
                            os.path.join(args.root, "dist-%s" % today()), "--verify"], REPO)
-        checks["dist_build_and_core_inside_dist_exit"] = dcode
+        checks["dist_verify_exit"] = dcode
         checks["dist_counts"] = parse_unittest_counts(dout)
         ok = ok and dcode == 0
     print(json.dumps({"W1": "PASS" if ok else "FAIL", "checks": checks}))
@@ -182,7 +227,12 @@ def cmd_diagnose(args):
         cmd.append("--headed")
     cmd += ["--extra-flag=--chromeArg=--load-extension=" + args.extension_dir] if args.extension_dir else []
     task_path = task_dir(args.root, args.task)
-    code, out = run(cmd, REPO, timeout=300)
+    try:
+        code, out = run(cmd, REPO, timeout=300)
+    except subprocess.TimeoutExpired:
+        write_result(args.root, args.task, "FAIL", {"reason": "diagnostics_timeout"},
+                     "", args.simulate)
+        return 1
     try:
         report = json.loads(out[out.index("{"):])
     except ValueError:
@@ -193,7 +243,7 @@ def cmd_diagnose(args):
         print(json.dumps({args.task: "FAIL", "reason": report.get("reason")}))
         return 1
     evidence = os.path.join(task_path, "evidence-%s.json" % datetime.datetime.now().strftime("%H%M%S"))
-    if find_leaks(report):
+    if find_evidence_leaks(report):
         write_result(args.root, args.task, "FAIL", {"reason": "evidence_leak"}, "", args.simulate)
         return 1
     with open(evidence, "w", encoding="utf-8", newline="\n") as handle:
@@ -297,9 +347,11 @@ def cmd_ident(args):
     ok = result["ok"] and checks["install_dir_is_candidate_not_rc14"]
     label = environment_label(args.simulate)
     path = os.path.join(task_dir(args.root, "W0"), "identity-%s.json" % datetime.datetime.now().strftime("%H%M%S"))
+    body = {"environment": label, "identity": "PASS" if ok else "FAIL", "checks": checks}
+    if find_evidence_leaks(body):
+        raise HarnessError("evidence_leak")
     with open(path, "w", encoding="utf-8", newline="\n") as handle:
-        json.dump({"environment": label, "identity": "PASS" if ok else "FAIL", "checks": checks},
-                  handle, indent=2, sort_keys=True)
+        json.dump(body, handle, indent=2, sort_keys=True)
     print(json.dumps({"identity": "PASS" if ok else "FAIL", "checks": checks}))
     return 0 if ok else 1
 
@@ -338,13 +390,13 @@ def score_w6(pairs):
     if len(pairs) < W6_MIN_SAMPLES:
         reasons.append("too_few_samples")
     if streaming_n < W6_MIN_PER_STATE or idle_n < W6_MIN_PER_STATE:
-        reasons.append("not_enough_samples_per_generation_state")
+        reasons.append("too_few_per_generation_state")
     for name, minimum in W6_THRESHOLDS.items():
         value = metrics[name]
         if value is None or value < minimum:
             reasons.append("%s_below_%s" % (name, minimum))
     if false_stable:
-        reasons.append("false_stable_means_diagnostics_would_have_called_an_unfinished_reply_done")
+        reasons.append("false_stable_before_completion")
     return {"status": "PASS" if not reasons else "FAIL", "metrics": metrics, "reasons": reasons,
             "authority": "none", "note": "accuracy of observation only; completion is decided by receipts"}
 
@@ -392,53 +444,45 @@ def collect_w6_sample(session, own_extension_id, site, health_truth, now_iso, sl
 
 
 def parse_outbox_events(lines):
-    """[(iso_ts, 'sent'|'complete')] from Native Host outbox lines. A send is a send_result with
-    ok:true; a completion is a reply_complete message. Matching is structural (any nesting)."""
-    events = []
+    """Extract (timestamp, site, event) from Native Host receipt envelopes."""
+    from devtools_redact import origin_class
 
-    def kinds(node):
-        if isinstance(node, dict):
-            if node.get("type") == "reply_complete":
-                yield "complete"
-            if node.get("type") == "send_result" and node.get("ok") is True:
-                yield "sent"
-            for value in node.values():
-                for k in kinds(value):
-                    yield k
-        elif isinstance(node, list):
-            for value in node:
-                for k in kinds(value):
-                    yield k
+    events = []
     for line in lines:
         try:
             record = json.loads(line)
-        except ValueError:
+            timestamp = datetime.datetime.fromisoformat(record["ts"])
+            envelope = record["envelope"]
+            site = origin_class(envelope["origin"])
+        except (ValueError, KeyError, TypeError):
             continue
-        ts = record.get("ts") if isinstance(record, dict) else None
-        if not ts:
+        if record.get("direction") != "extension_to_coordinator" or timestamp.tzinfo is None:
             continue
-        for kind in set(kinds(record)):
-            events.append((ts, kind))
-    return sorted(events)
+        if site not in ("chatgpt", "muse"):
+            continue
+        if envelope.get("type") == "send_result" and envelope.get("ok") is True:
+            events.append((timestamp, site, "sent"))
+        elif envelope.get("type") == "reply_complete":
+            events.append((timestamp, site, "complete"))
+    return sorted(events, key=lambda event: event[0])
 
 
 def annotate_completed(samples, events):
-    """truth.completed = a receipt-reported completion exists after the latest send that precedes
-    the sample. Samples before any send stay None (excluded from scoring)."""
+    """Use the latest send and completion for each sample's site."""
     out = []
-    for s in samples:
-        t = s["t"]
-        last_sent = None
-        completed = False
-        for ts, kind in events:
-            if ts > t:
+    for sample in samples:
+        timestamp = datetime.datetime.fromisoformat(sample["t"])
+        completed = None
+        for event_time, site, kind in events:
+            if event_time > timestamp:
                 break
+            if site != sample["site"]:
+                continue
             if kind == "sent":
-                last_sent, completed = ts, False
-            elif kind == "complete" and last_sent is not None:
+                completed = False
+            elif completed is not None:
                 completed = True
-        s = dict(s, truth=dict(s["truth"], completed=completed if last_sent is not None else None))
-        out.append(s)
+        out.append(dict(sample, truth=dict(sample["truth"], completed=completed)))
     return out
 
 
@@ -457,7 +501,7 @@ def cmd_w6_annotate(args):
 
 
 def cmd_w6_run(args):
-    """Bounded collection loop (default 10 minutes). Run it while the operator drives real RC14 sends."""
+    """Bounded collection loop (default 10 minutes). Run it while the operator drives the installed candidate."""
     import time as _time
     from devtools_session import DevToolsSession, DevToolsUnavailable
     environment_label(args.simulate)
@@ -473,11 +517,11 @@ def cmd_w6_run(args):
     try:
         with open(args.samples, "a", encoding="utf-8", newline="\n") as out:
             while _time.monotonic() < deadline:
-                code, text = run([sys.executable, adapter, "--skill-root", args.skill_root, "health",
-                                  "--site", args.site], timeout=60)
                 try:
-                    truth = find_health_truth(json.loads(text[text.index("{"):]))
-                except ValueError:
+                    code, text = run([sys.executable, adapter, "--skill-root", args.skill_root, "health",
+                                      "--site", args.site], timeout=60)
+                    truth = find_health_truth(json.loads(text[text.index("{"):])) if code == 0 else {}
+                except (ValueError, subprocess.TimeoutExpired):
                     truth = {}
                 now = datetime.datetime.now(datetime.timezone.utc).isoformat()
                 try:
@@ -568,14 +612,16 @@ def cmd_leakscan(args):
     for dirpath, _dirs, names in os.walk(base):
         for name in names:
             if name.endswith(".json"):
-                with open(os.path.join(dirpath, name), "r", encoding="utf-8") as handle:
-                    try:
+                path = os.path.join(dirpath, name)
+                try:
+                    with open(path, "r", encoding="utf-8") as handle:
                         data = json.load(handle)
-                    except ValueError:
-                        bad.append((name, "unreadable"))
-                        continue
-                leaks = find_leaks(data)
-                bad.extend((name, kind) for _, kind in leaks)
+                except (OSError, ValueError):
+                    bad.append(("evidence JSON", "unreadable"))
+                    continue
+                w0_result = os.path.relpath(path, base) == os.path.join("W0", "result.json")
+                leaks = find_evidence_leaks(data, w0_result=w0_result)
+                bad.extend(("evidence JSON", kind) for _, kind in leaks)
     print(json.dumps({"leaks": bad}))
     return 1 if bad else 0
 
