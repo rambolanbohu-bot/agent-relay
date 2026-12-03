@@ -77,8 +77,14 @@ class GitHubApi:
             code, out, err = self._runner(args, payload)
         except subprocess.TimeoutExpired:
             raise ExecutorError("github_timeout") from None
+        except (FileNotFoundError, PermissionError):
+            # The gh process could not even be started: no request left this machine.
+            error = ExecutorError("gh_unavailable")
+            error.spawn_failed = True
+            raise error from None
         except OSError:
-            raise ExecutorError("gh_unavailable") from None
+            # Any other OS error may have happened after the request was sent.
+            raise ExecutorError("gh_error") from None
         if code != 0:
             status = _http_status((out or "") + "\n" + (err or ""))
             error = ExecutorError("github_http_%s" % status if status else "github_error")
@@ -170,7 +176,12 @@ class KiroGitHubExecutor(Executor):
         return (MARKER_FMT % (spec.task_id, spec.spec_sha256) + "\n\n" + spec.spec_text)
 
     def _submit(self, spec):
-        facts = self.preflight(spec.repo)
+        # Phase A: read-only. Nothing has been written, so ANY failure here proves "not sent".
+        try:
+            facts = self.preflight(spec.repo)
+        except ExecutorError as error:
+            error.definitely_not_sent = True
+            raise
         if not facts["can_push"]:
             e = ExecutorError("no_write_permission")
             e.definitely_not_sent = True
@@ -186,7 +197,15 @@ class KiroGitHubExecutor(Executor):
         payload = {"title": TITLE_PREFIX + spec.title, "body": self._body(spec)}
         if self.trigger == "label":
             payload["labels"] = ["kiro"]
-        issue = self.api.request("POST", "repos/%s/issues" % spec.repo, payload)
+        # Phase B: the first remote write. The marker is made durable BEFORE the request, so
+        # "no marker" later proves no write was ever attempted; "marker" means unknown.
+        self.mark_write_attempt(spec)
+        try:
+            issue = self.api.request("POST", "repos/%s/issues" % spec.repo, payload)
+        except ExecutorError as error:
+            if getattr(error, "spawn_failed", False):
+                error.definitely_not_sent = True  # gh never started: the request was never made
+            raise
         number = issue.get("number")
         if not isinstance(number, int):
             raise ExecutorError("github_bad_response")

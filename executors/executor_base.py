@@ -167,6 +167,18 @@ class Executor:
         """The operation scope an approver sees and approves."""
         raise NotImplementedError
 
+    def mark_write_attempt(self, spec):
+        """Record, durably and before the first remote write, that a write is about to be tried.
+        If the marker cannot be stored the write is not attempted (provably not sent)."""
+        try:
+            file_log.append_record(self.ledger_path, {
+                "kind": "executor_write_attempt", "message_id": spec.message_id,
+                "executor": self.name, "t": self._base_clock()})
+        except Exception:
+            error = ExecutorError("ledger_unwritable")
+            error.definitely_not_sent = True
+            raise error from None
+
     def _repo_of(self, message_id):
         for rec in reversed(ledger_records(self.ledger_path)):
             if rec.get("kind") == "executor_state" and rec.get("message_id") == message_id:
