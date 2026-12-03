@@ -736,5 +736,32 @@ class Candidate2BreakerTests(unittest.TestCase):
             self.assertEqual(result["checks"]["not_windows"], list(w.C2_CHECKS))
 
 
+
+class Candidate2TaskBookTests(unittest.TestCase):
+    def book(self, name):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), name), encoding="utf-8") as handle:
+            return handle.read()
+
+    def test_candidate_two_task_book_is_self_consistent(self):
+        import re
+        text = self.book("HANDOFF-HEADER-2.md.tmpl") + self.book("TASKBOOK.md")
+        self.assertEqual(re.findall(r"host\.rc15(?![b\w])", self.book("TASKBOOK.md")), [])
+        self.assertNotIn("kiro/rc15-devtools-executor", self.book("TASKBOOK.md"))
+        self.assertEqual(re.findall(r"\$Root\\repo(?![2\w])", self.book("TASKBOOK.md")), [])
+        for needle in ("com.agentrelay.host.rc15b", "kiro/rc15-candidate-2", "w4-gate", "--ext-dir", "1.0.3",
+                       "adapter.py\" --skill-root $Cand health", "storage"):
+            self.assertIn(needle, text, needle)
+        for check in w.C2_CHECKS:
+            self.assertIn("c2 " + check, text, check)
+        for task, status in (("W0、W2、W3、W10、W13", "PASS"), ("W1", "FAIL")):
+            self.assertIn(task, text)
+
+    def test_candidate_one_record_is_frozen(self):
+        import make_handoff
+        self.assertEqual(make_handoff.CANDIDATES["1"]["taskbook"], "TASKBOOK-1.md")
+        self.assertIn("kiro/rc15-devtools-executor", self.book("TASKBOOK-1.md"))
+        self.assertIn("com.agentrelay.host.rc15", self.book("TASKBOOK-1.md"))
+
+
 if __name__ == "__main__":
     unittest.main()

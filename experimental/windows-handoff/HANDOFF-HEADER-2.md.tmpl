@@ -1,0 +1,133 @@
+# 给 Codex 的任务:Agent Relay RC15 **Candidate 2** Windows 真机最终验收(独立完整任务书)
+
+你是在用户 Windows 电脑上执行验收的 Agent。本文件包含全部背景、顺序、命令、判定标准、恢复方法和证据规则。**不要修改任何源码。** 只执行、记录、报告。发布状态始终是 **HOLD**;你无权批准发布,也不得把任何 GitHub Actions 结果当作本机验收。
+
+## 0. 你要核对的身份信息(不一致就停止并报告)
+
+| 项 | 值 |
+|---|---|
+| 仓库 | https://github.com/rambolanbohu-bot/agent-relay |
+| 分支 | `kiro/rc15-candidate-2`(不是 main) |
+| 固定构建提交(所有修复都在这一个提交里) | `{FREEZE_COMMIT}` |
+| 候选包构建提交 | `{SOURCE_COMMIT}`(与固定构建提交相同) |
+| 候选安装包 | `candidate/rc15/{ZIP_NAME}`(在上述分支里) |
+| 候选安装包 SHA-256 | `{ZIP_SHA256}` |
+| Candidate 1(保留,不使用) | `candidate/rc15/rc15-candidate-b156d5b.zip`,SHA-256 `6a1860bad80c42a54740f3a18d165d51faf02e1f641e823177e80a5587338280` |
+
+### 0.1 核对命令
+```powershell
+$Root = "$env:USERPROFILE\agent-relay-acceptance"          # 可复用 Candidate 1 的验收根目录
+git clone --branch kiro/rc15-candidate-2 https://github.com/rambolanbohu-bot/agent-relay.git "$Root\repo2"
+Set-Location "$Root\repo2"
+git merge-base --is-ancestor {FREEZE_COMMIT} HEAD; $LASTEXITCODE        # 必须是 0
+git diff --stat {FREEZE_COMMIT} HEAD -- executors orchestrator approvals transport install.py uninstall.py tests windows_e2e_test   # 必须无输出
+(Get-FileHash "candidate\rc15\{ZIP_NAME}" -Algorithm SHA256).Hash        # 必须等于上表(不区分大小写)
+(Get-FileHash "candidate\rc15\rc15-candidate-b156d5b.zip" -Algorithm SHA256).Hash   # Candidate 1 原件,必须未变
+```
+Candidate 2 的全部命令都在这个新检出 `$Root\repo2` 里运行。Candidate 1 的旧检出 `$Root\repo` 原样保留,以便复核它的历史证据;不要在旧检出里运行 Candidate 2 的命令。
+任一不符:停止,所有任务记 `BLOCKED`,报告原因。
+
+### 0.2 Candidate 1 的历史结果(只作参考,不能顶替)
+
+| 任务 | Candidate 1 结果 | 对 Candidate 2 |
+|---|---|---|
+| W0、W2、W3、W10、W13 | PASS | 必须重跑。可以复用环境配置(验收根目录、专用 Chrome 配置、测试账号、固定的 MCP 安装)、测试方法和基线证据 |
+| W1 | FAIL:同一进程里的编码测试破坏了值为空的 Git 配置 | 根因已修复(`experimental/P0C-W1-STATUS.md`)。必须重跑,源码与发行目录都要零失败 |
+| 其余 | 未完成(依赖未满足,或未开始) | 必须执行 |
+
+Candidate 1 的证据保留在原来的日期目录中。Candidate 2 的结果写在新的日期目录里。两者不得混用,也不得把 Candidate 1 的 PASS 抄成 Candidate 2 的 PASS。
+
+### 0.3 云端已验证的参考(不是 Windows 验收)
+
+GitHub Actions 的 Linux 与 Windows 作业全部成功,其中包括:Windows 上 Python 3.12.10、整个核心套件在一个进程里运行、环境带值为空的 Git 配置(即 Candidate 1 W1 的失败条件),结果零失败。云端无头 Chrome 151 中真实验证过扩展重连:未注册时 5 次后熔断;Worker 重启后熔断仍在;浏览器重启只开始一轮新的 5 次。"在 Windows 上重新加载扩展解除熔断"**只能在真机上验证**(W4 的 C2-4)。
+
+## 1. 测试环境隔离方案(必须遵守)
+
+- 只用**测试账号**。不得登录日常账号。
+- 只用**专用 Chrome 配置目录** `$Root\profile`。**不得**使用 `%LOCALAPPDATA%\Google\Chrome\User Data`,不得连接任何已运行的日常 Chrome。
+- Candidate 2 安装到 `$Cand = $Root\cand2-install`,Native Host 连接名 `com.agentrelay.host.rc15b`,扩展目录 `$Root\cand2-ext`。**不覆盖** RC14(`com.agentrelay.host`)和 Candidate 1(`com.agentrelay.host.rc15`,`$Root\cand-install`)。
+- 两个候选的扩展 ID 相同(`jeelmedmciafjnfdpnjgbgipplcddhka`),同一个 Chrome 配置里同时只能加载其中一个。开始前,在 `$Root\profile` 的 `chrome://extensions` 中移除 Candidate 1 的已解压扩展(`$Root\cand-ext`),再加载 `$Root\cand2-ext`。
+- 只发预设非敏感消息,格式 `RC15-ACCEPT-<任务>-<8位hex>`。证据里不得出现聊天文本、URL 路径、标题、Cookie、令牌、截图、HAR。
+- PIN 只存在 `$Root\pin2.txt`(不提交、不上传、不写进报告)。
+- 不运行 `executor-*` 或任何 Kiro/GitHub 任务。正式执行器默认禁用,`poc_verified=false`。
+- **接力测试只能跑在 `$Cand` 上**。每个接力类任务前先通过 `ident`。
+- MCP 诊断证据永远是 `authority:"none"`。
+- 不使用无限等待:所有长命令都有超时;单项超过预期 2 倍时间 → 记 `FAIL`,继续后面不依赖它的任务。
+
+## 2. 候选包安装、回退与卸载
+
+```powershell
+$Src  = "$Root\cand2-src";  $Cand = "$Root\cand2-install"; $Ext = "$Root\cand2-ext"
+Expand-Archive "$Root\repo2\candidate\rc15\{ZIP_NAME}" -DestinationPath $Src
+Set-Location $Src
+py -3 windows_e2e_test\make_test_extension.py --source "$Src\transport\extension" --dest $Ext --host-name com.agentrelay.host.rc15b
+(Get-Content "$Ext\manifest.json" -Raw | ConvertFrom-Json).version     # 必须是 1.0.3
+# install.py 在 W4(4b)里运行;在此之前不要运行
+```
+解压后检查:`Get-ChildItem $Src -Recurse -Force | Where-Object { $_.FullName -match '\\(\.git|\.github|experimental)(\\|$)' }` 必须无输出。
+
+- **安装**:`py -3 install.py --dest $Cand --host-name com.agentrelay.host.rc15b`(在 W4 4b 中运行)。安装失败时自动回滚,不改动已有的注册表项。
+- **卸载**:`py -3 "$Cand\uninstall.py" --dest $Cand`。只删除 Candidate 2 自己的目录和注册表项。
+- **回退到 Candidate 1**:卸载 Candidate 2 → 在 `chrome://extensions` 移除 `$Root\cand2-ext` → 重新加载 `$Root\cand-ext`。Candidate 1 的安装和连接名 `.rc15` 一直保留,不需要重新安装。
+- 依赖:只用 Python 标准库(Python 3.11+,云端 CI 用 3.11 与 3.12.10);Node.js `^20.19.0 || ^22.12.0 || >=23`(只用于 MCP 诊断和 JS 测试);`chrome-devtools-mcp@1.15.0`(完整性字符串见正文第 1 节,不得换版本);Google Chrome 稳定版;Git for Windows。安装包里没有第三方 Python 包。
+
+## 3. 执行顺序(严格按此顺序;依赖失败时跳过依赖它的项并记 `BLOCKED`)
+
+| 序 | 任务 | 说明 | 依赖 | 预期耗时 |
+|---|---|---|---|---|
+| 1 | 环境准备 | 第 4 节全部命令;`w_harness.py env`(W0) | — | 15 分钟 |
+| 2 | W13 控制台代码页 | 安装前做,不写注册表 | W0 | 5 分钟 |
+| 3 | W1 核心套件 | 源码与干净发行目录 | W0 | 15 分钟 |
+| 4 | W2 MCP 启动、清理 | 探针与诊断 | W0 | 5 分钟 |
+| 5 | W3 扩展与 Service Worker | 持久会话 S1,用 `$Ext` | W2 | 10 分钟 |
+| 6 | W4 Native Host 与熔断 | 4a、C2-1 至 C2-4(S1,未注册)→ 安装 → 4b、C2-5(S2)→ `w4-gate`;**之后立即做 `ident`** | W3 | 25 分钟 |
+| 7 | W5 页面输入框识别 | S2,两站点登录后 | W4 | 10 分钟 |
+| 8 | W10 发行隔离 | 版本 1.0.3,权限三项 | W0 | 5 分钟 |
+| 9 | W6 回复生成/完成信号 | S2 中 `w6` | W5 | 15 分钟 |
+| 10 | W11 双向接力 6/6 | 三轮真实接力;无重复发送 | W5、W6 | 30 分钟 |
+| 11 | W8 故障注入(含 Native Host 断开) | 逐步操作 | W11 | 35 分钟 |
+| 12 | W9 MCP 故障不影响中继 | 三轮中途杀 MCP | W11 | 20 分钟 |
+| 13 | W7 脱敏检查 | 在所有证据产生后 | 前面各项 | 10 分钟 |
+| 14 | W12 两小时诊断 **+** W14 两小时真实自动协作 | 同时开始,在同一个 S2 浏览器里,分别判定 | W4、W5、W11 | 约 2 小时 20 分钟 |
+| 15 | 汇总与报告 | `w_harness.py verdict` | — | 10 分钟 |
+
+## 4. 环境准备命令
+
+```powershell
+Set-Location "$Root\repo2"
+$env:PYTHONUTF8 = "1"
+git rev-parse HEAD                      # 记录到报告
+py -3 --version; node --version; npm --version; git --version
+py -3 experimental\windows-handoff\w_harness.py --root $Root env     # W0
+```
+MCP 安装(可复用 Candidate 1 已安装的、完整性一致的 1.15.0)、专用配置、证据目录规则见正文第 1 节。
+
+## 5. 证据保存与失败恢复
+
+- 证据目录:`$Root\evidence\<YYYYMMDD>\W<n>\`;W4 另有 `c2-*.json`;W1 另有 `w1-core-output.txt`、`w1-dist-output.txt`。
+- 手工结论:`w_harness.py --root $Root record --task Wn --status PASS|FAIL|BLOCKED --note "<80 字符内,不含聊天内容>"`。
+- 任何一项失败:**原样记录失败现象与退出码,不要修改代码或测试,不要重试到通过**;只允许按该任务的"恢复"栏清理后重跑**一次**(W4 的 `c2` 检查按其说明最多 3 次),每次结果都写进 note。
+- 出现 `UNCERTAIN`:停止该任务,不重发同一 nonce,按 RC14 对账流程处理。
+- 全部结束后:`py -3 "$Cand\uninstall.py" --dest $Cand`;移除 `$Ext`;`$Root\evidence` 保留给用户。
+
+## 6. 最终报告模板
+
+```
+提交 SHA(git rev-parse HEAD):
+Candidate 2 ZIP SHA-256(实测):
+Candidate 1 ZIP SHA-256(实测,必须未变):
+W0 环境:Windows 版本 / Python / Node / Chrome / Git 版本:
+W1…W14:状态 + result.json 路径 + 一句话原因(FAIL/BLOCKED 必填)
+W4 c2 检查:breaker_open / still_quiet / breaker_kept / breaker_reset / link_confirmed 各自结果
+无重复发送(W8、W11、W14 的 file_log verify):
+无无限重连(C2-2、W8 h):
+发现但未处理的问题:
+残留进程检查结果:
+总判定(w_harness.py verdict 的输出原文):ACCEPTED / NOT_ACCEPTED
+```
+只能写 `ACCEPTED`(W1–W14 全部 PASS)或 `NOT_ACCEPTED`。
+
+---
+
+# 任务书正文(各任务的命令、判定与恢复)
+
