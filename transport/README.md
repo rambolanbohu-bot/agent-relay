@@ -15,7 +15,7 @@
 
 | 组件 | 文件 | 作用 |
 |---|---|---|
-| Chrome 扩展 | `transport/extension/`（manifest.json、content.js、background.js） | 在 chatgpt.com / muse.ai 标签页里 DOM 读/写、检测回复写完；最小权限（nativeMessaging + tabs，站点只限两站） |
+| Chrome 扩展 | `transport/extension/`（manifest.json、content.js、background.js） | 在 chatgpt.com / muse.ai 标签页里 DOM 读/写、检测回复写完；最小权限（nativeMessaging + tabs + storage，站点只限两站；storage 只用 session 区保存重连熔断状态） |
 | Native host 启动器 | `transport/agent-relay-host.exe`（源码 `transport/native_host/agent-relay-host.c`） | 真实编译的 Windows .exe：Chrome 拉起它，它再拉起 `native_host.py`，stdin/stdout 原样透传协议。host 清单的 path 永远指向这个 .exe，绝不指向 .bat 或 .py |
 | Native host | `transport/native_host.py` | Chrome Native Messaging host：扩展 ↔ 协调器的可运行连接；与 run.py 用本机文件队列（inbox/outbox.jsonl）+ 共享 secret 通信 |
 | 调用接口 | `transport/adapter.py` | Muse 侧可调用的接口（health / read_latest / send / poll / verify）；扩展不在线时退回浏览器任务 handoff |

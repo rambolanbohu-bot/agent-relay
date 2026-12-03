@@ -27,10 +27,23 @@
  * - Content arriving from browser pages is untrusted data: forwarded as-is,
  *   never executed.
  *
- * CONNECTION / RECOVERY:
- * - Connects to the native host on startup. If the host disconnects, it
- *   retries with backoff (1s, 2s, 4s, 8s, 16s) up to 5 attempts, then
- *   reports disconnected and stops. No infinite restart loop.
+ * CONNECTION / RECOVERY (RC15 candidate 2: bounded, confirmed reconnects):
+ * - Connects to the native host on startup. If the port drops before the
+ *   host has spoken, it retries with backoff (1s, 2s, 4s, 8s, 16s) up to 5
+ *   attempts, then opens a circuit and stops. No infinite restart loop.
+ * - connectNative() returning a port proves nothing (an unregistered host
+ *   still returns one and disconnects later), so the retry budget is only
+ *   refilled when the host actually sends a well-formed message.
+ * - A host that is confirmed and then keeps dropping is bounded too:
+ *   MAX_CONFIRMED_DROPS drops within FLAP_WINDOW_MS open the circuit.
+ * - The budget and circuit live in chrome.storage.session ("storage"
+ *   permission), so a service-worker restart cannot reset them. Only the
+ *   operator closes the circuit: reloading the extension (onInstalled) or
+ *   restarting the browser (onStartup; session storage is cleared then).
+ *   Pages and content scripts cannot.
+ * - Reconnecting never re-sends anything: commands come from the host,
+ *   and a content-script envelope that cannot be forwarded is dropped and
+ *   logged (the coordinator keeps the send UNCERTAIN and reconciles).
  * - If the native host is not installed, every command returns a clear
  *   "native_host_not_connected" error so the coordinator can fall back to
  *   the browser-task mode (see transport/adapter.py) instead of hanging.
@@ -41,10 +54,20 @@
 var HOST_NAME = "com.agentrelay.host";
 var MAX_RECONNECTS = 5;
 var RECONNECT_BACKOFF_MS = [1000, 2000, 4000, 8000, 16000];
+var MAX_CONFIRMED_DROPS = 5;
+var FLAP_WINDOW_MS = 10 * 60 * 1000;
+var LINK_KEY = "agentRelayHostLink";
+var MAX_PENDING_TO_HOST = 20;
 
 var port = null;
-var reconnects = 0;
 var reconnectTimer = null;
+// phase: "idle" | "connecting" (port open, host not heard from yet) |
+// "connected" (a host message arrived) | "backoff" | "open" (circuit open).
+// Persisted: reconnects, open, drops. port/timer die with the worker.
+var link = freshLink();
+var linkReady = false;      // persisted state loaded; no attempt before this
+var pendingReset = null;    // operator reset that arrived before linkReady
+var pendingToHost = [];     // envelopes received before linkReady (sent once)
 
 function log(msg) {
   // Service-worker console only; nothing sensitive is logged (no tokens,
@@ -52,43 +75,164 @@ function log(msg) {
   console.log("[agent-relay-adapter] " + msg);
 }
 
-function connectHost() {
-  if (port) return;
+function freshLink() {
+  return { reconnects: 0, open: false, drops: [], phase: "idle" };
+}
+
+function linkArea() {
+  return chrome.storage && chrome.storage.session ? chrome.storage.session : null;
+}
+
+function saveLink() {
+  var area = linkArea();
+  if (!area) return;
+  var value = {};
+  value[LINK_KEY] = { reconnects: link.reconnects, open: link.open,
+                      drops: link.drops.slice(-MAX_CONFIRMED_DROPS) };
+  try { area.set(value, function () {}); } catch (e) {
+    log("link state not saved: " + e.message);
+  }
+}
+
+function loadLink(done) {
+  var area = linkArea();
+  if (!area) { done(); return; }
+  function failClosed(why) {
+    // Unknown history: allow this one attempt but no automatic retries.
+    log("link state unreadable (" + why + "); no automatic retries this time");
+    link.reconnects = MAX_RECONNECTS;
+    done();
+  }
   try {
-    port = chrome.runtime.connectNative(HOST_NAME);
+    area.get(LINK_KEY, function (items) {
+      if (chrome.runtime.lastError) { failClosed(chrome.runtime.lastError.message); return; }
+      var saved = items && items[LINK_KEY];
+      if (saved && typeof saved === "object") {
+        var n = Number(saved.reconnects);
+        link.reconnects = n >= 0 && n <= MAX_RECONNECTS ? Math.floor(n) : MAX_RECONNECTS;
+        link.open = saved.open === true;
+        link.drops = Array.isArray(saved.drops) ? saved.drops.filter(function (t) {
+          return typeof t === "number"; }).slice(-MAX_CONFIRMED_DROPS) : [];
+        if (link.open) link.phase = "open";
+      }
+      done();
+    });
   } catch (e) {
-    port = null;
-    scheduleReconnect("connect threw: " + e.message);
+    failClosed(e.message);
+  }
+}
+
+function onLinkLoaded() {
+  linkReady = true;
+  if (pendingReset) {
+    var reason = pendingReset;
+    pendingReset = null;
+    applyReset(reason);
+  }
+  if (link.open) {
+    log("native host circuit open; not reconnecting (reload the extension " +
+        "or restart the browser to retry)");
+  } else {
+    connectHost();
+  }
+  var queued = pendingToHost;
+  pendingToHost = [];
+  queued.forEach(sendToHost);  // each envelope at most once
+}
+
+function connectHost() {
+  if (!linkReady || port || reconnectTimer || link.open) return;
+  var p;
+  try {
+    p = chrome.runtime.connectNative(HOST_NAME);
+  } catch (e) {
+    log("native host connect threw: " + e.message);
+    onLinkFailure(false, "connect threw");
     return;
   }
-  port.onMessage.addListener(onHostMessage);
-  port.onDisconnect.addListener(function () {
+  port = p;
+  link.phase = "connecting";
+  p.onMessage.addListener(function (msg) {
+    if (p !== port) return;  // late message from a replaced port
+    if (link.phase !== "connected" && msg && typeof msg.type === "string") {
+      confirmLink();
+    }
+    onHostMessage(msg);
+  });
+  p.onDisconnect.addListener(function () {
     var err = chrome.runtime.lastError
       ? chrome.runtime.lastError.message
       : "unknown";
-    log("native host disconnected: " + err);
+    if (p !== port) return;  // stale callback: that port was already replaced
+    var confirmed = link.phase === "connected";
     port = null;
-    scheduleReconnect("host disconnected");
+    log("native host disconnected: " + err);
+    onLinkFailure(confirmed, "host disconnected");
   });
-  log("native host connected");
-  reconnects = 0;
+  log("native host port opened; waiting for the host to speak");
 }
 
-function scheduleReconnect(reason) {
-  if (reconnectTimer) return;
-  if (reconnects >= MAX_RECONNECTS) {
-    log("giving up reconnecting after " + MAX_RECONNECTS +
-        " attempts (" + reason + "); coordinator must fall back");
+function confirmLink() {
+  link.phase = "connected";
+  link.reconnects = 0;
+  saveLink();
+  log("native host connected (confirmed by a host message)");
+}
+
+function onLinkFailure(confirmed, reason) {
+  if (reconnectTimer || link.open) return;
+  if (confirmed) {
+    var now = Date.now();
+    link.drops = link.drops.filter(function (t) { return now - t < FLAP_WINDOW_MS; });
+    link.drops.push(now);
+    if (link.drops.length >= MAX_CONFIRMED_DROPS) {
+      openCircuit(link.drops.length + " confirmed drops within " +
+                  (FLAP_WINDOW_MS / 60000) + " min");
+      return;
+    }
+  }
+  if (link.reconnects >= MAX_RECONNECTS) {
+    openCircuit(reason);
     return;
   }
-  var delay = RECONNECT_BACKOFF_MS[Math.min(reconnects,
+  var delay = RECONNECT_BACKOFF_MS[Math.min(link.reconnects,
                                             RECONNECT_BACKOFF_MS.length - 1)];
-  reconnects += 1;
-  log("reconnect attempt " + reconnects + " in " + delay + "ms (" + reason + ")");
+  link.reconnects += 1;
+  link.phase = "backoff";
+  saveLink();
+  log("reconnect attempt " + link.reconnects + " in " + delay + "ms (" + reason + ")");
   reconnectTimer = setTimeout(function () {
     reconnectTimer = null;
     connectHost();
   }, delay);
+}
+
+function openCircuit(reason) {
+  link.open = true;
+  link.phase = "open";
+  saveLink();
+  log("giving up reconnecting after " + link.reconnects + " attempts (" + reason +
+      "); circuit open, coordinator must fall back");
+}
+
+function operatorReset(reason) {
+  // Only browser lifecycle events call this (extension reload/update,
+  // browser start): actions of whoever controls this browser profile.
+  if (!linkReady) { pendingReset = reason; return; }
+  applyReset(reason);
+  connectHost();
+}
+
+function applyReset(reason) {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  var phase = port ? link.phase : "idle";
+  link = freshLink();
+  link.phase = phase;
+  saveLink();
+  log("native host circuit reset (" + reason + ")");
 }
 
 function hostConnected() {
@@ -281,6 +425,11 @@ function onHostMessage(msg) {
 }
 
 function sendToHost(obj) {
+  if (!linkReady) {
+    if (pendingToHost.length < MAX_PENDING_TO_HOST) pendingToHost.push(obj);
+    else log("cannot forward to host: startup queue full, envelope dropped");
+    return;
+  }
   if (!hostConnected()) {
     log("cannot forward to host: not connected");
     return;
@@ -319,6 +468,10 @@ chrome.runtime.onMessage.addListener(function (msg, sender) {
 });
 
 // --- lifecycle ----------------------------------------------------------------
-chrome.runtime.onStartup.addListener(connectHost);
-chrome.runtime.onInstalled.addListener(connectHost);
-connectHost();
+chrome.runtime.onStartup.addListener(function () {
+  operatorReset("browser_startup");
+});
+chrome.runtime.onInstalled.addListener(function (details) {
+  operatorReset("extension_" + (details && details.reason ? details.reason : "installed"));
+});
+loadLink(onLinkLoaded);

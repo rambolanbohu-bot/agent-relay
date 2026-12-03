@@ -1,0 +1,204 @@
+{
+ "after_fix": [
+  {
+   "circuit_open_lines": 1,
+   "confirmed_lines": 0,
+   "host": "unregistered",
+   "lines_after_stop": 0,
+   "link": {
+    "drops": [],
+    "open": true,
+    "reconnects": 5
+   },
+   "reconnect_delays_ms": [
+    1000,
+    2000,
+    4000,
+    8000,
+    16000
+   ],
+   "scenario": "unregistered"
+  },
+  {
+   "circuit_open_lines": 1,
+   "host": "exit_at_start",
+   "host_spawns": 6,
+   "link": {
+    "drops": [],
+    "open": true,
+    "reconnects": 5
+   },
+   "reconnect_delays_ms": [
+    1000,
+    2000,
+    4000,
+    8000,
+    16000
+   ],
+   "scenario": "exit_at_start"
+  },
+  {
+   "circuit_open_lines": 1,
+   "confirmed_lines": 5,
+   "host": "speak_then_exit",
+   "host_spawns": 5,
+   "link": {
+    "drops": 5,
+    "open": true,
+    "reconnects": 0
+   },
+   "reconnect_delays_ms": [
+    1000,
+    1000,
+    1000,
+    1000
+   ],
+   "scenario": "repeated_drop"
+  },
+  {
+   "confirmed_lines": 1,
+   "envelope_received_times": 1,
+   "host": "healthy",
+   "host_spawns": 1,
+   "link": {
+    "drops": [],
+    "open": false,
+    "reconnects": 0
+   },
+   "reconnect_delays_ms": [],
+   "scenario": "healthy"
+  },
+  {
+   "extension_renderers_killed": 1,
+   "host": "exit_at_start",
+   "link_after_wake": {
+    "drops": 0,
+    "open": true,
+    "reconnects": 5
+   },
+   "scenario": "worker_restart",
+   "spawns_after_browser_restart": 12,
+   "spawns_after_wake": 6,
+   "spawns_when_circuit_opened": 6,
+   "steps": {
+    "goto": "ok",
+    "wake": {
+     "timeout": "wake"
+    }
+   },
+   "worker_alive_after_wake": true,
+   "worker_gone_after_kill": true
+  }
+ ],
+ "before_fix_background_js": [
+  {
+   "circuit_open_lines": 0,
+   "confirmed_lines": 0,
+   "host": "unregistered",
+   "lines_after_stop": 24,
+   "link": null,
+   "reconnect_delays_ms": [
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000
+   ],
+   "scenario": "unregistered"
+  },
+  {
+   "circuit_open_lines": 0,
+   "host": "exit_at_start",
+   "host_spawns": 36,
+   "link": null,
+   "reconnect_delays_ms": [
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000
+   ],
+   "scenario": "exit_at_start"
+  }
+ ],
+ "chrome": "Chrome for Testing 151.0.7922.10",
+ "driver": "tests/background_reconnect_real.mjs (Puppeteer bundled in chrome-devtools-mcp 1.15.0)",
+ "environment": "cloud_linux_headless",
+ "note": "NOT Windows evidence. Fake native hosts registered only inside throwaway profiles. drops = count.",
+ "recorded_utc": "2026-12-03",
+ "schema": "rc15-p0a-reconnect-evidence-v1"
+}
