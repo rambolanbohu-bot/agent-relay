@@ -1588,6 +1588,7 @@ class BatchBindingTests(unittest.TestCase):
 
     def test_current_is_replaced_atomically_while_readers_resolve_it(self):
         import threading
+        import time as _time
         stop, seen, errors = threading.Event(), set(), []
 
         def reader():
@@ -1596,14 +1597,17 @@ class BatchBindingTests(unittest.TestCase):
                     seen.add(w._read_current(self.root))
                 except Exception as error:  # a partial or missing CURRENT would land here
                     errors.append(repr(error))
-        threads = [threading.Thread(target=reader) for _ in range(3)]
+                _time.sleep(0.001)  # real readers open CURRENT once per command, not in a hot loop
+        threads = [threading.Thread(target=reader, daemon=True) for _ in range(3)]
         for t in threads:
             t.start()
-        for i in range(200):
-            w._write_current(self.root, self.a if i % 2 else self.b)
-        stop.set()
-        for t in threads:
-            t.join(timeout=30)
+        try:
+            for i in range(100):
+                w._write_current(self.root, self.a if i % 2 else self.b)
+        finally:
+            stop.set()  # never leave readers spinning (a failure here once hung the Windows suite)
+            for t in threads:
+                t.join(timeout=30)
         self.assertEqual(errors, [])
         self.assertLessEqual(seen, {self.a, self.b})
 

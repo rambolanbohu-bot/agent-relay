@@ -102,12 +102,13 @@ def _write_current(root, stamp):
     tmp = "%s.%d.tmp" % (target, os.getpid())
     with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
         handle.write(stamp + "\n")
-    for attempt in range(50):
+    for attempt in range(200):  # up to ~10 s
         try:
             os.replace(tmp, target)
             return
         except PermissionError:
-            if attempt == 49:
+            if attempt == 199:
+                os.remove(tmp)
                 raise
             _time.sleep(0.05)
 
