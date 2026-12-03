@@ -91,3 +91,11 @@ Hotfix7 修了：命令与参数分开存（`PY=py` + `PYARGS=-3`，兜底 `PY=p
 ## 已验证的（对照）
 
 见 `tests/TEST-RECORDS-v4.md`：定时唤醒、浏览器读、浏览器写、GATE-NO-FOCUS-WRITE-01（两次后台写入）、15 秒轮询、三轮实质讨论、Relay 客户端本地 stub 9/9、file_log.py 与 watchdog.py 本地验证，以及 RC4 的自动化测试（分批通过；file_log 去重与发送事务、locking、approvals 本地审批页凭证、relay_client stub、native_host 模拟往返、扩展语法与最小权限 + 固定 ID、run.py 冒烟 + 两种模式、本地审批页真实服务器端到端 + PIN 锁定、安装器/卸载器 FakeRegistry 测试）全部通过。
+
+## RC15 Candidate 4: user authorization (extension 1.0.4)
+
+- Every page operation needs the user's authorization from the extension popup (`docs/AUTHORIZATION-MODEL.md`). Tools that drove a page without it now get `not_authorized`, including the Windows E2E read-only round trip (`windows_e2e_test/e2e_runner.py`): authorize the test chat in the popup first.
+- Muse chat identity is the URL path. If Muse switches chats without changing the URL, the switch is not detected; Muse's root page cannot be authorized.
+- On Muse (not ChatGPT), a message the user types into the authorized chat during a collaboration can make the next relayed reply ambiguous; do not type into authorized chats while a collaboration runs.
+- Static content scripts stay injected but dormant. Injecting only after authorization (`chrome.scripting`) would need the `scripting` permission and was not adopted without review.
+- Service-worker restart and extension reload are tested in simulation; the real-Chrome test covers browser restart, tabs, documents, SPA chat switches, revocation races and the Native Host boundary with synthetic pages.

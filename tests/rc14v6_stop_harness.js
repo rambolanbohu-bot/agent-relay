@@ -486,6 +486,8 @@ const chromeStub = {
       addListener(fn) { onMessageListener = fn; },
     },
     sendMessage(msg) { sentMessages.push(msg); },
+    // candidate 4: the content script only obeys its own extension's background
+    id: "harness-ext",
   },
 };
 
@@ -507,7 +509,7 @@ const contentPath = path.join(__dirname, "..", "transport", "extension",
                               "content.js");
 const src = fs.readFileSync(contentPath, "utf-8");
 vm.runInThisContext(src.replace(/\}\)\(\);\s*$/,
-  "globalThis.confirmObservedBubble = confirmObservedBubble; globalThis.confirmMarkerCorroboratedBubble = confirmMarkerCorroboratedBubble; globalThis.resetRC14Anchor = function () { lastConfirmedUserTurn = null; }; })();"),
+  "globalThis.__harnessTx = function () { tx = { a: activation, nonce: \"harness-tx\", preEls: [], clicked: true }; }; globalThis.__harnessStartWatch = function (n) { tx = { a: activation, nonce: n, preEls: [], clicked: true }; startCompletionWatch(activation, n); }; globalThis.confirmObservedBubble = confirmObservedBubble; globalThis.confirmMarkerCorroboratedBubble = confirmMarkerCorroboratedBubble; globalThis.resetRC14Anchor = function () { lastConfirmedUserTurn = null; }; })();"),
   { filename: "content.js" });
 
 if (typeof onMessageListener !== "function") {
@@ -524,7 +526,9 @@ function dispatch(msg) {
   let response;
   let responded = false;
   const sendResponse = (resp) => { response = resp; responded = true; };
-  const ret = onMessageListener(msg, {}, sendResponse);
+  // candidate 4: every page command carries the grant the background added.
+  const ret = onMessageListener(Object.assign({ grant_id: "g-harness", generation: 1 }, msg),
+                                { id: "harness-ext" }, sendResponse);
   return {
     ret,
     respondedNow: () => responded,
@@ -548,6 +552,21 @@ function check(name, cond, detail) {
 }
 
 async function main() {
+  // candidate 4 (P0-B): dormant until activated; the recognition checks below run
+  // inside an activation, as if a relay send had just been made (harness hook).
+  {
+    const dormantObservers = MutationObserverStub.instances.length;
+    const dormantMessages = sentMessages.length;
+    check("dormant_on_load_no_observer_no_message", dormantObservers === 0 && dormantMessages === 0,
+          JSON.stringify({ dormantObservers, dormantMessages }));
+    const r = await dispatch({ type: "read_latest", nonce: "n-dormant", grant_id: "nope" }).wait();
+    check("unauthorized_read_refused", r && r.error === "not_authorized" && !("content" in r), JSON.stringify(r));
+    await dispatch({ type: "activate" }).wait();
+    const r2 = await dispatch({ type: "read_latest", nonce: "n-no-tx" }).wait();
+    check("no_relay_transaction_no_history_read", r2 && r2.found === false && r2.reason === "no_relay_transaction",
+          JSON.stringify(r2));
+    __harnessTx();
+  }
   const before = sendButtonClicks;
   stopLabelPresent = true;
   let resp = await dispatch({type:"health",nonce:"stop-health-1"}).wait(6000);
@@ -1060,6 +1079,7 @@ async function main() {
     replyBlocks.length = 0;
     userArticles.length = 0;
     sentMessages.length = 0;
+    __harnessStartWatch("w8");
     replyBlocks.push(makeNode("Assistant answer here", "msg-a2"));
     userArticles.push(
       makeNode("user text that looks like an article", "msg-u3"));
@@ -1067,13 +1087,13 @@ async function main() {
     await sleep(3600); // REPLY_SETTLE_MS (3000) + margin
     const reports = sentMessages.filter((m) => m.type === "reply_complete");
     check("completion_watch_reports_assistant_reply",
-          reports.length >= 1 &&
-          reports[reports.length - 1].content === "Assistant answer here",
-          JSON.stringify(reports.map((r) => r.content)));
+          // candidate 4: one report for the relay send, length + hash, never the text
+          reports.length === 1 && reports[0].nonce === "w8" && !("content" in reports[0]) &&
+          reports[0].content_len === "Assistant answer here".length,
+          JSON.stringify(reports));
     check("completion_watch_never_reports_user_article",
-          !reports.some((r) => r.content &&
-            r.content.indexOf("user text that looks like") !== -1),
-          JSON.stringify(reports.map((r) => r.content)));
+          !reports.some((r) => r.content_len === "user text that looks like an article".length),
+          JSON.stringify(reports));
   }
 
   // 9. completion watch with only user articles: reports nothing.
@@ -1081,6 +1101,7 @@ async function main() {
     replyBlocks.length = 0;
     userArticles.length = 0;
     const before = sentMessages.length;
+    __harnessStartWatch("w9");
     userArticles.push(makeNode("only a user article now", "msg-u4"));
     MutationObserverStub.fireAll();
     await sleep(3600);

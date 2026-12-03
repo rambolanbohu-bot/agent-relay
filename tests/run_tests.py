@@ -67,7 +67,9 @@ BATCHES = {
     # wrappers, the executor stack (disabled by default) and release tooling.
     "4": ["test_rc14_rich_editor", "test_adapter_cli_encoding", "test_rc14_harnesses",
           "test_executors", "test_executor_dispatch", "test_executor_registry",
-          "test_executor_supervision", "test_executor_security", "test_executor_recovery", "test_branch_protection", "test_build_dist", "test_console_encoding", "test_hang_watchdog"],
+          "test_executor_supervision", "test_executor_security", "test_executor_recovery", "test_branch_protection", "test_build_dist", "test_console_encoding", "test_hang_watchdog",
+          # RC15 candidate 4: authorization positive control + mutations, real Chrome (opt-in).
+          "test_authorization_controls", "test_authorization_real"],
 }
 TEST_MODULES = [name for batch in BATCHES.values() for name in batch]
 

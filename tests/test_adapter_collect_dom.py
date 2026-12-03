@@ -36,6 +36,7 @@ PKG = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(PKG, "transport"))
 sys.path.insert(0, os.path.join(PKG, "orchestrator"))
 from adapter import Adapter  # noqa: E402
+import file_log  # noqa: E402
 
 
 def _record(nonce, **envelope):
@@ -157,14 +158,40 @@ class TestDiagnosticsPassthrough(AdapterCollectDomTestBase):
         import hashlib
         content = "assistant reply here"
         digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        # candidate 4: only the reply to a confirmed relay send is accepted.
+        file_log.send_intent(self.adapter.log_path, "", "m-tx", "tx-nonce")
+        file_log.send_confirm(self.adapter.log_path, "m-tx", "sent")
         self._answer(_record(
             "n-read-2", type="read_result", found=True,
             content=content, content_sha256=digest, streaming=False,
-            strategy="after_user_turn"))
+            strategy="after_user_turn", reply_to_nonce="tx-nonce"))
         out = self.adapter.read_latest("chatgpt")
         self.assertTrue(out["found"])
         self.assertEqual(out["content"], content)
         self.assertEqual(out["strategy"], "after_user_turn")
+
+    def test_read_latest_unlinked_reply_is_refused_and_not_recorded(self):
+        """RC15 candidate 4 (P0 item 9): a reply that names no confirmed relay
+        send of this project (history, another project, an uncertain or a
+        failed send) never advances the discussion; its text is not logged."""
+        import hashlib
+        content = "SYNTH-HISTORY-REPLY-0001"
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        log = self.adapter.log_path
+        file_log.send_intent(log, "P-other", "m-o", "other-nonce")
+        file_log.send_confirm(log, "m-o", "sent")
+        file_log.send_intent(log, "P-1", "m-u", "uncertain-nonce")
+        file_log.mark_uncertain(log, "m-u", "test")
+        file_log.send_intent(log, "P-1", "m-f", "failed-nonce")
+        file_log.send_confirm(log, "m-f", "failed")
+        for reply_to in (None, "never-sent", "other-nonce", "uncertain-nonce", "failed-nonce"):
+            self._answer(_record("n-read-x", type="read_result", found=True, content=content,
+                                 content_sha256=digest, reply_to_nonce=reply_to))
+            out = self.adapter.read_latest("chatgpt", "P-1")
+            self.assertEqual(out, {"ok": False, "error": "reply_not_linked_to_transaction",
+                                   "nonce": out["nonce"]}, reply_to)
+        with open(log, encoding="utf-8") as handle:
+            self.assertNotIn(content, handle.read())
 
     def test_send_uncertain_passes_diagnostics_and_timeline(self):
         diag = {"kind": "user", "turn_count": 1,

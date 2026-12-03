@@ -1,4 +1,6 @@
-# Agent Relay Browser Adapter — Chrome 扩展（v1.0.0-rc4）
+# Agent Relay Browser Adapter — Chrome 扩展（RC15 Candidate 4，扩展版本 1.0.4）
+
+> **用户授权(Candidate 4)**:只有用户在扩展弹窗(`popup.html`)里点"授权当前聊天"的那个聊天才会被读取或发送;唯一标签页、Host 给的 `tab_id`、内容脚本主动发来的消息都不再是授权。内容脚本在未授权页面完全休眠。设计见 `docs/AUTHORIZATION-MODEL.md`,用户步骤见 `docs/USER-GUIDE-zh.md` / `USER-GUIDE-en.md`。
 
 这是 skill 里的**一个通信环节**，不是 skill 本身。它让 Muse 通过用户自己
 Chrome 里已登录的 ChatGPT / Muse 标签页收发消息：读用页面读取，写用
@@ -6,8 +8,7 @@ DOM 级填写输入框 + 点击发送。
 
 ## 最小权限（条件 1：least privilege）
 
-- 权限只有 `nativeMessaging`、`tabs`、`storage` 三个（`tabs` 是因为
-  background.js 要调 `chrome.tabs.query()`；`storage` 是 RC15 候选 2 加的，只用
+- 权限只有 `nativeMessaging`、`tabs`、`storage` 三个（`tabs` 让后台读到标签页 URL，用于聊天身份与导航失效；Candidate 4 没有新增权限；`storage` 是 RC15 候选 2 加的，只用
   `chrome.storage.session` 保存 native host 重连次数和熔断状态，浏览器重启即清空，
   安装时没有权限提示；见 `manifest.json`）。
 - 站点范围只有 `https://chatgpt.com/*` 和 `https://muse.ai/*`，

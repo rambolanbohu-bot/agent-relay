@@ -144,8 +144,11 @@ class TestAdapterNonce(unittest.TestCase):
                         "content": REPLY_TEXT,
                         "content_sha256": _sha256(REPLY_TEXT),
                         "content_len": len(REPLY_TEXT),
-                        "streaming": False})
+                        "streaming": False,
+                        # candidate 4: the reply names the relay send it answers
+                        "reply_to_nonce": getattr(self, "last_send_nonce", None)})
                 elif mtype == "send":
+                    self.last_send_nonce = nonce
                     if self.send_mode == "uncertain":
                         write_msg(self.proc, {
                             "type": "send_result",
@@ -192,7 +195,9 @@ class TestAdapterNonce(unittest.TestCase):
         self.assertTrue(res["detail"].get("composer_found"))
 
     def test_read_latest_echoes_nonce(self):
-        res = self.adapter.read_latest("chatgpt")
+        # candidate 4: a reply is relayed only after (and linked to) a confirmed send
+        self.assertTrue(self.adapter.send("chatgpt", "RC15-TEST-relay", "P-1").get("ok"))
+        res = self.adapter.read_latest("chatgpt", "P-1")
         self.assertTrue(res.get("ok"), res)
         self.assertTrue(res.get("found"), res)
         self.assertEqual(res.get("content"), REPLY_TEXT)

@@ -179,6 +179,20 @@ CANDIDATE_2_ADDED_FILES = (
 )
 REQUIRED_FILES_CANDIDATE_1 = REQUIRED_FILES
 REQUIRED_FILES = REQUIRED_FILES + CANDIDATE_2_ADDED_FILES
+# Candidates 2 and 3 were built with exactly this list.
+REQUIRED_FILES_CANDIDATE_2 = REQUIRED_FILES
+# RC15 candidate 4: user authorization (popup) and its tests and guides.
+CANDIDATE_4_ADDED_FILES = (
+    "transport/extension/popup.html",           # the only place a chat is authorized
+    "transport/extension/popup.js",
+    "tests/test_authorization_controls.py",     # positive control + mutation tests
+    "tests/test_authorization_real.py",         # real Chrome, synthetic pages (opt-in)
+    "tests/authorization_real.mjs",
+    "docs/AUTHORIZATION-MODEL.md",
+    "docs/USER-GUIDE-zh.md",
+    "docs/USER-GUIDE-en.md",
+)
+REQUIRED_FILES = REQUIRED_FILES + CANDIDATE_4_ADDED_FILES
 
 # Manifest exclusion list (also recorded inside MANIFEST.json).
 MANIFEST_EXCLUDED_NOTE = (

@@ -484,6 +484,8 @@ const chromeStub = {
       addListener(fn) { onMessageListener = fn; },
     },
     sendMessage(msg) { sentMessages.push(msg); },
+    // candidate 4: the content script only obeys its own extension's background
+    id: "harness-ext",
   },
 };
 
@@ -501,11 +503,12 @@ globalThis.Event = EventStub;
 // so it must exist as a global, not only on window.
 globalThis.MutationObserver = MutationObserverStub;
 
-const contentPath = path.join(__dirname, "..", "transport", "extension",
+// CONTENT_SOURCE: test another content.js (positive control / mutation tests).
+const contentPath = process.env.CONTENT_SOURCE || path.join(__dirname, "..", "transport", "extension",
                               "content.js");
 const src = fs.readFileSync(contentPath, "utf-8");
 vm.runInThisContext(src.replace(/\}\)\(\);\s*$/,
-  "globalThis.confirmObservedBubble = confirmObservedBubble; globalThis.confirmMarkerCorroboratedBubble = confirmMarkerCorroboratedBubble; globalThis.resetRC14Anchor = function () { lastConfirmedUserTurn = null; }; })();"),
+  "globalThis.__harnessTx = function () { tx = { a: activation, nonce: \"harness-tx\", preEls: [], clicked: true }; }; globalThis.__harnessStartWatch = function (n) { tx = { a: activation, nonce: n, preEls: [], clicked: true }; startCompletionWatch(activation, n); }; globalThis.confirmObservedBubble = confirmObservedBubble; globalThis.confirmMarkerCorroboratedBubble = confirmMarkerCorroboratedBubble; globalThis.resetRC14Anchor = function () { lastConfirmedUserTurn = null; }; })();"),
   { filename: "content.js" });
 
 if (typeof onMessageListener !== "function") {
@@ -522,7 +525,9 @@ function dispatch(msg) {
   let response;
   let responded = false;
   const sendResponse = (resp) => { response = resp; responded = true; };
-  const ret = onMessageListener(msg, {}, sendResponse);
+  // candidate 4: every page command carries the grant the background added.
+  const ret = onMessageListener(Object.assign({ grant_id: "g-harness", generation: 1 }, msg),
+                                { id: "harness-ext" }, sendResponse);
   return {
     ret,
     respondedNow: () => responded,
@@ -545,7 +550,75 @@ function check(name, cond, detail) {
   checks.push({ name, pass: !!cond, detail: detail || "" });
 }
 
+// --- candidate 4 (P0-B): revocation stops observing, reading and reporting -----------
+async function authChecks() {
+    replyBlocks.length = 0;
+    userArticles.length = 0;
+    sentMessages.length = 0;
+    const diag0 = globalThis.__agentRelayDiag();
+    // T18: the user revokes while the reply watch runs: nothing is reported, the watch is gone
+    __harnessStartWatch("w-rev");
+    replyBlocks.push(makeNode("SYNTH-REPLY-AFTER-REVOKE", "msg-rev"));
+    await dispatch({ type: "deactivate" }).wait();
+    MutationObserverStub.fireAll();
+    await sleep(3600);
+    const diag1 = globalThis.__agentRelayDiag();
+    check("T18_revoke_stops_the_watch_and_reports_nothing",
+          sentMessages.length === 0 && diag1.watching === false && diag1.active === false &&
+          diag1.counts.reply_reads === diag0.counts.reply_reads, JSON.stringify({ diag0, diag1, sentMessages }));
+    const r = await dispatch({ type: "read_latest", nonce: "n-after-revoke" }).wait();
+    const s = await dispatch({ type: "send", text: "after revoke", nonce: "n-send-after-revoke" }).wait();
+    check("T18b_commands_after_revoke_refused_without_reading",
+          r.error === "not_authorized" && s.error === "not_authorized" && s.delivery === "not_sent" &&
+          globalThis.__agentRelayDiag().counts.reply_reads === diag0.counts.reply_reads, JSON.stringify([r, s]));
+    // T19: revoke while the settle timer is pending (async callback after revoke)
+    await dispatch({ type: "activate", grant_id: "g-harness", generation: 2 }).wait();
+    __harnessStartWatch("w-race");
+    replyBlocks.push(makeNode("SYNTH-REPLY-RACE", "msg-race"));
+    MutationObserverStub.fireAll();          // settle timer armed (3 s)
+    await sleep(500);
+    await dispatch({ type: "deactivate" }).wait();
+    await sleep(3400);
+    check("T19_pending_timer_after_revoke_transmits_nothing", sentMessages.length === 0, JSON.stringify(sentMessages));
+    // T24: a command with the previous generation is refused after re-activation
+    await dispatch({ type: "activate", grant_id: "g-harness", generation: 3 }).wait();
+    const old = await dispatch({ type: "health", nonce: "n-old-gen", generation: 2 }).wait();
+    check("T24_old_generation_refused", old.error === "not_authorized", JSON.stringify(old));
+    // only the extension's own background is obeyed (not a page / other tab)
+    let answered = false;
+    const keep = onMessageListener({ type: "read_latest", grant_id: "g-harness", generation: 3, nonce: "n-tab" },
+                                   { id: "harness-ext", tab: { id: 9 } }, () => { answered = true; });
+    const keep2 = onMessageListener({ type: "read_latest", grant_id: "g-harness", generation: 3, nonce: "n-other" },
+                                    { id: "other-extension" }, () => { answered = true; });
+    check("only_own_background_is_obeyed", keep === false && keep2 === false && !answered);
+    await dispatch({ type: "deactivate" }).wait();
+    replyBlocks.length = 0;
+    userArticles.length = 0;
+  }
+
 async function main() {
+  // candidate 4 (P0-B): dormant until activated; the recognition checks below run
+  // inside an activation, as if a relay send had just been made (harness hook).
+  {
+    const dormantObservers = MutationObserverStub.instances.length;
+    const dormantMessages = sentMessages.length;
+    check("dormant_on_load_no_observer_no_message", dormantObservers === 0 && dormantMessages === 0,
+          JSON.stringify({ dormantObservers, dormantMessages }));
+    const r = await dispatch({ type: "read_latest", nonce: "n-dormant", grant_id: "nope" }).wait();
+    check("unauthorized_read_refused", r && r.error === "not_authorized" && !("content" in r), JSON.stringify(r));
+    await dispatch({ type: "activate" }).wait();
+    const r2 = await dispatch({ type: "read_latest", nonce: "n-no-tx" }).wait();
+    check("no_relay_transaction_no_history_read", r2 && r2.found === false && r2.reason === "no_relay_transaction",
+          JSON.stringify(r2));
+    __harnessTx();
+  }
+  if (process.env.HARNESS_ONLY === "auth") {   // fast mode for the positive control / mutation tests
+    await authChecks();
+    const ok = checks.every((c) => c.pass);
+    console.log(JSON.stringify({ all_pass: ok, checks }, null, 2));
+    process.exitCode = ok ? 0 : 1;
+    return;
+  }
   // 1. ping echoes the nonce (FIX 1).
   {
     const d = dispatch({ type: "ping", nonce: "n-ping-1" });
@@ -1044,6 +1117,7 @@ async function main() {
     replyBlocks.length = 0;
     userArticles.length = 0;
     sentMessages.length = 0;
+    __harnessStartWatch("w8");
     replyBlocks.push(makeNode("Assistant answer here", "msg-a2"));
     userArticles.push(
       makeNode("user text that looks like an article", "msg-u3"));
@@ -1051,13 +1125,13 @@ async function main() {
     await sleep(3600); // REPLY_SETTLE_MS (3000) + margin
     const reports = sentMessages.filter((m) => m.type === "reply_complete");
     check("completion_watch_reports_assistant_reply",
-          reports.length >= 1 &&
-          reports[reports.length - 1].content === "Assistant answer here",
-          JSON.stringify(reports.map((r) => r.content)));
+          // candidate 4: one report for the relay send, length + hash, never the text
+          reports.length === 1 && reports[0].nonce === "w8" && !("content" in reports[0]) &&
+          reports[0].content_len === "Assistant answer here".length,
+          JSON.stringify(reports));
     check("completion_watch_never_reports_user_article",
-          !reports.some((r) => r.content &&
-            r.content.indexOf("user text that looks like") !== -1),
-          JSON.stringify(reports.map((r) => r.content)));
+          !reports.some((r) => r.content_len === "user text that looks like an article".length),
+          JSON.stringify(reports));
   }
 
   // 9. completion watch with only user articles: reports nothing.
@@ -1065,6 +1139,7 @@ async function main() {
     replyBlocks.length = 0;
     userArticles.length = 0;
     const before = sentMessages.length;
+    __harnessStartWatch("w9");
     userArticles.push(makeNode("only a user article now", "msg-u4"));
     MutationObserverStub.fireAll();
     await sleep(3600);
@@ -1606,6 +1681,8 @@ async function main() {
         observedBubbles,prompt,snap) === null);
     resetHotfix6();
   }
+
+  await authChecks();
 
   const allPass = checks.every((c) => c.pass);
   // HOTFIX 6: do NOT call process.exit() right after console.log.

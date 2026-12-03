@@ -65,7 +65,10 @@ function makeBrowser(opts = {}) {
         },
       } },
       tabs: { query(q, cb) { cb([]); }, get(id, cb) { cb(undefined); },
-              sendMessage(id, m, cb) { if (cb) cb(); } },
+              sendMessage(id, m, o, cb) { if (typeof o === "function") o(); else if (cb) cb(); },
+              // candidate 4: grant lifecycle listeners (no tabs in this harness)
+              onRemoved: { addListener() {} }, onReplaced: { addListener() {} },
+              onUpdated: { addListener() {} } },
     };
     w.disconnect = function (port, message) {
       port.disconnected = true;
@@ -218,7 +221,9 @@ async function main() {
   w = b.start();
   w.content({ type: "reply_complete", nonce: "early" }, { origin: "https://chatgpt.com", tab: { id: 7, url: "https://chatgpt.com/c/a" } });
   await flush();
-  check("envelope_before_state_load_forwarded_once", w.hostPosts.length === 1 && w.hostPosts[0].nonce === "early", w.hostPosts);
+  // Candidate 4 (P0-B, T28): an unauthorized content-script envelope is dropped at the
+  // background boundary; it never enters the startup queue (was: forwarded once).
+  check("unauthorized_envelope_before_state_load_never_queued", w.hostPosts.length === 0, w.hostPosts);
   w.disconnect(w.ports[0], NOT_FOUND);
   await flush();
   w.content({ type: "reply_complete", nonce: "while_down" }, { origin: "https://chatgpt.com", tab: { id: 7, url: "https://chatgpt.com/c/a" } });
@@ -227,7 +232,8 @@ async function main() {
   w.hostSays(w.ports[1], { type: "ping", nonce: "p" });
   await flush();
   const nonces = w.hostPosts.map((m) => m.nonce);
-  check("nothing_resent_after_reconnect", nonces.filter((n) => n === "early").length === 1 && !nonces.includes("while_down"), nonces);
+  // T29: a reconnect never re-sends anything; the only post is the extension's own pong.
+  check("nothing_resent_after_reconnect", JSON.stringify(nonces) === '["p"]', nonces);
 
   // 9. Storage unreadable: one attempt, no automatic retries.
   b = makeBrowser({ readFails: true });

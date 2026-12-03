@@ -61,6 +61,28 @@ from locking import FileLock  # noqa: E402
 POLL_SECONDS = 0.5
 HEARTBEAT_SECONDS = 30
 
+# RC15 candidate 4 (P0-B), receive boundary: the extension may only answer
+# commands this host forwarded. Each result type must carry the nonce of a
+# forwarded command of the matching type; reply_complete must carry the nonce
+# of a forwarded SEND. Anything else is unsolicited: it is NOT written to the
+# outbox (its content never reaches run.py); only a content-free audit line
+# (type and reason) is recorded. Content-free control envelopes are allowed.
+RESULT_FOR = {
+    "pong": ("ping",),
+    "health_result": ("health",),
+    "read_result": ("read_latest",),
+    "send_result": ("send",),
+    "collect_dom_result": ("collect_dom",),
+    "last_sent_result": ("last_sent",),
+    "read_latest_result": ("read_latest",),
+    "reply_complete": ("send",),
+    "unknown_command_result": (),
+}
+CONTENT_FREE_TYPES = {"authorization_event", "e2e_browser_ready", "e2e_readonly_stage",
+                      "shutdown"}
+CONTENT_FREE_FIELDS = ("type", "site", "event", "reason", "run_id", "extension_id",
+                       "probe_nonce", "stage", "operation", "time_ms", "readiness")
+
 
 def _utcnow():
     return datetime.now(timezone.utc).isoformat()
@@ -125,6 +147,10 @@ class NativeHost:
         self._stop = threading.Event()
         self._offset = self._read_offset()
         self._last_heartbeat = 0.0
+        # nonce -> command type of every command forwarded to the extension,
+        # rebuilt from the append-only inbox (survives a host restart).
+        self._forwarded = self._rebuild_forwarded()
+        self._forwarded_lock = threading.Lock()
 
     # -- file helpers ------------------------------------------------------
 
@@ -134,6 +160,46 @@ class NativeHost:
                 return int(f.read().strip() or "0")
         except (OSError, ValueError):
             return 0
+
+    def _rebuild_forwarded(self):
+        out = {}
+        try:
+            with open(self.inbox, "r", encoding="utf-8") as f:
+                lines = f.readlines()[:self._offset]
+        except OSError:
+            return out
+        for line in lines:
+            try:
+                cmd = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(cmd, dict) and cmd.get("auth") == self.secret and \
+                    isinstance(cmd.get("nonce"), str):
+                out[cmd["nonce"]] = cmd.get("type")
+        return out
+
+    def _remember_forwarded(self, nonce, ctype):
+        if isinstance(nonce, str) and nonce:
+            with self._forwarded_lock:
+                self._forwarded[nonce] = ctype
+
+    def solicited(self, msg):
+        """(True, None) if this extension envelope answers a forwarded command
+        (or is a content-free control envelope), else (False, reason)."""
+        mtype = msg.get("type")
+        if mtype in CONTENT_FREE_TYPES:
+            return True, None
+        allowed = RESULT_FOR.get(mtype)
+        if allowed is None:
+            return False, "unexpected_type"
+        nonce = msg.get("nonce")
+        with self._forwarded_lock:
+            sent_as = self._forwarded.get(nonce) if isinstance(nonce, str) else None
+        if sent_as is None:
+            return False, "no_forwarded_command"
+        if sent_as not in allowed:
+            return False, "type_mismatch"
+        return True, None
 
     def _write_offset(self, value):
         tmp = self.offset_file + ".tmp"
@@ -175,6 +241,16 @@ class NativeHost:
                     break
                 if not isinstance(msg, dict):
                     continue
+                ok, reason = self.solicited(msg)
+                if not ok:
+                    # Dropped at the boundary: no content is persisted.
+                    self._append_outbox({"direction": "host_error",
+                                         "error": "unsolicited_envelope_dropped",
+                                         "reason": reason,
+                                         "envelope_type": str(msg.get("type"))[:40]})
+                    continue
+                if msg.get("type") in CONTENT_FREE_TYPES:
+                    msg = {k: msg[k] for k in CONTENT_FREE_FIELDS if k in msg}
                 # Extension -> coordinator: record it for run.py.
                 self._append_outbox({"direction": "extension_to_coordinator",
                                      "envelope": msg})
@@ -226,6 +302,8 @@ class NativeHost:
                                  "command_id": cmd_id})
             return
         ctype = cmd.get("type")
+        if ctype in ("ping", "send", "read_latest", "health", "last_sent", "collect_dom"):
+            self._remember_forwarded(cmd.get("nonce"), ctype)
         if ctype == "ping":
             # Liveness of the whole chain: forward to the extension so the
             # pong proves the extension is alive too.

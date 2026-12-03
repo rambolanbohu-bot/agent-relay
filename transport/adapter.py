@@ -102,7 +102,19 @@ DEFINITELY_NOT_SENT = {
     "no_tab_for_site:chatgpt.com",
     "no_tab_for_site:muse.ai",
     "content_script_unreachable",
+    # RC15 candidate 4: refused by the extension BEFORE any page was
+    # touched (no user authorization for this chat, paused by the user,
+    # wrong session, revoked before the click). Never clicked.
+    "not_authorized",
+    "paused_by_user",
+    "unknown_site",
+    "unknown_command",
+    "session_mismatch",
+    "authorized_tab_missing",
+    "authorization_revoked",
 }
+# Same, as prefixes (the reason follows the colon).
+NOT_SENT_PREFIXES = ("no_tab_for_site", "authorization_invalid:")
 
 DEFAULT_SEND_TIMEOUT = 60
 DEFAULT_READ_TIMEOUT = 15
@@ -150,6 +162,15 @@ class Adapter:
                 return f.read().strip()
         except OSError:
             return None
+
+    @staticmethod
+    def _session(cmd, project_id):
+        """Attach the collaboration session. The extension binds an already
+        USER-authorized chat to it on first use and refuses any other session
+        afterwards; it never creates or moves an authorization."""
+        if project_id:
+            cmd = dict(cmd, session_id=project_id)
+        return cmd
 
     def _write_command(self, cmd):
         os.makedirs(self.nh_dir, exist_ok=True)
@@ -274,8 +295,8 @@ class Adapter:
                     "handoff": {"action": "health_check",
                                 "site": site,
                                 "check": "composer_and_send_button_present"}}
-        self._write_command({"id": "cmd-" + nonce, "type": "health",
-                             "site": site, "nonce": nonce})
+        self._write_command(self._session({"id": "cmd-" + nonce, "type": "health",
+                                           "site": site, "nonce": nonce}, project_id))
         rec = self._wait_outbox(nonce, DEFAULT_READ_TIMEOUT)
         if rec is None:
             self._record_op(project_id, "health", nonce, "timeout")
@@ -305,19 +326,36 @@ class Adapter:
                                 "instruction": "read the latest assistant "
                                 "reply in full from the tab; do not scroll "
                                 "or activate it"}}
-        self._write_command({"id": "cmd-" + nonce, "type": "read_latest",
-                             "site": site, "nonce": nonce})
+        self._write_command(self._session({"id": "cmd-" + nonce, "type": "read_latest",
+                                           "site": site, "nonce": nonce}, project_id))
         rec = self._wait_outbox(nonce, DEFAULT_READ_TIMEOUT)
         if rec is None:
             self._record_op(project_id, "read_latest", nonce, "timeout")
             return {"ok": False, "error": "timeout", "nonce": nonce}
         env = rec.get("envelope") or {}
+        if rec.get("direction") == "host_error" or (env.get("error") and not env.get("found")):
+            # Refused (e.g. not_authorized, paused_by_user, authorization_revoked):
+            # an error, not "no reply yet".
+            err = env.get("error") or rec.get("error") or "read_failed"
+            self._record_op(project_id, "read_latest", nonce, "failed", detail=err)
+            return {"ok": False, "error": err, "nonce": nonce}
         if not env.get("found"):
             self._record_op(project_id, "read_latest", nonce, "not_found")
             # HOTFIX 6: attach the de-sensitized diagnostic
             # inventory so ATTEMPT-10 can capture the real structure.
             return {"ok": True, "found": False, "nonce": nonce,
                     "diagnostics": env.get("diagnostics")}
+        # RC15 candidate 4: only the reply to a send Agent Relay itself made
+        # (and confirmed) in this project may advance the discussion. The
+        # extension names the send it answers; anything else is refused here
+        # and its content is not recorded.
+        reply_to = env.get("reply_to_nonce")
+        if not reply_to or reply_to not in self._confirmed_send_nonces(project_id):
+            self._record_op(project_id, "read_latest", nonce,
+                            "refused_unlinked_reply",
+                            detail="reply_not_linked_to_transaction")
+            return {"ok": False, "error": "reply_not_linked_to_transaction",
+                    "nonce": nonce}
         content = env.get("content") or ""
         claimed = env.get("content_sha256")
         actual = _sha256(content)
@@ -338,6 +376,23 @@ class Adapter:
                 "streaming": bool(env.get("streaming")),
                 "strategy": env.get("strategy"),
                 "nonce": nonce}
+
+    def _confirmed_send_nonces(self, project_id=""):
+        """Nonces of sends recorded as delivered (send_success or a reconciled
+        'sent') in the ledger, for this project when one is given."""
+        intents, sent = {}, set()
+        try:
+            records = file_log.read_records(self.log_path)
+        except Exception:
+            return set()
+        for rec in records:
+            kind = rec.get("kind")
+            if kind == "send_intent":
+                intents[rec.get("message_id")] = (rec.get("nonce"), rec.get("project_id") or "")
+            elif kind == "send_success" or (kind == "send_reconciled" and rec.get("status") == "sent"):
+                sent.add(rec.get("message_id"))
+        return {nonce for mid, (nonce, pid) in intents.items()
+                if mid in sent and nonce and (not project_id or pid == project_id)}
 
     def collect_dom(self, site, user_marker, assistant_marker,
                     project_id=""):
@@ -368,10 +423,10 @@ class Adapter:
                                 "de-sensitized DOM collector in the tab "
                                 "for the two test markers; return the "
                                 "JSON, do not scroll or activate it"}}
-        self._write_command({"id": "cmd-" + nonce, "type": "collect_dom",
+        self._write_command(self._session({"id": "cmd-" + nonce, "type": "collect_dom",
                              "site": site, "nonce": nonce,
                              "user_marker": user_marker,
-                             "assistant_marker": assistant_marker})
+                             "assistant_marker": assistant_marker}, project_id))
         rec = self._wait_outbox(nonce, DEFAULT_READ_TIMEOUT)
         if rec is None:
             self._record_op(project_id, "collect_dom", nonce, "timeout")
@@ -440,8 +495,9 @@ class Adapter:
                                 "text via DOM and click send; do not "
                                 "activate the tab"},
                     "message_id": message_id, "nonce": nonce}
-        self._write_command({"id": "cmd-" + nonce, "type": "send",
-                             "site": site, "text": text, "nonce": nonce})
+        self._write_command(self._session({"id": "cmd-" + nonce, "type": "send",
+                                           "site": site, "text": text, "nonce": nonce},
+                                          project_id))
         rec = self._wait_outbox(nonce, timeout)
         if rec is None:
             # HOTFIX 5 (P2, ATTEMPT-08): before declaring a timeout,
@@ -488,7 +544,7 @@ class Adapter:
         env = rec.get("envelope") or {}
         if rec.get("direction") == "host_error" or not env.get("ok", True):
             err = env.get("error") or rec.get("error") or "send_failed"
-            if err in DEFINITELY_NOT_SENT or err.startswith("no_tab_for_site"):
+            if err in DEFINITELY_NOT_SENT or err.startswith(NOT_SENT_PREFIXES):
                 file_log.send_confirm(self.log_path, message_id, "failed")
                 self._record_op(project_id, "send", nonce,
                                 "failed_late" if late else "failed",
