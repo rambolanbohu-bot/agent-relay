@@ -295,6 +295,109 @@ def store_diagnosis(root, task, report, expect_host_signal=None, simulate=False,
     return status, checks
 
 
+# ---- candidate 2 (P0-A) breaker checks, run inside the persistent session ------------------
+C2_CHECKS = ("breaker_open", "still_quiet", "breaker_kept", "breaker_reset", "link_confirmed")
+C2_HELP = {
+    "breaker_open": "S1, host NOT registered, at least 40 s after the session started",
+    "still_quiet": "S1, at least 120 s after breaker_open, nothing touched",
+    "breaker_kept": "S1, after stopping the worker in chrome://serviceworker-internals and waking it "
+                    "(chrome://extensions -> 'service worker' link); NOT a reload",
+    "breaker_reset": "S1, within 20 s after pressing reload on the extension in chrome://extensions",
+    "link_confirmed": "S2, host registered, right after `adapter.py ... health --site chatgpt`",
+}
+
+
+def _sw_facts(sw):
+    link = sw.get("link_state") if isinstance(sw.get("link_state"), dict) else {}
+    return {"worker_id": sw.get("worker_id"), "host_signal": sw.get("host_signal"),
+            "reconnect_attempts": sw.get("reconnect_attempts"), "port_open_lines": sw.get("port_open_lines"),
+            "circuit_open_lines": sw.get("circuit_open_lines"), "circuit_reset_lines": sw.get("circuit_reset_lines"),
+            "link_recorded": link.get("link_recorded"), "circuit_open": link.get("circuit_open"),
+            "reconnects": link.get("reconnects"), "confirmed_drops": link.get("confirmed_drops")}
+
+
+def evaluate_c2(name, sw, previous):
+    """Pure: (status, checks). ``previous`` maps check name -> its stored facts (or absent)."""
+    f = _sw_facts(sw)
+    reasons = []
+    if sw.get("status") != "pass" or not f["link_recorded"]:
+        reasons.append("worker_or_link_unobserved")
+    elif name == "breaker_open":
+        if not (f["circuit_open"] is True and f["reconnects"] == 5 and (f["circuit_open_lines"] or 0) >= 1
+                and f["host_signal"] == "native_host_not_registered"):
+            reasons.append("breaker_not_open")
+    elif name == "still_quiet":
+        base = previous.get("breaker_open")
+        if not base:
+            reasons.append("needs_breaker_open_first")
+        elif not (f["worker_id"] == base["worker_id"] and f["circuit_open"] is True
+                  and f["reconnects"] == 5 and f["port_open_lines"] == base["port_open_lines"]):
+            reasons.append("attempts_continued")
+    elif name == "breaker_kept":
+        base = previous.get("still_quiet") or previous.get("breaker_open")
+        if not base:
+            reasons.append("needs_breaker_open_first")
+        elif f["worker_id"] == base["worker_id"]:
+            reasons.append("worker_not_restarted")
+        elif not (f["circuit_open"] is True and f["reconnects"] == 5):
+            reasons.append("breaker_lost_on_restart")
+    elif name == "breaker_reset":
+        base = previous.get("breaker_kept")
+        if not base:
+            reasons.append("needs_breaker_kept_first")
+        elif f["worker_id"] == base["worker_id"]:
+            reasons.append("extension_not_reloaded")
+        elif not (f["circuit_open"] is False and f["reconnects"] < 5):
+            reasons.append("breaker_not_reset")
+    elif name == "link_confirmed":
+        if not (f["host_signal"] == "native_host_connected" and f["circuit_open"] is False
+                and f["reconnects"] == 0 and (f["reconnect_attempts"] or 0) <= 1):
+            reasons.append("no_confirmed_host_link")
+    else:
+        reasons.append("unknown_check")
+    return ("FAIL" if reasons else "PASS"), {"check": name, "facts": f, "reasons": reasons}
+
+
+def _c2_dir(root):
+    return task_dir(root, "W4")
+
+
+def load_c2(root):
+    """Latest stored result per candidate-2 check (today's W4 directory)."""
+    out = {}
+    base = _c2_dir(root)
+    for name in sorted(os.listdir(base)) if os.path.isdir(base) else []:
+        m = re.match(r"^c2-([a-z_]+)-\d+\.json$", name)
+        if m:
+            with open(os.path.join(base, name), encoding="utf-8") as handle:
+                out[m.group(1)] = json.load(handle)
+    return out
+
+
+def store_c2(root, name, status, checks, simulate=False):
+    body = {"check": name, "status": status, "environment": environment_label(simulate),
+            "recorded_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(), "result": checks}
+    if find_evidence_leaks(body):
+        raise HarnessError("evidence_leak")
+    path = os.path.join(_c2_dir(root), "c2-%s-%s.json" % (name, datetime.datetime.now().strftime("%H%M%S%f")))
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        json.dump(body, handle, indent=2, sort_keys=True)
+    return path
+
+
+def cmd_w4_gate(args):
+    """W4 PASS only when every candidate-2 breaker check passed on Windows today."""
+    stored = load_c2(args.root)
+    missing = [c for c in C2_CHECKS if c not in stored]
+    failed = [c for c in C2_CHECKS if c in stored and stored[c]["status"] != "PASS"]
+    wrong_env = [c for c in C2_CHECKS if c in stored and stored[c]["environment"] != "windows_real_chrome"]
+    ok = not (missing or failed or wrong_env)
+    checks = {"missing": missing, "failed": failed, "not_windows": wrong_env, "checks": list(C2_CHECKS)}
+    write_result(args.root, "W4", "PASS" if ok else "FAIL", checks, "candidate 2 breaker gate", args.simulate)
+    print(json.dumps({"W4": "PASS" if ok else "FAIL", "checks": checks}))
+    return 0 if ok else 1
+
+
 # ---- persistent session: ONE MCP server, ONE MCP-launched Chrome, many observations -------
 SESSION_MAX_MINUTES = 300          # W12 + W14 run 2 h side by side; hard upper bound
 W3_MAX_ATTEMPTS = 3
@@ -303,6 +406,7 @@ WAKE_HINT = ("worker not listed. In THIS test window open chrome://extensions, p
              "then type w3 again. Refreshing a chat page does not wake it: content.js only "
              "messages the worker when a reply completes.")
 SESSION_HELP = ("commands: w3 | w4 <native_host_not_registered|native_host_connected> | w5 | pages | "
+                "c2 <breaker_open|still_quiet|breaker_kept|breaker_reset|link_confirmed> | "
                 "soak <hours> <interval_s> | w6 <chatgpt|muse> <minutes> <samples.jsonl> | status | quit")
 
 
@@ -383,6 +487,20 @@ def run_session_command(state, words):
         if task == "W3" and status != "PASS" and checks.get("worker_state") in ("not_observed", "suspended"):
             out["next"] = WAKE_HINT if state["w3_attempts"] < W3_MAX_ATTEMPTS else \
                 "3 attempts used: record W3 FAIL (not_listed) and report it; do not loop."
+        return out
+    if name == "c2":
+        if len(words) != 2 or words[1] not in C2_CHECKS:
+            return {"error": "usage", "help": SESSION_HELP}
+        from devtools_diagnostics import check_service_worker, observe_service_worker
+        observe_service_worker(session, ext, min(args.settle_seconds, 20), sleep=state["sleep"],
+                               clock=state["clock"])
+        sw = check_service_worker(session, ext)
+        status, checks = evaluate_c2(words[1], sw, {k: v["result"]["facts"] for k, v in load_c2(args.root).items()
+                                                    if v["status"] == "PASS"})
+        store_c2(args.root, words[1], status, checks, args.simulate)
+        out = {"c2": words[1], "status": status, "checks": checks}
+        if status != "PASS":
+            out["when"] = C2_HELP[words[1]]
         return out
     if name == "soak":
         try:
@@ -927,6 +1045,8 @@ def build_parser():
     p.add_argument("--control-file", default=None,
                    help="read commands appended to this file instead of stdin")
     p.set_defaults(fn=cmd_session)
+    p = sub.add_parser("w4-gate", help="candidate 2: W4 from the five c2 breaker checks")
+    p.set_defaults(fn=cmd_w4_gate)
     p = sub.add_parser("soak")
     p.add_argument("--node", required=True)
     p.add_argument("--entry", required=True)
@@ -938,7 +1058,8 @@ def build_parser():
     p = sub.add_parser("ident")
     p.add_argument("--install-dir", required=True)
     p.add_argument("--zip", required=True)
-    p.add_argument("--host-name", default="com.agentrelay.host.rc15")
+    p.add_argument("--host-name", default="com.agentrelay.host.rc15b",
+                   help="candidate 2 connection name (candidate 1 used com.agentrelay.host.rc15)")
     p.add_argument("--ext-dir", default=None, help="the extension directory Chrome loads ($Ext)")
     p.set_defaults(fn=cmd_ident)
     p = sub.add_parser("w6-run")

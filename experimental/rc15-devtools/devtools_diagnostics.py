@@ -87,6 +87,7 @@ FIXED_SCRIPTS = {
     "reply_state_chatgpt": _reply_script(CHATGPT),
     "reply_state_muse": _reply_script(MUSE),
     "sw_runtime_state": SW_SCRIPT,
+    "sw_link_state": None,  # set below
 }
 
 DOM_KEYS = {"composer_count": int, "send_present": bool, "send_disabled": bool,
@@ -96,6 +97,19 @@ DOM_KEYS = {"composer_count": int, "send_present": bool, "send_disabled": bool,
 REPLY_KEYS = {"assistant_nodes": int, "last_len": int, "last_hash": int, "stop_present": bool}
 INT_LIMITS = {"last_len": 10000000, "last_hash": 2 ** 32 - 1}
 SW_KEYS = {"runtime_id_present": bool, "native_api": bool}
+
+# Candidate 2 (P0-A): the extension's persisted reconnect breaker. Counters only;
+# never the host name, messages or anything else from storage.
+LINK_SCRIPT = ("async () => { const k = 'agentRelayHostLink';"
+               " const area = (typeof chrome !== 'undefined' && chrome.storage) ? chrome.storage.session : null;"
+               " const x = area ? ((await area.get(k)) || {})[k] || null : null;"
+               " return { storage_available: !!area, link_recorded: !!x,"
+               " circuit_open: !!(x && x.open === true),"
+               " reconnects: (x && Number.isInteger(x.reconnects) && x.reconnects >= 0) ? Math.min(x.reconnects, 99) : 0,"
+               " confirmed_drops: (x && Array.isArray(x.drops)) ? Math.min(x.drops.length, 99) : 0 }; }")
+FIXED_SCRIPTS["sw_link_state"] = LINK_SCRIPT
+LINK_KEYS = {"storage_available": bool, "link_recorded": bool, "circuit_open": bool,
+             "reconnects": int, "confirmed_drops": int}
 
 # --- parsers (measured upstream layout) -----------------------------------
 # Upstream 1.15.0 McpResponse.formatPage: "<id>: <url>" for untitled pages,
@@ -331,7 +345,9 @@ def check_service_worker(session, own_extension_id, snapshot=None):
         # One sample cannot tell "not started" from "asleep" or "failed".
         return {"status": "not_listed", "worker_state": "not_observed"}
     page_id = pages[0][0] if pages else None
-    out = {"status": "pass", "worker_listed": True, "worker_state": "listed_unresponsive"}
+    out = {"status": "pass", "worker_listed": True, "worker_state": "listed_unresponsive",
+           # upstream id of THIS worker target (sw-N); a restarted worker gets a new one
+           "worker_id": own[0]}
     # Upstream only accepts sw-N ids it has just listed (measured).
     if page_id is not None:
         script = session.call_fixed_script(FIXED_SCRIPTS["sw_runtime_state"],
@@ -352,6 +368,17 @@ def check_service_worker(session, own_extension_id, snapshot=None):
             out["host_signal"] = _host_signal(lines)
             out["adapter_log_lines"] = len(lines)
             out["reconnect_attempts"] = sum("reconnect attempt" in t for t in lines)
+            out["port_open_lines"] = sum("port opened" in t for t in lines)
+            out["circuit_open_lines"] = sum("circuit open" in t for t in lines)
+            out["circuit_reset_lines"] = sum("circuit reset" in t for t in lines)
+        link = session.call_fixed_script(FIXED_SCRIPTS["sw_link_state"], service_worker_id=own[0])
+        if link["is_error"]:
+            out["link_state"] = "unreadable"
+        else:
+            try:  # a bad answer here must not hide the rest of the worker check
+                out["link_state"] = parse_script_result(link["text"], LINK_KEYS)
+            except ValueError:
+                out["link_state"] = "unparseable"
     return out
 
 

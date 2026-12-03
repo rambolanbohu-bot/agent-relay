@@ -44,6 +44,9 @@ def reply_text(nodes=2, length=120, fingerprint=12345, stop=False):
 
 
 DOM = dom_text()
+LINK_STATE = ('Script ran on page and returned:\n```json\n'
+              '{"storage_available":true,"link_recorded":true,"circuit_open":false,'
+              '"reconnects":1,"confirmed_drops":0}\n```')
 SW_STATE = ('Script ran on page and returned:\n```json\n'
             '{"runtime_id_present":true,"native_api":true}\n```')
 
@@ -81,7 +84,7 @@ class FakeClient:
             return text(NETWORK)
         if name == "evaluate_script":
             if "serviceWorkerId" in arguments:
-                return text(SW_STATE)
+                return text(LINK_STATE if "agentRelayHostLink" in arguments["function"] else SW_STATE)
             return text(reply_text() if "last_hash" in arguments["function"] else DOM)
         return text("ok")
 

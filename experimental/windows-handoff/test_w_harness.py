@@ -533,6 +533,19 @@ class PersistentSessionTests(unittest.TestCase):
             self.assertEqual(self.sessions[0].closes, [1])
             self.assertNotIn("Users", json.dumps(lines))
 
+    def test_c2_command_stores_evidence_in_the_same_browser(self):
+        with tempfile.TemporaryDirectory() as root:
+            _, lines = self.run_session(self.args(root, [self.BLANK + "\n" + self.SW]),
+                                        "c2 breaker_open\nc2 nope\nquit\n")
+            self.assertEqual(lines[1]["c2"], "breaker_open")
+            self.assertEqual(lines[1]["status"], "FAIL")  # fake link state: circuit closed, 1 retry
+            self.assertIn("40 s", lines[1]["when"])
+            self.assertEqual(lines[2]["error"], "usage")
+            stored = w.load_c2(root)
+            self.assertEqual(stored["breaker_open"]["environment"], "simulated")
+            self.assertEqual(stored["breaker_open"]["result"]["facts"]["worker_id"], "sw-1")
+            self.assertEqual(len(self.made), 1)
+
     def test_unknown_commands_are_refused(self):
         with tempfile.TemporaryDirectory() as root:
             _, lines = self.run_session(self.args(root, [self.BLANK + "\n" + self.SW]),
@@ -651,6 +664,76 @@ class ExtensionIdentityTests(unittest.TestCase):
 
     def test_repository_extension_is_the_candidate_two_extension(self):
         self.assertEqual(w.check_extension_identity(os.path.join(w.REPO, "transport", "extension")), [])
+
+
+
+class Candidate2BreakerTests(unittest.TestCase):
+    """Candidate 2: Windows evidence for the P0-A breaker, judged from observed state only."""
+
+    def sw(self, worker="sw-1", signal="native_host_not_registered", open_=True, reconnects=5,
+           ports=6, opened=1, attempts=5):
+        return {"status": "pass", "worker_id": worker, "host_signal": signal, "reconnect_attempts": attempts,
+                "port_open_lines": ports, "circuit_open_lines": opened, "circuit_reset_lines": 1,
+                "link_state": {"storage_available": True, "link_recorded": True, "circuit_open": open_,
+                               "reconnects": reconnects, "confirmed_drops": 0}}
+
+    def facts(self, **kw):
+        return w.evaluate_c2("breaker_open", self.sw(**kw), {})[1]["facts"]
+
+    def test_breaker_open_needs_five_retries_and_an_open_circuit(self):
+        self.assertEqual(w.evaluate_c2("breaker_open", self.sw(), {})[0], "PASS")
+        self.assertEqual(w.evaluate_c2("breaker_open", self.sw(open_=False, reconnects=3), {})[0], "FAIL")
+        self.assertEqual(w.evaluate_c2("breaker_open", {"status": "not_listed"}, {})[0], "FAIL")
+
+    def test_still_quiet_means_no_new_attempt_in_the_same_worker(self):
+        prev = {"breaker_open": self.facts()}
+        self.assertEqual(w.evaluate_c2("still_quiet", self.sw(), prev)[0], "PASS")
+        self.assertEqual(w.evaluate_c2("still_quiet", self.sw(ports=7), prev)[0], "FAIL")  # infinite reconnect
+        self.assertEqual(w.evaluate_c2("still_quiet", self.sw(), {})[0], "FAIL")
+
+    def test_worker_restart_must_keep_the_breaker(self):
+        prev = {"breaker_open": self.facts()}
+        self.assertEqual(w.evaluate_c2("breaker_kept", self.sw(worker="sw-2"), prev)[0], "PASS")
+        status, checks = w.evaluate_c2("breaker_kept", self.sw(worker="sw-1"), prev)
+        self.assertEqual(checks["reasons"], ["worker_not_restarted"])
+        status, checks = w.evaluate_c2("breaker_kept", self.sw(worker="sw-2", open_=False, reconnects=1), prev)
+        self.assertEqual(checks["reasons"], ["breaker_lost_on_restart"])
+
+    def test_reload_must_reset_the_breaker(self):
+        prev = {"breaker_kept": self.facts(worker="sw-2")}
+        self.assertEqual(w.evaluate_c2("breaker_reset", self.sw(worker="sw-3", open_=False, reconnects=1), prev)[0],
+                         "PASS")
+        self.assertEqual(w.evaluate_c2("breaker_reset", self.sw(worker="sw-3"), prev)[1]["reasons"],
+                         ["breaker_not_reset"])
+        self.assertEqual(w.evaluate_c2("breaker_reset", self.sw(worker="sw-2", open_=False, reconnects=0), prev)[1]
+                         ["reasons"], ["extension_not_reloaded"])
+
+    def test_link_confirmed_needs_real_host_communication(self):
+        ok = self.sw(signal="native_host_connected", open_=False, reconnects=0, attempts=0, opened=0)
+        self.assertEqual(w.evaluate_c2("link_confirmed", ok, {})[0], "PASS")
+        port_only = self.sw(signal="no_signal", open_=False, reconnects=0, attempts=0, opened=0)
+        self.assertEqual(w.evaluate_c2("link_confirmed", port_only, {})[0], "FAIL")
+        storm = self.sw(signal="native_host_connected", open_=False, reconnects=0, attempts=3, opened=0)
+        self.assertEqual(w.evaluate_c2("link_confirmed", storm, {})[0], "FAIL")
+
+    def test_every_reason_code_is_storable_evidence(self):
+        import inspect
+        import re
+        codes = re.findall(r'reasons.append\("([^"]+)"\)', inspect.getsource(w.evaluate_c2))
+        self.assertGreaterEqual(len(codes), 8)
+        for code in codes:
+            self.assertEqual(w.find_evidence_leaks({"reasons": [code]}), [], code)
+
+    def test_w4_gate_needs_every_check_and_never_passes_simulated(self):
+        import argparse
+        with tempfile.TemporaryDirectory() as root:
+            for name in w.C2_CHECKS[:-1]:
+                w.store_c2(root, name, "PASS", {"facts": {}}, simulate=True)
+            self.assertEqual(w.cmd_w4_gate(argparse.Namespace(root=root, simulate=True)), 1)
+            w.store_c2(root, w.C2_CHECKS[-1], "PASS", {"facts": {}}, simulate=True)
+            self.assertEqual(w.cmd_w4_gate(argparse.Namespace(root=root, simulate=True)), 1)  # simulated
+            result = json.load(open(os.path.join(w.task_dir(root, "W4"), "result.json"), encoding="utf-8"))
+            self.assertEqual(result["checks"]["not_windows"], list(w.C2_CHECKS))
 
 
 if __name__ == "__main__":
