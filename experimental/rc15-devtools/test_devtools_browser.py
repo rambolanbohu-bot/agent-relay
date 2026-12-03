@@ -42,6 +42,7 @@ class FakePlatform:
         return list(self.clients)
 
     def browser_processes(self, profile):
+        self.asked_profile = profile
         return 1
 
     def terminate(self, pid, force=False):
@@ -260,8 +261,10 @@ class StopTests(Base):
 
     def test_attachment_counts_clients_of_this_port(self):
         self.platform.clients = [(77, "node"), (78, "node"), (PID, "chrome")]
-        self.assertEqual(b.attachment(self.profile, b.read_lease(self.profile), self.platform),
+        self.assertEqual(b.attachment(b.read_lease(self.profile), self.platform),
                          {"mcp_clients": 2, "devtools_clients": 2, "browser_processes": 1})
+        # Always the verified lease path (Windows CI: the caller's 8.3 short path counted 0 browsers)
+        self.assertEqual(self.platform.asked_profile, self.profile)
 
     def test_public_identity_has_no_paths(self):
         ident = b.public_identity(b.read_lease(self.profile))

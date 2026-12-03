@@ -81,7 +81,7 @@ class RealControlledBrowser(unittest.TestCase):
 
     def attached(self):
         for _ in range(20):  # sockets close asynchronously after a kill
-            now = b.attachment(self.profile, self.lease)
+            now = b.attachment(self.lease)
             if now == getattr(self, "_last", None):
                 return now
             self._last = now
@@ -100,7 +100,7 @@ class RealControlledBrowser(unittest.TestCase):
             seen = b.default_platform().cmdlines("chrome.exe" if os.name == "nt" else b.CHROME_NAMES)
             self.assertEqual(self.attached(), {"mcp_clients": 1, "devtools_clients": 1, "browser_processes": 1},
                              "chrome command lines seen=%d, mentioning the profile=%d, main=%d" % (
-                                 len(seen), sum(b._mentions(c, "--user-data-dir=", self.profile) for c in seen),
+                                 len(seen), sum(b._mentions(c, "--user-data-dir=", self.lease["profile"]) for c in seen),
                                  sum("--type=" not in c for c in seen)))
             # MCP force-killed: the browser stays, same identity, tab kept.
             s._client.proc.kill()
@@ -257,12 +257,12 @@ class RealControlledBrowser(unittest.TestCase):
                 self.assertTrue(s.call("list_pages")["is_error"])  # upstream: "Could not connect to Chrome"
             except DevToolsUnavailable:
                 pass
-            self.assertEqual(platform.browser_processes(prof), 0)  # MCP did not launch one
+            self.assertEqual(platform.browser_processes(b.verify_profile(prof)), 0)  # MCP did not launch one
             second = b.start(chrome, prof, headless=True, no_sandbox=LINUX)
             spawns = s.spawns
             self.assertFalse(s.call("list_pages")["is_error"])
             self.assertEqual(s.spawns, spawns + 1)  # dropped and re-verified, no reset needed
-            self.assertEqual(b.attachment(prof, second)["mcp_clients"], 1)
+            self.assertEqual(b.attachment(second)["mcp_clients"], 1)
             self.assertNotEqual(second["session"], first["session"])
         finally:
             s.close()

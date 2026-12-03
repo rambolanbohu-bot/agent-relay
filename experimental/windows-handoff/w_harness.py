@@ -1307,7 +1307,7 @@ def browser_snapshot(args, label, session=None):
         result.update(verified=False, reason=error.reason)
     else:
         result.update(verified=True, identity=b.public_identity(lease),
-                      **b.attachment(lease["profile"], lease, platform))
+                      **b.attachment(lease, platform))
     if getattr(args, "skill_root", None):
         result["ledger"] = ledger_facts(args.skill_root, getattr(args, "ledger_runner", None))
     status = "PASS" if result["verified"] else "FAIL"
@@ -1470,15 +1470,15 @@ def cmd_browser_smoke(args):
         s = factory(args.node, args.entry, browser_profile=profile, timeout=60)
         s.start()
         steps["connect_pages"] = s.call("list_pages")["is_error"] is False
-        steps["attached_before"] = b.attachment(profile, lease, platform)
+        steps["attached_before"] = b.attachment(lease, platform)
         s._client.proc.kill()
         s._client.proc.wait(timeout=30)
         _time.sleep(3)
         steps["same_browser_after_kill"] = ident() == first
-        steps["attached_after_kill"] = b.attachment(profile, lease, platform)
+        steps["attached_after_kill"] = b.attachment(lease, platform)
         steps["reconnect_pages"] = s.call("list_pages")["is_error"] is False
         steps["spawns"] = s.spawns
-        steps["attached_after_reconnect"] = b.attachment(profile, lease, platform)
+        steps["attached_after_reconnect"] = b.attachment(lease, platform)
         s.close()
         _time.sleep(2)
         steps["same_browser_after_quit"] = ident() == first

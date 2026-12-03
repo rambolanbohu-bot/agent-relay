@@ -513,10 +513,13 @@ def _cleanup_files(profile):
             pass
 
 
-def attachment(profile, lease, platform=None):
+def attachment(lease, platform=None):
     """Who is attached right now: MCP (node) clients on the debug port, all DevTools clients,
-    and Chrome main processes on this profile. Numbers only."""
+    and Chrome main processes on the lease's profile. Numbers only. The profile is always the
+    VERIFIED path from the lease: a caller's spelling (e.g. a Windows 8.3 short name) would not
+    match Chrome's command line and would silently count 0."""
     platform = platform or default_platform()
+    profile = lease["profile"]
     clients = platform.devtools_clients(lease["port"])
     return {"mcp_clients": count_mcp(clients, lease["pid"]),
             "devtools_clients": sum(1 for pid, _ in clients if pid != lease["pid"]),
@@ -550,7 +553,7 @@ def main(argv=None):
                                        no_sandbox=args.no_sandbox))
         elif args.cmd == "status":
             lease = verify(args.profile)
-            out = dict(public_identity(lease), verified=True, **attachment(lease["profile"], lease))
+            out = dict(public_identity(lease), verified=True, **attachment(lease))
         else:
             out = stop(args.profile)
     except DevToolsUnavailable as error:
