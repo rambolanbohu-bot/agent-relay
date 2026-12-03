@@ -60,7 +60,9 @@ BATCHES = {
           "test_bat_cmd_safety", "test_adapter_late_receipt",
           # HOTFIX 6 (P1/B2/B3/B4): the Python E2E stage machine +
           # adapter collect_dom / diagnostics passthrough.
-          "test_e2e_runner", "test_adapter_collect_dom"],
+          "test_e2e_runner", "test_adapter_collect_dom",
+          # RC15 candidate 2 (W1): one test damaged the env later tests inherit.
+          "test_env_isolation"],
     # RC15 (core): modules that existed but were in no batch, the harness
     # wrappers, the executor stack (disabled by default) and release tooling.
     "4": ["test_rc14_rich_editor", "test_adapter_cli_encoding", "test_rc14_harnesses",

@@ -42,6 +42,35 @@ jobs:
       - name: core tests
         run: python tests/run_tests.py --batch ${{ matrix.batch }}
 
+  core-single-process:
+    # Codex's Windows W1 condition: the whole core suite in ONE process (as W1 and
+    # the clean-release run do) with Git command-line config whose value is empty.
+    # Per-batch jobs cannot see one test damaging the environment of later ones.
+    name: core single process, empty-valued Git config (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      AGENT_RELAY_TEST_LIVE: "1"
+      AGENT_RELAY_TEST_HANG_SECONDS: "1500"
+      PYTHONUNBUFFERED: "1"
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: "rc15.empty"
+      GIT_CONFIG_VALUE_0: ""
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: whole core suite in one process
+        run: python tests/run_tests.py --suite core
+
   experimental:
     name: experimental (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
