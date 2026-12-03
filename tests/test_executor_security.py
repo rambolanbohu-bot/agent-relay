@@ -18,6 +18,7 @@ sys.path.insert(0, str(HERE))
 
 import approval_bridge  # noqa: E402
 import file_log  # noqa: E402
+from locking import LOCK_POLL_SECONDS  # noqa: E402
 from approvals import ApprovalStore, local_page_credential  # noqa: E402
 from audit import AuditLog  # noqa: E402
 from executor_base import ExecutorError, TaskSpec, ledger_records, task_states  # noqa: E402
@@ -137,9 +138,12 @@ class ConcurrencyTests(Base):
                         errors.append(error.reason)
                 except Exception as error:  # a torn line would surface as ValueError
                     errors.append(type(error).__name__)
-                # Readers poll, they do not spin: three hot loops on the ledger lock starved the
-                # writer on a loaded Windows runner (61/150 appends in 60 s, CI run 47212151088).
-                time.sleep(0.001)
+                # Readers poll, they do not spin. FileLock is a polled try-lock (not fair): a reader
+                # that comes back faster than the writer's poll interval can starve the writer past
+                # its 10 s timeout (Windows CI: 61/150 appends, then writer TimeoutError). Real
+                # readers never loop like this; pausing longer than one poll keeps the overlap
+                # (torn-line safety is still exercised) without unrealistic starvation.
+                time.sleep(LOCK_POLL_SECONDS * 2)
 
         threads = [threading.Thread(target=writer, daemon=True)] + \
             [threading.Thread(target=reader, daemon=True) for _ in range(3)]
