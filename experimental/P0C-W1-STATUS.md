@@ -1,23 +1,53 @@
-# P0-C:W1 核心回归失败 — 状态
+# P0-C:W1 核心回归失败 — 已定位并修复(候选 2)
 
-结论:**根因未定位,等待实际日志**。本次不猜测,不改测试,不扩大跳过范围。
+修复分支 `kiro/fix-w1-env-isolation`(`e681382` 回归测试 → `b4a1643` CI 复现作业 → `1c47080` 修复),已合入 `kiro/rc15-candidate-2`。
 
-## 已核实
+## 输入
 
-- 仓库、Issue、Codex 提交里都没有 W1 失败的日志、测试名或退出码。Codex 提交 `f65244d` 只记录了首轮验收在基线 `6fb9e7b` 因 `evidence_leak` 于 W0 中止。
-- 同一命令在云端 Linux 的 `486e0cf` 上复跑:`w_harness.py w1 --dist` 结果 PASS(源码 376 项与发行目录 376 项均零失败;发行目录跳过 8 项)。CI 的 Windows 作业(core 批次 1–4、干净发行目录)在 `1d0ae0d` 也全部通过。所以失败只出现在 Codex 的机器上,原因可能在环境(Python 版本、代码页、路径、权限、并存安装),目前没有证据。
-- 旧版 `cmd_w1` 只把退出码和计数写进 `result.json`,失败的测试名和输出都丢了。这就是为什么现在拿不到日志。
+Codex 的缺陷任务 `RC15-W1-Kiro-缺陷任务.md`,由用户提供到本会话,原件保存在用户电脑上。它的内容:
+- 环境:验收工具提交 `d53bda3`,Windows 10.0.26300.0,Python 3.12.10,Git for Windows 2.55.0。
+- 源码运行:366 项,1 失败,2 错误。
+- 干净发行目录运行:374 项,1 失败,1 错误,8 跳过。
+- 失败的都是 `test_build_dist` 的用例,Git 报 `missing config value GIT_CONFIG_VALUE_0`。
 
-## 本次改动(分支 `kiro/fix-devtools-session`,只改验收工具)
+## 分类
 
-- `w_harness.py w1`:失败测试编号写进 `result.json`(`core_failing_tests`、`dist_failing_tests`,只有编号,没有断言文字);完整输出另存为 `w1-core-output.txt`、`w1-dist-output.txt`。
-- 新增测试 `W1EvidenceTests`。
-- 任务书 W1 增加取证与单项复现命令(见 TASKBOOK "W1")。
+| 类别 | 结论 | 依据 |
+|---|---|---|
+| Windows 本机环境问题 | **否**(环境只是触发条件) | 验收环境带有值为空的 Git 命令行配置(`GIT_CONFIG_COUNT/KEY_0/VALUE_0=""`),这是合法配置,不需要改。没有那个测试时,Git 能正常读到它(Codex 的最小复现:第一次探测退出 0) |
+| 验收工具问题 | **否** | `w_harness.py w1` 只是运行套件。旧版丢弃了失败测试名,这一点已在 P0-C 第一步补上取证(`269d2ea`) |
+| 发行包构建问题 | **否** | `tests/build_dist.py` 的 `_git` 与 `release_paths` 是正确的,只是收到了被前一个测试破坏的环境 |
+| 核心功能缺陷 | **否** | 产品代码没有修改进程环境:`e2e_runner.RealOps.run` 给子进程传的是自己构造的 `env=dict(os.environ, PYTHONIOENCODING="utf-8")` |
+| **实际原因** | **包内测试套件的测试隔离缺陷** | 见下 |
 
-## 需要 Codex 提供
+## 根因
 
-1. 旧 W1 的 `result.json`,以及 `$Root\repo\tests\test-output-rc4.txt` 与 `$Root\dist-<日期>\tests\test-output-rc4.txt`(`run_tests.py` 自己写的原始日志,如果还在)。
-2. 或在新检出上重跑 `w_harness.py --root $Root w1 --dist`,交回 `W1\result.json`、`w1-core-output.txt`、`w1-dist-output.txt`。
-3. 对每个失败测试分别在源码目录和发行目录运行 `py -3 -m unittest -v <编号>` 的输出,再附上 W0 的 `result.json`(Python 版本、代码页)。
+`tests/test_e2e_runner.py` 的 `test_real_ops_captures_non_ascii_stage_output` 用 `patch.dict(os.environ, {"PYTHONIOENCODING": "cp1252"})` 模拟 cp1252 控制台。`patch.dict` 退出时会 `clear()` 整个 `os.environ` 再逐个加回去。在 Windows 上,值为空的变量没有回到进程环境,而 `GIT_CONFIG_COUNT` 和 `GIT_CONFIG_KEY_0` 回去了。于是同一进程里之后的所有 `git` 子进程都报配置不完整。
 
-拿到日志后才定位与修复;修复属于候选 2 的包内内容时并入统一构建。
+CI 一直没发现,原因有两个:
+- 按批次分开的作业把 `test_e2e_runner`(批次 3)和 `test_build_dist`(批次 4)放在不同进程里运行;
+- 单进程运行整个套件的 `dist` 作业,其 runner 环境里没有值为空的 Git 配置。
+
+W1 的情况是"整个套件在一个进程里运行,并且环境里有这种配置",两个条件同时满足。
+
+## 真实 Windows 证据(GitHub Actions `windows-latest`,CPython 3.12.10)
+
+新增 CI 作业 "core single process, empty-valued Git config":`--suite core` 在一个进程里运行,并设置 `GIT_CONFIG_VALUE_0=""`。
+
+| 提交 | 作业结果 | 内容 |
+|---|---|---|
+| `b4a1643`(未修复,运行 47049197688) | **失败**:370 项,3 失败,2 错误 | 与 Codex 报告相同的 3 个 `test_build_dist` 用例,报错文字一致;另有新增的回归测试失败("git lost the empty-valued command-line config",退出码 128 不等于 0) |
+| `1c47080`(已修复,运行 47049216659) | **通过**:378 项,0 失败,0 错误 | 全部 13 个作业成功 |
+
+## 修复(只改测试,不改产品代码)
+
+- 编码测试只设置并恢复 `PYTHONIOENCODING` 这一个键(`_env_key`)。cp1252 父进程环境和非 ASCII 输出断言保持不变;Git 安全配置不动。
+- 新增 `tests/test_env_isolation.py`:
+  - 在一个带"值为空的 Git 配置"的子进程里运行该测试用例,然后让 git 读取该配置:之前和之后都必须退出 0,`PYTHONIOENCODING` 必须恢复原值;
+  - 静态检查:测试代码里不得出现 `patch.dict(os.environ`。
+- CI 增加上述 Windows 单进程作业,今后能捕捉同类跨测试污染。
+- 测试编号与日志的取证改进(P0-C 第一步)保留。
+
+## 环境侧
+
+不需要恢复操作。Codex 的环境不用改,修复后的套件在这种环境下通过。包内的 `tests/test_e2e_runner.py` 改了,所以修复进入候选 2。
