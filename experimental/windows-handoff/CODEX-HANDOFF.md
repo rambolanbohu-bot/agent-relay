@@ -197,7 +197,7 @@ py -3 "$Cand\orchestrator\run.py" --skill-root $Cand executors                  
 首次独立验收在基线 `6fb9e7ba1b09872da9ae677d38f2a00aa933099a` 因 `evidence_leak` 中止。
 恢复时复用已有验收根目录，从含修复的干净检出运行 W0；核对 `result.json` 中的完整提交 SHA、候选 ZIP SHA-256 和 `git_dirty=false`，再继续 W1。候选 ZIP 沿用原件，W1–W14 仍须在 Windows 真机执行。
 
-PASS:平台 win32,工作树无改动(`git_dirty=false`)。
+PASS:平台 win32，工作树干净（`git_dirty=false`），本地 Git 提交 SHA 可核实，候选 ZIP 的实测 SHA-256 与交接任务书一致。
 
 ### W1 复现 RC14 基线与 RC15 核心测试
 ```powershell
@@ -306,7 +306,7 @@ $fgBefore = Fg-Id; <# 运行诊断与后台发送 #>; $fgAfter = Fg-Id; $fgBefor
 py -3 "$Cand\orchestrator\file_log.py" verify --log "$Cand\orchestrator\state\discussion.jsonl"
 ```
 (`file_log.py verify` 校验日志里没有重复 `message_id`/`nonce` 且发送事务完整。)
-PASS:五步预期均成立,账本校验无重复,没有任何自动重发。
+PASS:表中七步预期均成立,账本校验无重复,没有任何自动重发。
 
 ### W9 MCP 故障不影响中继
 在 `$Cand` 上运行三轮讨论(`$Cand\orchestrator\run.py create`/`advance`,按 START-HERE;身份核对先通过)。第 2 轮中途用任务管理器结束 `node.exe`(chrome-devtools-mcp 的那个)并保持关闭。
@@ -352,13 +352,13 @@ chcp                              # 记录当前代码页(中文系统常见 936
 foreach ($cp in 437, 1252) {
   chcp $cp | Out-Null
   $env:PYTHONIOENCODING = "cp$cp"
-  py -3 install.py --check-only --dest "$Root\w13-install" 2>&1 | Tee-Object "$Root\w13-install-$cp.txt"
-  py -3 approvals\local_approval_page.py set-pin --pin-file "$Root\w13-pin-$cp.json" --pin 123456 2>&1 | Tee-Object "$Root\w13-pin-$cp.txt"
+  py -3 "$Src\install.py" --check-only --dest "$Root\w13-install" 2>&1 | Tee-Object "$Root\w13-install-$cp.txt"
+  py -3 "$Cand\approvals\local_approval_page.py" set-pin --pin-file "$Root\w13-pin-$cp.json" --pin 123456 2>&1 | Tee-Object "$Root\w13-pin-$cp.txt"
 }
 Remove-Item Env:PYTHONIOENCODING; chcp 65001 | Out-Null
 Set-Location tests; py -3 -m unittest test_console_encoding -v; Set-Location ..
 ```
-PASS:所有命令无 `Traceback`/`UnicodeEncodeError`;`set-pin` 输出里能看到 `123456`;`install.py --check-only` 以 0 退出(缺依赖时按提示处理);`test_console_encoding` 全部通过。把 `chcp` 实际值和两个输出文件路径写进 note。
+PASS:所有命令无 `Traceback`/`UnicodeEncodeError`;`set-pin` 输出里能看到 `123456`;`install.py --check-only` 以 0 退出(缺依赖时按提示处理);`test_console_encoding` 全部通过。在 note 中记录实际代码页和简短结论，完整输出路径记在验收报告中。
 注意:这里不要运行不带 `--check-only` 的 `install.py`(会写注册表)。
 
 ### W14 两小时真实持续接力(独立于 W12,单独判定)
