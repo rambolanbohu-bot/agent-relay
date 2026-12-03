@@ -81,7 +81,7 @@ py -3 experimental\windows-handoff\w_harness.py --root $Root browser-stop --prof
 
 三个常见错误:在源码仓库目录里跑 `run.py`(`--skill-root .`);用 RC14 的目录(`%USERPROFILE%\agent-relay-skill`);安装后被改动。规则:**所有接力命令一律带 `--skill-root $Cand`,脚本路径一律从 `$Cand` 取**(`$Cand\orchestrator\run.py`、`$Cand\transport\adapter.py`),不得使用 `$Root\repo4` 下的同名文件。
 ```powershell
-py -3 experimental\windows-handoff\w_harness.py --root $Root ident --install-dir $Cand --ext-dir $Ext --zip "$Root\repo4\candidate\rc15\rc15-candidate-4-99a5e10.zip"
+py -3 experimental\windows-handoff\w_harness.py --root $Root ident --install-dir $Cand --ext-dir $Ext --zip "$Root\repo4\candidate\rc15\rc15-candidate-4-88ae202.zip"
 reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\com.agentrelay.host.rc15d" /ve    # 必须指向 $Cand 下的 host 清单
 reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\com.agentrelay.host" /ve         # RC14 的键:安装前后值必须相同(没有就记"不存在",前后一致即可)
 py -3 "$Cand\orchestrator\run.py" --skill-root $Cand executors                                  # executors_enabled 必须是 false
@@ -101,7 +101,7 @@ py -3 "$Cand\orchestrator\run.py" --skill-root $Cand executors                  
 py -3 experimental\windows-handoff\w_harness.py --root $Root env
 $Batch = (py -3 experimental\windows-handoff\w_harness.py --root $Root batch | ConvertFrom-Json).dir
 ```
-`env` 新建一个 Candidate 4 验收批次 `$Root\evidence\c4\c4-<UTC 时间>\`,并把候选身份(ZIP 名、SHA-256 `63c44455…dbfb`、构建提交 `99a5e10…`)写进 `batch.json`。之后的所有命令都写入、读取这个批次(`evidence\c4\CURRENT` 指向它),跨日期、隔天恢复都不变;要显式指定时加 `--batch c4-…`。每个命令进程第一次解析出的批次会写进它的每条记录,同一进程不会因为别处运行了 `env` 而换批次。新开 PowerShell 窗口后,要用上面第二行重新取得 `$Batch`。W0 重跑:`py -3 … --root $Root --batch <同一批次> env`。
+`env` 新建一个 Candidate 4 验收批次 `$Root\evidence\c4\c4-<UTC 时间>\`,并把候选身份(ZIP 名、SHA-256 `88b2fe9e…b1c0`、构建提交 `88ae202…`)写进 `batch.json`。之后的所有命令都写入、读取这个批次(`evidence\c4\CURRENT` 指向它),跨日期、隔天恢复都不变;要显式指定时加 `--batch c4-…`。每个命令进程第一次解析出的批次会写进它的每条记录,同一进程不会因为别处运行了 `env` 而换批次。新开 PowerShell 窗口后,要用上面第二行重新取得 `$Batch`。W0 重跑:`py -3 … --root $Root --batch <同一批次> env`。
 历史证据只读:Candidate 1 在 `$Root\evidence\<日期>\`,Candidate 2 在 `$Root\evidence\c2\`,Candidate 3 在 `$Root\evidence\c3\`。harness 不再向它们写入任何内容,也不改动其中的 FAIL/BLOCKED 结论;需要复核时用 `--candidate 3 verdict`(修复前未绑定批次的记录显示为 `UNBOUND_BATCH_RERUN`)。
 
 PASS:平台 win32;工作树干净(`git_dirty=false`);本地提交 SHA 可核实;`candidate4_zip_sha256_ok`、`candidate3_zip_unchanged`、`candidate2_zip_unchanged`、`candidate1_zip_unchanged`、`build_commit_in_history`、`package_unchanged_since_build` 全部为 `true`。

@@ -778,8 +778,8 @@ class Candidate2TaskBookTests(unittest.TestCase):
         self.assertEqual(re.findall(r"--host-name com\.agentrelay\.host\.rc15(?!d)", text), [])
         self.assertEqual(re.findall(r"\$Root\\repo(?![4\w])", book), [])
         self.assertEqual(re.findall(r"cand[23]?-(?:ext|install|src)", book), [])
-        for needle in ("com.agentrelay.host.rc15d", "kiro/rc15-candidate-4", "rc15-candidate-4-99a5e10.zip",
-                       "63c44455", "evidence\\c4\\", "$Root\\c4\\", "cand4-ext", "w4-gate", "w9-gate", "1.0.4",
+        for needle in ("com.agentrelay.host.rc15d", "kiro/rc15-candidate-4", "rc15-candidate-4-88ae202.zip",
+                       "88b2fe9e", "evidence\\c4\\", "$Root\\c4\\", "cand4-ext", "w4-gate", "w9-gate", "1.0.4",
                        "candidate4_zip_sha256_ok", "candidate3_zip_unchanged", "WinError 10054", "--help",
                        "Cloudflare", "BLOCKED", "### W15 ", "授权当前聊天", "not_authorized", "U12"):
             self.assertIn(needle, text, needle)
@@ -986,8 +986,8 @@ class CandidateIdentityAndBatchTests(unittest.TestCase):
         self.assertEqual(w.CANDIDATES["3"]["build_commit"], "2ae459dd64e0eb122ca5931075e8de10877a7522")
         self.assertEqual(w.CANDIDATES["3"]["host_name"], "com.agentrelay.host.rc15c")
         self.assertEqual(w.CANDIDATES["4"]["sha256"],
-                         "63c4445586f9ad961e831df28b2c643dc6079e30f1c55567c4ec000ee3c5dbfb")
-        self.assertEqual(w.CANDIDATES["4"]["build_commit"], "99a5e10a6d8a26950b06b4cd63ec331f3d883c06")
+                         "88b2fe9e62f4135c6191ece2f1889d39ccdd67aaed1cb86b5cccb51d4e51b1c0")
+        self.assertEqual(w.CANDIDATES["4"]["build_commit"], "88ae202393c086bd68c10ce5e54ada18ad609e95")
         self.assertEqual(w.CANDIDATES["4"]["host_name"], "com.agentrelay.host.rc15d")
         self.assertEqual(w.CURRENT_CANDIDATE, "4")
         self.assertEqual(len({c["host_name"] for c in w.CANDIDATES.values()}), 4)  # separate connection names

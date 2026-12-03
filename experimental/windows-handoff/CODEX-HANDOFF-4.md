@@ -8,10 +8,10 @@
 |---|---|
 | 仓库 | https://github.com/rambolanbohu-bot/agent-relay |
 | 分支 | `kiro/rc15-candidate-4`(不是 main) |
-| 固定构建提交(Candidate 4 的全部包内改动都在这一个提交里) | `99a5e10a6d8a26950b06b4cd63ec331f3d883c06` |
-| 候选包构建提交 | `99a5e10a6d8a26950b06b4cd63ec331f3d883c06`(与固定构建提交相同) |
-| 候选安装包 | `candidate/rc15/rc15-candidate-4-99a5e10.zip`(在上述分支里) |
-| 候选安装包 SHA-256 | `63c4445586f9ad961e831df28b2c643dc6079e30f1c55567c4ec000ee3c5dbfb` |
+| 固定构建提交(Candidate 4 的全部包内改动都在这一个提交里) | `88ae202393c086bd68c10ce5e54ada18ad609e95` |
+| 候选包构建提交 | `88ae202393c086bd68c10ce5e54ada18ad609e95`(与固定构建提交相同) |
+| 候选安装包 | `candidate/rc15/rc15-candidate-4-88ae202.zip`(在上述分支里) |
+| 候选安装包 SHA-256 | `88b2fe9e62f4135c6191ece2f1889d39ccdd67aaed1cb86b5cccb51d4e51b1c0` |
 | Candidate 3(保留,不使用) | `candidate/rc15/rc15-candidate-3-2ae459d.zip`,SHA-256 `3784b11b84f05dc7443caf371ed3c754357ad05c4ab1947bff5064eca511b915` |
 | Candidate 2(保留,不使用) | `candidate/rc15/rc15-candidate-2-b032ad3.zip`,SHA-256 `3ff3a4525a56ef0ec70585059fa7329d28a7d756391f38f596248c85bbfadb83` |
 | Candidate 1(保留,不使用) | `candidate/rc15/rc15-candidate-b156d5b.zip`,SHA-256 `6a1860bad80c42a54740f3a18d165d51faf02e1f641e823177e80a5587338280` |
@@ -21,9 +21,9 @@
 $Root = "$env:USERPROFILE\agent-relay-acceptance"          # 复用同一个验收根目录
 git clone --branch kiro/rc15-candidate-4 https://github.com/rambolanbohu-bot/agent-relay.git "$Root\repo4"
 Set-Location "$Root\repo4"
-git merge-base --is-ancestor 99a5e10a6d8a26950b06b4cd63ec331f3d883c06 HEAD; $LASTEXITCODE        # 必须是 0
-git diff --stat 99a5e10a6d8a26950b06b4cd63ec331f3d883c06 HEAD -- executors orchestrator approvals transport install.py uninstall.py tests windows_e2e_test   # 必须无输出
-(Get-FileHash "candidate\rc15\rc15-candidate-4-99a5e10.zip" -Algorithm SHA256).Hash        # 必须等于上表(不区分大小写)
+git merge-base --is-ancestor 88ae202393c086bd68c10ce5e54ada18ad609e95 HEAD; $LASTEXITCODE        # 必须是 0
+git diff --stat 88ae202393c086bd68c10ce5e54ada18ad609e95 HEAD -- executors orchestrator approvals transport install.py uninstall.py tests windows_e2e_test   # 必须无输出
+(Get-FileHash "candidate\rc15\rc15-candidate-4-88ae202.zip" -Algorithm SHA256).Hash        # 必须等于上表(不区分大小写)
 (Get-FileHash "candidate\rc15\rc15-candidate-3-2ae459d.zip" -Algorithm SHA256).Hash   # Candidate 3 原件,必须未变
 (Get-FileHash "candidate\rc15\rc15-candidate-2-b032ad3.zip" -Algorithm SHA256).Hash   # Candidate 2 原件,必须未变
 (Get-FileHash "candidate\rc15\rc15-candidate-b156d5b.zip" -Algorithm SHA256).Hash     # Candidate 1 原件,必须未变
@@ -70,7 +70,7 @@ GitHub Actions 的 Linux 与 Windows 作业全部成功,包括 Windows 单进程
 
 ```powershell
 $Src  = "$Root\cand4-src";  $Cand = "$Root\cand4-install"; $Ext = "$Root\cand4-ext"
-Expand-Archive "$Root\repo4\candidate\rc15\rc15-candidate-4-99a5e10.zip" -DestinationPath $Src
+Expand-Archive "$Root\repo4\candidate\rc15\rc15-candidate-4-88ae202.zip" -DestinationPath $Src
 Set-Location $Src
 py -3 windows_e2e_test\make_test_extension.py --source "$Src\transport\extension" --dest $Ext --host-name com.agentrelay.host.rc15d
 (Get-Content "$Ext\manifest.json" -Raw | ConvertFrom-Json).version     # 必须是 1.0.4
@@ -241,7 +241,7 @@ py -3 experimental\windows-handoff\w_harness.py --root $Root browser-stop --prof
 
 三个常见错误:在源码仓库目录里跑 `run.py`(`--skill-root .`);用 RC14 的目录(`%USERPROFILE%\agent-relay-skill`);安装后被改动。规则:**所有接力命令一律带 `--skill-root $Cand`,脚本路径一律从 `$Cand` 取**(`$Cand\orchestrator\run.py`、`$Cand\transport\adapter.py`),不得使用 `$Root\repo4` 下的同名文件。
 ```powershell
-py -3 experimental\windows-handoff\w_harness.py --root $Root ident --install-dir $Cand --ext-dir $Ext --zip "$Root\repo4\candidate\rc15\rc15-candidate-4-99a5e10.zip"
+py -3 experimental\windows-handoff\w_harness.py --root $Root ident --install-dir $Cand --ext-dir $Ext --zip "$Root\repo4\candidate\rc15\rc15-candidate-4-88ae202.zip"
 reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\com.agentrelay.host.rc15d" /ve    # 必须指向 $Cand 下的 host 清单
 reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\com.agentrelay.host" /ve         # RC14 的键:安装前后值必须相同(没有就记"不存在",前后一致即可)
 py -3 "$Cand\orchestrator\run.py" --skill-root $Cand executors                                  # executors_enabled 必须是 false
@@ -261,7 +261,7 @@ py -3 "$Cand\orchestrator\run.py" --skill-root $Cand executors                  
 py -3 experimental\windows-handoff\w_harness.py --root $Root env
 $Batch = (py -3 experimental\windows-handoff\w_harness.py --root $Root batch | ConvertFrom-Json).dir
 ```
-`env` 新建一个 Candidate 4 验收批次 `$Root\evidence\c4\c4-<UTC 时间>\`,并把候选身份(ZIP 名、SHA-256 `63c44455…dbfb`、构建提交 `99a5e10…`)写进 `batch.json`。之后的所有命令都写入、读取这个批次(`evidence\c4\CURRENT` 指向它),跨日期、隔天恢复都不变;要显式指定时加 `--batch c4-…`。每个命令进程第一次解析出的批次会写进它的每条记录,同一进程不会因为别处运行了 `env` 而换批次。新开 PowerShell 窗口后,要用上面第二行重新取得 `$Batch`。W0 重跑:`py -3 … --root $Root --batch <同一批次> env`。
+`env` 新建一个 Candidate 4 验收批次 `$Root\evidence\c4\c4-<UTC 时间>\`,并把候选身份(ZIP 名、SHA-256 `88b2fe9e…b1c0`、构建提交 `88ae202…`)写进 `batch.json`。之后的所有命令都写入、读取这个批次(`evidence\c4\CURRENT` 指向它),跨日期、隔天恢复都不变;要显式指定时加 `--batch c4-…`。每个命令进程第一次解析出的批次会写进它的每条记录,同一进程不会因为别处运行了 `env` 而换批次。新开 PowerShell 窗口后,要用上面第二行重新取得 `$Batch`。W0 重跑:`py -3 … --root $Root --batch <同一批次> env`。
 历史证据只读:Candidate 1 在 `$Root\evidence\<日期>\`,Candidate 2 在 `$Root\evidence\c2\`,Candidate 3 在 `$Root\evidence\c3\`。harness 不再向它们写入任何内容,也不改动其中的 FAIL/BLOCKED 结论;需要复核时用 `--candidate 3 verdict`(修复前未绑定批次的记录显示为 `UNBOUND_BATCH_RERUN`)。
 
 PASS:平台 win32;工作树干净(`git_dirty=false`);本地提交 SHA 可核实;`candidate4_zip_sha256_ok`、`candidate3_zip_unchanged`、`candidate2_zip_unchanged`、`candidate1_zip_unchanged`、`build_commit_in_history`、`package_unchanged_since_build` 全部为 `true`。

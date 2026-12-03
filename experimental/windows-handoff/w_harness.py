@@ -45,9 +45,9 @@ CANDIDATES = {
     "3": {"zip": "rc15-candidate-3-2ae459d.zip",
           "sha256": "3784b11b84f05dc7443caf371ed3c754357ad05c4ab1947bff5064eca511b915",
           "build_commit": "2ae459dd64e0eb122ca5931075e8de10877a7522", "host_name": "com.agentrelay.host.rc15c"},
-    "4": {"zip": "rc15-candidate-4-99a5e10.zip",
-          "sha256": "63c4445586f9ad961e831df28b2c643dc6079e30f1c55567c4ec000ee3c5dbfb",
-          "build_commit": "99a5e10a6d8a26950b06b4cd63ec331f3d883c06", "host_name": "com.agentrelay.host.rc15d"},
+    "4": {"zip": "rc15-candidate-4-88ae202.zip",
+          "sha256": "88b2fe9e62f4135c6191ece2f1889d39ccdd67aaed1cb86b5cccb51d4e51b1c0",
+          "build_commit": "88ae202393c086bd68c10ce5e54ada18ad609e95", "host_name": "com.agentrelay.host.rc15d"},
 }
 CURRENT_CANDIDATE = "4"            # the only candidate this harness writes evidence for
 BATCHED = ("2", "3", "4")          # candidates whose evidence lives in acceptance batches

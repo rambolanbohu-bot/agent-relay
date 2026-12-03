@@ -95,7 +95,7 @@
     "tests/test_executor_dispatch.py": "9419f581be6621f23cf225ecb8c45c6ebaac8e2a59a19128dee014e7f7439aad",
     "tests/test_executor_recovery.py": "ed35c3b6fcc4f72e4fb9b15d4295d5861cfb43593774acf055fc614733c77aec",
     "tests/test_executor_registry.py": "1e82a853a833527e00775fef80cb0754e16864685b3add86c81a5d1fc0353894",
-    "tests/test_executor_security.py": "d71e5c62460a56a75150261eedace50700b98406aa3dca5f939c210fd6678edc",
+    "tests/test_executor_security.py": "facba52f9ab152abaf63732335b54e38e585a7741e03edb7ca925d3753a4a48a",
     "tests/test_executor_supervision.py": "12d6fd8ec77a68e2e93fbe8f76e360ef65f7bbf711b81f3e24730f1af84929f0",
     "tests/test_executors.py": "1aa07c32c89f264f4d035f5c80a0fc717d5a5f0bbc8c0430d2a3309f8956bf83",
     "tests/test_extension_syntax.py": "97ea71e01e05225c1a62f48d8d649cc6345a672b8db31e8106c1e95923134f1f",
@@ -146,6 +146,6 @@
     "windows_e2e_test/verify_manifest.py": "fb447209575adbf7368edfeeabc6a113117bf981adcc8d9784635e9082ee743d"
   },
   "package": "agent-relay-skill",
-  "total_bytes": 2057393,
+  "total_bytes": 2057746,
   "version": "1.0.0-rc6"
 }

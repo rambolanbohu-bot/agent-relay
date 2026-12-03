@@ -1,11 +1,11 @@
 {
   "branch": "kiro/rc15-candidate-4",
   "ci_for_build_commit": {
-    "core_release_real_chrome_repeat_jobs": "15/15 success on windows-latest and ubuntu-latest (incl. real Chrome authorization tests with synthetic pages and the candidate-3 positive control)",
-    "experimental_jobs": "failed by design at this commit: candidate-3 freeze guards detect the approved change; the acceptance-tools commit replaces them",
+    "core_release_real_chrome_repeat_jobs": "15/15 success on windows-latest and ubuntu-latest (core batches, single-process Windows, clean release directory, real Chrome incl. authorization tests with synthetic pages and the candidate-3 positive control, repeat-under-load)",
+    "experimental_jobs": "failed by design at this commit: the acceptance tools still pinned the superseded 99a5e10 build; the acceptance-tools commit re-pins them",
     "first_attempt": true,
     "note": "GitHub Actions; not a user-machine acceptance",
-    "run": 47218895742
+    "run": 47224305610
   },
   "core_tests_inside_built_directory": {
     "errors": 0,
@@ -42,12 +42,12 @@
     "P0-B: content script dormant until activated; transaction-scoped reading; revoke stops observer/timers/confirmation; background verifies Chrome sender facts; Native Host drops unsolicited envelopes; adapter accepts only replies linked to a confirmed relay send",
     "test timing (test-only): test_executor_security concurrency/monitor tests, test_adapter_nonce fake extension"
   ],
-  "freeze_commit": "99a5e10a6d8a26950b06b4cd63ec331f3d883c06",
+  "freeze_commit": "88ae202393c086bd68c10ce5e54ada18ad609e95",
   "host_exe_sha256": "0e6a9748685d48e435a7f07775bdb9ba020f1348661a154b9276e3bc37bf36de",
   "host_exe_unchanged_from_candidate_3": true,
   "manifest_copy": "MANIFEST-4.json",
   "manifest_file_count": 138,
-  "manifest_total_bytes": 2057393,
+  "manifest_total_bytes": 2057746,
   "mcp_evidence_authority": "none",
   "mcp_required_for_customers": false,
   "native_host_name_for_acceptance": "com.agentrelay.host.rc15d",
@@ -68,16 +68,21 @@
     "python": "3.11+",
     "third_party_python_packages": "none"
   },
-  "source_commit": "99a5e10a6d8a26950b06b4cd63ec331f3d883c06",
-  "source_tree": "34ad214ecd8852baa5325fc5fefde46b97567f95",
+  "source_commit": "88ae202393c086bd68c10ce5e54ada18ad609e95",
+  "source_tree": "951655c7a8f240de20f3fd7bd8701b72123e3380",
   "status": "RC15 CANDIDATE 4 - HOLD - NOT A RELEASE - NOT WINDOWS-ACCEPTED",
+  "superseded_unreleased_build": {
+    "commit": "99a5e10a6d8a26950b06b4cd63ec331f3d883c06",
+    "reason": "a test-only fix (FileLock reader pacing in tests/test_executor_security.py) after the Windows repeat-under-load job; never handed over; removed from candidate/ (kept in Git history)",
+    "zip_sha256": "63c4445586f9ad961e831df28b2c643dc6079e30f1c55567c4ec000ee3c5dbfb"
+  },
   "supersedes": {
     "kept": true,
     "zip_name": "rc15-candidate-3-2ae459d.zip",
     "zip_sha256": "3784b11b84f05dc7443caf371ed3c754357ad05c4ab1947bff5064eca511b915"
   },
-  "zip_bytes": 678026,
+  "zip_bytes": 678167,
   "zip_entries": 139,
-  "zip_name": "rc15-candidate-4-99a5e10.zip",
-  "zip_sha256": "63c4445586f9ad961e831df28b2c643dc6079e30f1c55567c4ec000ee3c5dbfb"
+  "zip_name": "rc15-candidate-4-88ae202.zip",
+  "zip_sha256": "88b2fe9e62f4135c6191ece2f1889d39ccdd67aaed1cb86b5cccb51d4e51b1c0"
 }

@@ -225,7 +225,8 @@ Codex 报告 W3 FAIL(`not_listed`)。查明两个 Agent Relay 自身缺陷:诊�
 ## 13. Candidate 4(分支 `kiro/rc15-candidate-4`,HOLD)
 
 - 起因:Candidate 3 Windows 真机 Gate A 核心客户模式 FAIL(Codex 在真实客户浏览器安装、发送之前发现,并正确停止):P0-A 自动绑定(唯一标签页、Host `tab_id`、内容脚本消息都能建立绑定);P0-B 页面加载即观察并转交未授权聊天正文。Candidate 3 的结论与证据不改。
-- 修复(构建提交 `99a5e10`):只有用户在扩展弹窗授权的聊天才可读写;授权绑定标签页、顶层框架、documentId、聊天身份、代际、协作会话、有效期;内容脚本默认休眠、只读本次事务的新回复;后台、Native Host、编排器三层边界。设计:`docs/AUTHORIZATION-MODEL.md`;用户指南:`docs/USER-GUIDE-zh.md`、`USER-GUIDE-en.md`。
-- ZIP `rc15-candidate-4-99a5e10.zip`,SHA-256 `63c44455…dbfb`,两次构建一致;构建目录核心测试 450 项 0 失败。扩展 1.0.4,权限不变,exe 不变。
+- 修复(构建提交 `88ae202`):只有用户在扩展弹窗授权的聊天才可读写;授权绑定标签页、顶层框架、documentId、聊天身份、代际、协作会话、有效期;内容脚本默认休眠、只读本次事务的新回复;后台、Native Host、编排器三层边界。设计:`docs/AUTHORIZATION-MODEL.md`;用户指南:`docs/USER-GUIDE-zh.md`、`USER-GUIDE-en.md`。
+- ZIP `rc15-candidate-4-88ae202.zip`,SHA-256 `88b2fe9e…b1c0`,两次构建一致;构建目录核心测试 450 项 0 失败。扩展 1.0.4,权限不变,exe 不变。
 - 测试稳定性(只改测试):`test_executor_security`(并发测试的写线程失败时会让读线程无限循环,导致 Windows 上 61/150 与 600 秒挂起;成功路径轮询与 0.05 秒竞争)、`test_adapter_nonce`(模拟扩展把空闲超时当 EOF)。即 Candidate 3 报告里登记的两项同类潜在问题。
 - 验收工具:当前候选 4(连接名 `.rc15d`,批次 `evidence\c4\c4-<UTC>`),新增 W15 客户模式授权与隐私;Candidate 1–3 证据只读;`TASKBOOK-3.md` 冻结。交接:`CODEX-HANDOFF-4.md`。
+- 构建 `99a5e10`(ZIP `63c44455…dbfb`)在 Windows 重复负载作业中暴露出测试读线程让 FileLock 写线程超时;只改测试后在 `88ae202` 重建。`99a5e10` 的 ZIP 从未交付,已从 `candidate/` 移除(Git 历史保留)。残余风险:`FileLock` 是轮询式非公平锁,极端频繁的读者理论上可让写者超时(真实读者不会这样循环,产品锁未改)。
