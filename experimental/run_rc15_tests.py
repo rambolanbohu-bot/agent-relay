@@ -31,6 +31,8 @@ def run_unittest(cwd, args):
     tail = (done.stderr or done.stdout).strip().splitlines()
     ran = re.search(r"Ran (\d+) tests?", done.stderr)
     skipped = re.search(r"skipped=(\d+)", done.stderr)
+    if done.returncode != 0:  # show WHICH test failed (CI logs otherwise only carry the summary)
+        print("\n".join((done.stderr or done.stdout).strip().splitlines()[-80:]), file=sys.stderr)
     return {"code": done.returncode, "ran": int(ran.group(1)) if ran else 0,
             "skipped": int(skipped.group(1)) if skipped else 0,
             "tail": tail[-1] if tail else ""}
