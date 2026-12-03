@@ -40,6 +40,9 @@ DEFAULT_PROTECTED_PATHS = (
 ALLOWED_REQUESTS = (
     ("GET", re.compile(r"^repos/[^/]+/[^/]+$")),
     ("GET", re.compile(r"^repos/[^/]+/[^/]+/branches/[^/]+$")),
+    # Read-only branch-protection evidence (protection.py). No write verb exists for these.
+    ("GET", re.compile(r"^repos/[^/]+/[^/]+/branches/[^/]+/protection$")),
+    ("GET", re.compile(r"^repos/[^/]+/[^/]+/rules/branches/[^/]+$")),
     ("GET", re.compile(r"^repos/[^/]+/[^/]+/issues(\?.*)?$")),
     ("GET", re.compile(r"^repos/[^/]+/[^/]+/issues/\d+$")),
     ("GET", re.compile(r"^repos/[^/]+/[^/]+/issues/\d+/comments(\?.*)?$")),
@@ -126,6 +129,7 @@ def _http_status(text):
 
 class KiroGitHubExecutor(Executor):
     name = "kiro_web_github"
+    writes_marker = True  # _submit calls mark_write_attempt() before its first POST
 
     def __init__(self, ledger_path, authorizer=None, api=None, trigger="label",
                  allow_public_repo=False, require_protected_default=False,
@@ -221,9 +225,13 @@ class KiroGitHubExecutor(Executor):
         return {"repo": spec.repo, "issue": number, "trigger": self.trigger,
                 "created_ts": self._clock()}
 
-    def _find_existing(self, spec):
+    def _find_existing_anywhere(self, spec):
+        # The label may be missing if labelling failed after creation: look at every issue.
+        return self._find_existing(spec, label_only=False)
+
+    def _find_existing(self, spec, label_only=True):
         query = "repos/%s/issues?state=all&per_page=100" % spec.repo
-        if self.trigger == "label":
+        if self.trigger == "label" and label_only:
             query += "&labels=kiro"
         found = self.api.request("GET", query)
         for issue in found if isinstance(found, list) else []:

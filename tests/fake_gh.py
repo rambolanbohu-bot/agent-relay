@@ -16,6 +16,11 @@ class FakeGitHub:
         self.fail_next_post = None     # ("http", 422) | ("lost", None) | ("timeout", None)
         self.check_runs = {}
         self.issue_comments = {}   # issue number -> list of comment dicts (as returned by GET)
+        # Classic branch protection as GET .../branches/<b>/protection returns it.
+        # protection_error: 403 (plan does not offer it), 404 (not protected), or None.
+        self.protection = full_protection() if protected else None
+        self.protection_error = None if protected else 404
+        self.rules = []
 
     def runner(self, args, input_text=None):
         assert args[0] == "api"
@@ -39,6 +44,14 @@ class FakeGitHub:
             return 0, "{}", ""
         if re.fullmatch(r"repos/[^/]+/[^/]+", path):
             return 0, json.dumps(self.repo), ""
+        if re.fullmatch(r"repos/[^/]+/[^/]+/branches/[^/]+/protection", path):
+            if self.protection_error:
+                code = self.protection_error
+                message = "Upgrade to GitHub Pro" if code == 403 else "Branch not protected"
+                return 1, json.dumps({"message": message, "status": str(code)}), "gh: (HTTP %d)" % code
+            return 0, json.dumps(self.protection), ""
+        if re.fullmatch(r"repos/[^/]+/[^/]+/rules/branches/[^/]+", path):
+            return 0, json.dumps(self.rules), ""
         if "/branches/" in path:
             return 0, json.dumps({"protected": self.protected}), ""
         m = re.fullmatch(r"repos/[^/]+/[^/]+/issues/(\d+)/comments(\?.*)?", path)
@@ -84,3 +97,12 @@ class FakeGitHub:
             "head": {"ref": head_ref, "sha": sha, "repo": {"full_name": repo}},
             "base": {"ref": base_ref, "repo": {"full_name": "o/r"}}})
         self.files[number] = [{"filename": f} for f in files]
+
+
+def full_protection(**over):
+    prot = {"required_pull_request_reviews": {"required_approving_review_count": 1},
+            "enforce_admins": {"enabled": True},
+            "allow_force_pushes": {"enabled": False},
+            "allow_deletions": {"enabled": False}}
+    prot.update(over)
+    return prot
