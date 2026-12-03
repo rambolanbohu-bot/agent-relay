@@ -16,6 +16,7 @@ import hashlib
 import os
 import re
 import sys
+import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "..", "orchestrator"))
@@ -124,7 +125,9 @@ class Executor:
 
     name = "abstract"
 
-    def __init__(self, ledger_path, authorizer=None, audit=None, max_open_per_repo=1):
+    def __init__(self, ledger_path, authorizer=None, audit=None, max_open_per_repo=1,
+                 clock=time.time):
+        self._base_clock = clock
         self.ledger_path = ledger_path
         self._authorizer = authorizer  # default deny
         self._audit = audit or (lambda event, **fields: None)
@@ -165,7 +168,8 @@ class Executor:
             return False
         file_log.append_record(self.ledger_path, {
             "kind": "executor_state", "message_id": message_id, "state": state,
-            "repo": repo or self._repo_of(message_id), "detail": str(detail)[:80]})
+            "repo": repo or self._repo_of(message_id), "detail": str(detail)[:80],
+            "t": self._base_clock()})
         self._audit("state", message_id=message_id, state=state)
         return True
 

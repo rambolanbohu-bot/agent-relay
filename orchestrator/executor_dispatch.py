@@ -35,12 +35,12 @@ def _modules():
     try:
         if EXECUTORS_DIR not in sys.path:
             sys.path.insert(0, EXECUTORS_DIR)
-        import approval_bridge, audit, executor_base, policy, registry, usage  # noqa: E401
+        import approval_bridge, audit, executor_base, policy, registry, supervision, usage  # noqa: E401
     except Exception:
         raise Unavailable("executors_unavailable") from None
     return type("M", (), dict(approval_bridge=approval_bridge, audit=audit,
                               executor_base=executor_base, policy=policy,
-                              registry=registry, usage=usage))
+                              registry=registry, supervision=supervision, usage=usage))
 
 
 def _paths(runner):
@@ -276,3 +276,39 @@ def usage_summary(runner, executor):
                "entries": len(ledger.entries(executor)),
                "unaccounted_tasks": ledger.unaccounted(paths["ledger"](executor), executor),
                "source_note": "manual observations only; no API usage source is verified"}
+
+
+def monitor(runner, executor_name, total_budget):
+    """One bounded, read-only supervision pass (heartbeat, stall/timeout detection,
+    status polling, reconcile hints). Safe to call repeatedly from a scheduler;
+    each call resumes from the ledger. It never submits or changes anything remote."""
+    try:
+        m = _modules()
+    except Unavailable as error:
+        return _refuse(str(error))
+    paths = _paths(runner)
+    config = m.policy.load_config(paths["config"])
+    entry = (config.get("executors") or {}).get(executor_name)
+    if config.get("enabled") is not True or not isinstance(entry, dict) or entry.get("enabled") is not True:
+        return _refuse("executor_disabled")
+    registry = getattr(runner, "executor_registry", None) or m.registry.default_registry()
+    kwargs = dict(ledger_path=paths["ledger"](executor_name), audit=m.audit.AuditLog(paths["audit"]),
+                  trigger=entry.get("trigger", "label"))
+    if getattr(runner, "executor_api", None) is not None:
+        kwargs["api"] = runner.executor_api
+    clock = getattr(runner, "executor_clock", None)
+    if clock is not None:
+        kwargs["clock"] = clock
+    try:
+        executor = registry.create(executor_name, **kwargs)
+    except m.executor_base.ExecutorError as error:
+        return _refuse(error.reason)
+    if not os.path.exists(paths["ledger"](executor_name)):
+        return 0, {"tasks": [], "deferred_to_next_pass": [], "note": "no tasks recorded"}
+    mon = m.supervision.TaskMonitor(
+        paths["ledger"](executor_name), clock=clock or __import__("time").time,
+        stale_after=int(entry.get("stale_after_seconds", 900)),
+        task_timeout=int(entry.get("task_timeout_seconds", 21600)),
+        max_poll_failures=int(entry.get("max_poll_failures", 3)),
+        poll_budget=float(entry.get("poll_budget_seconds", 20)), audit=kwargs["audit"])
+    return 0, mon.sweep(executor, total_budget=total_budget)

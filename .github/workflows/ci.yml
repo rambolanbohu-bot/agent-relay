@@ -24,6 +24,7 @@ jobs:
     timeout-minutes: 30
     env:
       AGENT_RELAY_TEST_LIVE: "1"
+      AGENT_RELAY_TEST_HANG_SECONDS: "900"
       PYTHONUNBUFFERED: "1"
     strategy:
       fail-fast: false
@@ -66,6 +67,7 @@ jobs:
     timeout-minutes: 45
     env:
       AGENT_RELAY_TEST_LIVE: "1"
+      AGENT_RELAY_TEST_HANG_SECONDS: "1500"
       PYTHONUNBUFFERED: "1"
     strategy:
       fail-fast: false

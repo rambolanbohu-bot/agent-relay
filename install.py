@@ -284,6 +284,17 @@ def default_dest():
     return os.path.join(home, "agent-relay-skill")
 
 
+def _tolerate_console_encoding():
+    """A legacy Windows console code page (cp1252/cp437) cannot encode the
+    Chinese messages. Replace unencodable characters instead of crashing:
+    the install PIN is ASCII digits and must always be shown."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Agent Relay Skill installer (Windows)")
@@ -303,6 +314,7 @@ def main(argv=None):
                              "uses com.agentrelay.host.e2e so it never "
                              "touches the production registry entry)")
     args = parser.parse_args(argv)
+    _tolerate_console_encoding()
     dest = args.dest or default_dest()
     if os.name != "nt":
         print("install.py: 本安装器只在 Windows 上写注册表；"

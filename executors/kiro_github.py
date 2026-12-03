@@ -106,7 +106,7 @@ class KiroGitHubExecutor(Executor):
                  protected_paths=DEFAULT_PROTECTED_PATHS, stall_after_seconds=3600,
                  clock=time.time, audit=None, max_open_per_repo=1):
         super().__init__(ledger_path, authorizer, audit=audit,
-                         max_open_per_repo=max_open_per_repo)
+                         max_open_per_repo=max_open_per_repo, clock=clock)
         if trigger not in ("label", "comment"):
             raise ExecutorError("bad_trigger")
         self.api = api or GitHubApi()

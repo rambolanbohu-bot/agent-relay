@@ -752,6 +752,8 @@ class Runner:
             else:
                 code, payload = self._executor_call(
                     "read_only", args.project_id, params, name.split("-", 1)[1])
+        elif name == "executor-monitor":
+            code, payload = self._executor_call("monitor", args.executor, args.budget)
         elif name == "executor-usage":
             code, payload = self._executor_call(
                 "usage_record", args.executor, args.task_id, args.amount, args.note)
@@ -920,6 +922,10 @@ def main(argv=None):
     p_use.add_argument("--task-id", required=True)
     p_use.add_argument("--amount", required=True, type=float)
     p_use.add_argument("--note", default="")
+    p_mon = sub.add_parser("executor-monitor")
+    p_mon.add_argument("--executor", required=True)
+    p_mon.add_argument("--budget", type=float, default=60.0,
+                       help="seconds for this pass; run again to continue (stateless, no loop)")
     p_usum = sub.add_parser("executor-usage-summary")
     p_usum.add_argument("--executor", required=True)
     args = parser.parse_args(argv)

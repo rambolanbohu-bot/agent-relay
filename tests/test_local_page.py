@@ -66,13 +66,20 @@ class TestLocalPage(unittest.TestCase):
             import time
             time.sleep(0.01)
         self.assertIsNotNone(self.page.server)
+        # Fail fast if the serving thread died (a stdout encoding error once
+        # killed it before serve_forever, and tearDown's shutdown() then hung).
+        time.sleep(0.05)
+        self.assertTrue(self.thread.is_alive(), "server thread died during startup")
         self.port = self.page.server.server_port
         self.cookies = {}
 
     def tearDown(self):
         if self.page.server is not None:
-            self.page.server.shutdown()
+            # shutdown() blocks forever when serve_forever never ran.
+            if self.thread.is_alive():
+                self.page.server.shutdown()
             self.page.server.server_close()
+        self.thread.join(timeout=10)
         self.tmp.cleanup()
 
     # -- http helpers ---------------------------------------------------------

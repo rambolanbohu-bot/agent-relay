@@ -35,6 +35,7 @@ Exit code: 0 only when every test in the selected scope passes.
 
 import argparse
 import compileall
+import faulthandler
 import io
 import os
 import sys
@@ -64,9 +65,23 @@ BATCHES = {
     # wrappers, the executor stack (disabled by default) and release tooling.
     "4": ["test_rc14_rich_editor", "test_adapter_cli_encoding", "test_rc14_harnesses",
           "test_executors", "test_executor_dispatch", "test_executor_registry",
-          "test_build_dist"],
+          "test_executor_supervision", "test_build_dist", "test_console_encoding", "test_hang_watchdog"],
 }
 TEST_MODULES = [name for batch in BATCHES.values() for name in batch]
+
+
+def arm_hang_watchdog(default_seconds=1800):
+    """Abort the whole run with every thread's stack if it exceeds the limit.
+    A hung test then ends the job fast and shows exactly where it is stuck
+    (no test is skipped or weakened). AGENT_RELAY_TEST_HANG_SECONDS overrides;
+    0 disables."""
+    try:
+        seconds = int(os.environ.get("AGENT_RELAY_TEST_HANG_SECONDS", default_seconds))
+    except ValueError:
+        seconds = default_seconds
+    if seconds > 0:
+        faulthandler.dump_traceback_later(seconds, exit=True)
+    return seconds
 
 
 def compile_check():
@@ -94,6 +109,7 @@ def main(argv=None):
             print(f"batch {key}: {', '.join(BATCHES[key])}")
         return 0
 
+    arm_hang_watchdog()
     if args.suite == "experimental":
         runner = os.path.join(PKG, "experimental", "run_rc15_tests.py")
         if not os.path.isfile(runner):
