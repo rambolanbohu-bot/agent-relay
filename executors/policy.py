@@ -22,7 +22,7 @@ from executor_base import REPO_RE
 
 PROTECTED_REPOS = ("rambolanbohu-bot/agent-relay",)
 REQUIRED_POC_CHECKS = (
-    "label_trigger", "comment_trigger", "task_start_detected", "branch_pr_link",
+    "manual_label_trigger", "label_trigger", "comment_trigger", "task_start_detected", "branch_pr_link",
     "status_retrieval", "result_collection", "failure_timeout_handling",
     "duplicate_and_recursion_guard", "approval_revocation", "credit_usage_recorded")
 POC_SCHEMA = "rc15-kiro-poc-v1"

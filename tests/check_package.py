@@ -143,6 +143,7 @@ REQUIRED_FILES = (
     "executors/audit.py",
     "executors/supervision.py",
     "tests/test_executor_supervision.py",
+    "tests/test_executor_security.py",
     "tests/test_console_encoding.py",
     "tests/test_hang_watchdog.py",
     "tests/pkgcopy.py",

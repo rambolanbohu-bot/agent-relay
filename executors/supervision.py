@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "..", "orchestrator"))
 import file_log  # noqa: E402
 
-from executor_base import ExecutorError, TERMINAL_STATES  # noqa: E402
+from executor_base import ExecutorError, TERMINAL_STATES, ledger_records  # noqa: E402
 
 HEARTBEAT = "executor_heartbeat"
 POLL_FAILURE = "executor_poll_failure"
@@ -29,13 +29,17 @@ POLL_FAILURE = "executor_poll_failure"
 
 class TaskMonitor:
     def __init__(self, ledger_path, clock=time.time, stale_after=900, task_timeout=21600,
-                 max_poll_failures=3, poll_budget=20, audit=None):
+                 max_poll_failures=3, poll_budget=20, audit=None, max_abandoned_workers=2):
         self.ledger_path = ledger_path
         self._clock = clock
         self.stale_after, self.task_timeout = stale_after, task_timeout
         self.max_poll_failures, self.poll_budget = max_poll_failures, poll_budget
         self._audit = audit or (lambda event, **fields: None)
         self.last_worker = None
+        # Workers whose call outlived poll_budget. Bounded so repeated timeouts
+        # cannot pile up threads (each blocked gh call also dies on its own 30 s limit).
+        self.max_abandoned_workers = max_abandoned_workers
+        self._abandoned = []
 
     # -- writes (ledger only) ---------------------------------------------------
     def heartbeat(self, message_id, phase):
@@ -53,7 +57,7 @@ class TaskMonitor:
     def tasks(self):
         """message_id -> derived facts, from the ledger only."""
         info = {}
-        for rec in file_log.read_records(self.ledger_path):
+        for rec in ledger_records(self.ledger_path):
             mid, kind = rec.get("message_id"), rec.get("kind")
             if not mid:
                 continue
@@ -103,7 +107,15 @@ class TaskMonitor:
         return dict(out, action="poll")
 
     # -- one bounded status query -----------------------------------------------------
+    def abandoned_workers(self):
+        self._abandoned = [w for w in self._abandoned if w.is_alive()]
+        return len(self._abandoned)
+
     def poll_once(self, executor, message_id, handle):
+        if self.abandoned_workers() >= self.max_abandoned_workers:
+            # Do not start more work while earlier calls are still stuck.
+            self._record_failure(message_id, "too_many_hung_polls")
+            return {"poll": "skipped", "reason": "too_many_hung_polls"}
         box = {}
 
         def work():
@@ -119,6 +131,7 @@ class TaskMonitor:
         worker.start()
         worker.join(self.poll_budget)
         if worker.is_alive():
+            self._abandoned.append(worker)
             self._record_failure(message_id, "poll_timeout")
             return {"poll": "timeout"}
         if "error" in box:
@@ -132,7 +145,11 @@ class TaskMonitor:
         """One bounded pass over open tasks, least recently polled first.
         Returns what was done and what remains; call again to continue."""
         started = time.monotonic()
-        facts = self.tasks()
+        try:
+            facts = self.tasks()
+        except ExecutorError as error:  # corrupt/busy ledger: report, do nothing
+            return {"tasks": [], "deferred_to_next_pass": [], "error": error.reason,
+                    "note": "ledger unreadable; nothing was polled or changed"}
         order = sorted((m for m, f in facts.items() if f["state"] not in TERMINAL_STATES),
                        key=lambda m: (facts[m]["last_poll_ok"] or 0, m))
         report, remaining = [], []

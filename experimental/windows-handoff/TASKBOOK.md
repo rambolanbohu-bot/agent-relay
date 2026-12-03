@@ -70,7 +70,7 @@ py -3 experimental\rc15-devtools\devtools_profile.py "$Root\profile"
 
 ## 2. 任务
 
-状态只能是 `PASS / FAIL / NOT_RUN / BLOCKED`。最终判定:W1–W10 全部 PASS 才是 `ACCEPTED`,否则 `NOT_ACCEPTED`。
+状态只能是 `PASS / FAIL / NOT_RUN / BLOCKED`。最终判定:W1–W13 全部 PASS 才是 `ACCEPTED`,否则 `NOT_ACCEPTED`。(W1–W10 为原任务,W11–W13 为第三阶段新增:真实双向接力、长时间无人值守、控制台代码页。)
 记录手工结论:`w_harness.py --root $Root record --task Wn --status PASS|FAIL|BLOCKED --note "<150字内,不含聊天内容>"`。
 
 ### W0 环境报告(前置)
@@ -146,6 +146,20 @@ PASS:输出 `{"leaks": []}`,且人工抽查两个 `evidence-*.json`:无 URL、�
 | c | 同站再开第二个 chatgpt 标签页 | `ambiguous_chatgpt_tabs=true` | RC14 适配器报 `ambiguous_site_tabs_explicit_binding_required`,不发送 |
 | d | 刷新页面中途 | 控制台/网络计数变化 | 不产生重复消息 |
 | e | 关闭 Chrome 再启动 | 诊断先 `unavailable` 后恢复 | 未确认发送保持 `UNCERTAIN` |
+| f | **焦点隔离**:先把一个无关窗口(如记事本)置前,运行诊断 `diagnose --task W5`,再运行一次 RC14 后台发送 | 诊断的 `page_focused`/`page_hidden` 只是读数;前台窗口不变 | 用下方 PowerShell 记录前后前台窗口标题,必须相同;Chrome 窗口没有跳到前台 |
+| g | **多窗口**:在另一个 Chrome 窗口里开第二个 chatgpt 标签页 | `ambiguous_chatgpt_tabs=true` | RC14 适配器拒绝发送(需要显式绑定),不向错误标签页发送 |
+
+前台窗口记录(只记录标题长度和哈希,不要保存标题原文,可能含私人信息):
+```powershell
+Add-Type @"
+using System; using System.Runtime.InteropServices; using System.Text;
+public class Fg { [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+ [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n); }
+"@
+function Fg-Id { $sb = New-Object Text.StringBuilder 256; [void][Fg]::GetWindowText([Fg]::GetForegroundWindow(), $sb, 256)
+  $b = [Text.Encoding]::UTF8.GetBytes($sb.ToString()); (New-Object Security.Cryptography.SHA256Managed).ComputeHash($b)[0..5] -join '' }
+$fgBefore = Fg-Id; <# 运行诊断与后台发送 #>; $fgAfter = Fg-Id; $fgBefore -eq $fgAfter
+```
 重复发送检查(必须):
 ```powershell
 py -3 orchestrator\file_log.py verify --log "$Root\repo\orchestrator\state\discussion.jsonl"
@@ -166,12 +180,52 @@ Select-String -Path "$Root\dist-w10\transport\extension\manifest.json" -Pattern 
 ```
 PASS:构建成功,`PACKAGE CHECK PASSED`,两个计数都是 0,扩展权限仍只有 `nativeMessaging` 与 `tabs`。
 
+### W11 真实 ChatGPT ↔ Muse 双向接力(三轮,6 发 6 收)
+前提:W3、W4、W5 已 PASS;两个测试账号标签页各一个,健康检查 ok。
+```powershell
+py -3 transport\adapter.py --skill-root . health --site chatgpt
+py -3 transport\adapter.py --skill-root . health --site muse
+py -3 orchestrator\run.py --skill-root . create --topic "RC15 W11 relay" --project-id P-W11 --mode discussion
+```
+按 `docs\START-HERE-English.md` 的工作流用 `advance` 推进 3 轮;每条发出的文本用预设格式 `RC15-ACCEPT-W11-R<轮次>-<8位hex>`,回复必须是真实模型回复(不得伪造、不得复用)。每轮前后各运行一次 `diagnose --task W5` 存证(只观察)。
+PASS(全部成立):
+- 6 次发送、6 次真实回复,每条有 Native Host 回执,作者、`message_id`、内容哈希正确,nonce 全部唯一;
+- `py -3 orchestrator\file_log.py verify --log orchestrator\state\discussion.jsonl` 输出 `"ok": true`;
+- 没有 `UNCERTAIN`,没有重复发送;
+- 诊断证据只做对照,没有驱动任何发送或完成判定;
+- 富文本输入框:`composer_kind` 记录实际值,发送成功即证明兼容;若 `rich_contenteditable` 下失败,记录失败的 `error` 码,**不要改 `content.js`**。
+FAIL:少于 6/6,或出现重复、`UNCERTAIN` 被自动重发、作者错误。恢复:`run.py pause` 后按 RC14 对账流程处理,不重发同一 nonce。
+
+### W12 长时间无人值守(默认 2 小时)
+```powershell
+py -3 experimental\windows-handoff\w_harness.py --root $Root soak --node $Node --entry $Entry --profile "$Root\profile" --hours 2 --interval 60
+```
+期间:不要操作该 Chrome;RC14 保持运行;每 30 分钟用 `run.py status` 与 `adapter.py health` 各查一次并记录(只读)。
+PASS:soak `completed` 且 `mcp_unavailable_rounds=0`;无 `flapping`/`reconnect_storm`;健康检查全程 ok;结束时没有残留的 node/chrome(同 W2 检查)。
+FAIL/恢复:`degraded_stop` 说明 MCP 连续不可用,按原因处理后重跑,不要无限重试。`--hours 0.05` 可做 3 分钟冒烟,但**冒烟不算 W12 通过**。
+
+### W13 Windows 控制台代码页(cp437 / cp1252)实测
+目的:验证 CI 里发现并修复的 `UnicodeEncodeError`(安装器、卸载器、审批页)在真实 Windows 控制台不再出现。
+```powershell
+chcp                              # 记录当前代码页(中文系统常见 936)
+foreach ($cp in 437, 1252) {
+  chcp $cp | Out-Null
+  $env:PYTHONIOENCODING = "cp$cp"
+  py -3 install.py --check-only --dest "$Root\w13-install" 2>&1 | Tee-Object "$Root\w13-install-$cp.txt"
+  py -3 approvals\local_approval_page.py set-pin --pin-file "$Root\w13-pin-$cp.json" --pin 123456 2>&1 | Tee-Object "$Root\w13-pin-$cp.txt"
+}
+Remove-Item Env:PYTHONIOENCODING; chcp 65001 | Out-Null
+Set-Location tests; py -3 -m unittest test_console_encoding -v; Set-Location ..
+```
+PASS:所有命令无 `Traceback`/`UnicodeEncodeError`;`set-pin` 输出里能看到 `123456`;`install.py --check-only` 以 0 退出(缺依赖时按提示处理);`test_console_encoding` 全部通过。把 `chcp` 实际值和两个输出文件路径写进 note。
+注意:这里不要运行不带 `--check-only` 的 `install.py`(会写注册表)。
+
 ## 3. 汇总与报告
 
 ```powershell
 py -3 experimental\windows-handoff\w_harness.py --root $Root verdict
 ```
-报告必须包含:提交 SHA、W0 环境、W1–W10 状态与 `result.json` 路径、所有 FAIL 的原因、发现但未改的问题(选择器漂移、Windows 专有失败)、残留进程检查结果、证据目录大小。
+报告必须包含:提交 SHA、W0 环境、W1–W13 状态与 `result.json` 路径、所有 FAIL 的原因、发现但未改的问题(选择器漂移、Windows 专有失败)、残留进程检查结果、证据目录大小。
 **不得**把任何 `NOT_RUN`/`BLOCKED` 写成通过。最终只允许写 `ACCEPTED`(全部 PASS)或 `NOT_ACCEPTED`。
 
 ## 4. 故障恢复速查

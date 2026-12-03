@@ -95,6 +95,23 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(w.evaluate_diagnosis("W5", report(muse=zero))[0], "FAIL")
         self.assertEqual(w.evaluate_diagnosis("W5", report(chatgpt=[]))[0], "FAIL")
 
+    def test_w12_needs_a_full_length_clean_soak(self):
+        good = {"status": "completed", "rounds": 120, "ok_rounds": 120, "mcp_unavailable_rounds": 0,
+                "relay_affected": False}
+        self.assertEqual(w.evaluate_soak(good, 120)[0], "PASS")
+        smoke = dict(good, rounds=3, ok_rounds=3)
+        self.assertEqual(w.evaluate_soak(smoke, 3)[0], "FAIL")  # a smoke run never passes
+        self.assertEqual(w.evaluate_soak(dict(good, ok_rounds=119), 120)[0], "FAIL")
+        self.assertEqual(w.evaluate_soak(dict(good, mcp_unavailable_rounds=1), 120)[0], "FAIL")
+        self.assertEqual(w.evaluate_soak({"status": "degraded_stop", "rounds": 3}, 120)[0], "FAIL")
+
+    def test_task_list_matches_the_task_book(self):
+        book = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "TASKBOOK.md"),
+                    encoding="utf-8").read()
+        for task in w.TASKS:
+            self.assertIn("### %s " % task, book, task)
+        self.assertEqual(len(w.TASKS), 13)
+
     def test_parse_counts(self):
         text = "x\nTests run: 327, failures: 0, errors: 0, skipped: 7\nSUITE: PASS"
         self.assertEqual(w.parse_unittest_counts(text), {"run": 327, "failures": 0, "errors": 0, "skipped": 7})

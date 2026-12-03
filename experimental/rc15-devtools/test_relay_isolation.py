@@ -67,6 +67,33 @@ class IsolationTests(unittest.TestCase):
                          ["https://chatgpt.com/*", "https://muse.ai/*"])
 
 
+class McpFailureDoesNotAffectRelayTests(unittest.TestCase):
+    def test_diagnostics_failure_leaves_no_state_and_relay_still_works(self):
+        import json
+        import os
+        import subprocess
+        import sys
+        import tempfile
+        env = dict(os.environ, PATH=os.devnull)  # no node, no gh, nothing but this interpreter
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = subprocess.run(
+                [sys.executable, str(HERE / "devtools_diagnose.py"), "--node", os.path.join(tmp, "nonode"),
+                 "--entry", os.path.join(tmp, "x.js"), "--extension-id", "a" * 32,
+                 "--environment", "simulated"], cwd=tmp, env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(bad.returncode, 2)
+            self.assertEqual(os.listdir(tmp), [])  # nothing written anywhere
+            root = os.path.join(tmp, "skill")
+            ok = subprocess.run([sys.executable, str(ROOT / "orchestrator" / "run.py"), "--skill-root", root,
+                                 "create", "--topic", "still works", "--project-id", "P-IND"],
+                                cwd=tmp, env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            status = subprocess.run([sys.executable, str(ROOT / "orchestrator" / "run.py"), "--skill-root", root,
+                                     "status", "--project-id", "P-IND"],
+                                    cwd=tmp, env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(status.returncode, 0, status.stderr)
+            self.assertEqual(json.loads(status.stdout)["project_id"], "P-IND")
+
+
 class SelectorDriftTests(unittest.TestCase):
     """The fixed DOM script must keep matching what content.js really uses."""
 

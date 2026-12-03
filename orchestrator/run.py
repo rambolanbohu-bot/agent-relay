@@ -912,7 +912,7 @@ def main(argv=None):
     p_prep.add_argument("--title", required=True)
     p_prep.add_argument("--task-id", required=True)
     p_prep.add_argument("--spec-file", required=True)
-    p_prep.add_argument("--trigger", default="label", choices=["label", "comment"])
+    p_prep.add_argument("--trigger", default="label", choices=["label", "comment", "manual"])
     for cmd in ("executor-status", "executor-collect", "executor-reconcile"):
         p_ro = sub.add_parser(cmd)
         p_ro.add_argument("--project-id", required=True)

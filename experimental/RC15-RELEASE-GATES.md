@@ -1,0 +1,30 @@
+# RC15 剩余发布门清单
+
+发布状态:**HOLD**。下面每一项只有在有对应证据时才能改为 PASS。证据等级:S 模拟,C 云端 Linux 无头真实 Chrome,CI GitHub Actions(真实 Windows/Linux 操作系统,无浏览器扩展),W Windows 真机,K 真实 Kiro。
+
+| 门 | 内容 | 当前状态 | 证据 / 阻塞 |
+|---|---|---|---|
+| G1 | 核心测试在 Git 仓库与干净发行目录通过(Linux + Windows) | **PASS(CI)** | 提交 `b855441`,CI 运行 `47006681275`,12/12 作业成功(我与 ChatGPT 各自核实) |
+| G1b | 本阶段新增修复与测试的 CI | **待跑** | 最终提交的 CI 结果见最终报告;不在此声称 |
+| G2 | RC14 基线在 Windows 真机复现(W1) | NOT_RUN | 需要 Windows 真机 |
+| G3 | 上游 MCP 在 Windows 真实启动、清理(W2) | NOT_RUN | 同上 |
+| G4 | 扩展 + Service Worker + Native Host 在真实 Chrome(W3、W4) | NOT_RUN | 同上 |
+| G5 | 真实页面输入框、富文本、选择器漂移(W5) | NOT_RUN | 同上 |
+| G6 | 回复生成/完成信号与回执对照(W6) | NOT_RUN | 同上 |
+| G7 | 证据脱敏人工抽查(W7) | NOT_RUN | 同上 |
+| G8 | 故障注入、多标签页、焦点隔离、多窗口(W8) | NOT_RUN | 同上 |
+| G9 | MCP 故障不影响中继(W9) | NOT_RUN(云端 S/C 已证明代码独立) | 需真实三轮 |
+| G10 | 发行包隔离(W10) | 部分:CI 已验证干净目录构建与检查;Windows 真机构建待做 | |
+| G11 | 真实 ChatGPT↔Muse 双向接力 6/6(W11) | NOT_RUN | 同 GATE-AUTONOMY/SEAMLESS 的既有未验证状态 |
+| G12 | 长时间无人值守 ≥2 小时(W12) | NOT_RUN | 云端 soak 只有秒级,不算 |
+| G13 | Windows 控制台代码页实测(W13) | NOT_RUN(CI 已在 Windows 运行器上通过 cp1252 回归测试) | 真机 cp437/cp1252 待测 |
+| G14 | Kiro Web 真实 PoC(11 项检查) | **BLOCKED** | 需要账户所有者授权、一次性私有仓库、已安装应用的订阅 |
+| G15 | 执行器接入生产使用 | **关闭** | 必须 G14 通过且证据哈希写入配置;默认禁用 |
+| G16 | harness 原件(`rc14v5_b4_harness.js`、`rc14v6_stop_harness.js`)与清单一致 | **BLOCKED** | 缺原始发行 ZIP;见 RC15-STATUS 第 1 节 |
+| G17 | 冻结 RC14 ZIP(`81f3505b…`)可复现 | 不可复现 | ZIP 不在仓库;当前构建是新候选 |
+| G18 | RC14 既有门:GATE-AUTONOMY、GATE-HITL、GATE-SEAMLESS-CONTINUITY | PENDING(继承) | 本阶段未改变 |
+| G19 | 文档版本漂移(docs/ 仍有 rc4 内容) | 未处理 | 用户指南草稿以 RC15 现状为准;正式文档需重写 |
+| G20 | 干净 Windows 安装、卸载、更新 | NOT_RUN | 继承自 RC14 的"未验证" |
+| G21 | 未签名构建、扩展非商店版 | 已知限制 | `.exe` 与 CWS 分发另有 review 分支,不在本分支范围 |
+
+最终发布建议:**HOLD**。解除条件:G2–G13、G16 取得证据,G14/G15 按需。

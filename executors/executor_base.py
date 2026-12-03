@@ -21,6 +21,7 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "..", "orchestrator"))
 import file_log  # noqa: E402  (reused RC14 ledger)
+from locking import FileLock, lock_path_for  # noqa: E402
 
 TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9._-]{1,100}$")
@@ -95,10 +96,25 @@ class TaskSpec:
 
 
 # -- ledger helpers (lifecycle) ----------------------------------------------
+def ledger_records(ledger_path, timeout=5):
+    """Read the ledger under the same lock writers use, so a reader never sees a
+    half-written line. Unreadable or corrupt ledger fails CLOSED: callers refuse
+    to act rather than guess (an unknown ledger could hide an open task)."""
+    if not os.path.exists(ledger_path):
+        return []
+    try:
+        with FileLock(lock_path_for(ledger_path), timeout=timeout):
+            return file_log.read_records(ledger_path)
+    except TimeoutError:
+        raise ExecutorError("ledger_busy") from None
+    except (ValueError, OSError):
+        raise ExecutorError("ledger_corrupt") from None
+
+
 def task_states(ledger_path):
     """message_id -> latest recorded lifecycle state."""
     states = {}
-    for rec in file_log.read_records(ledger_path):
+    for rec in ledger_records(ledger_path):
         if rec.get("kind") == "executor_state":
             states[rec["message_id"]] = rec["state"]
     return states
@@ -109,7 +125,7 @@ def open_tasks(ledger_path, repo):
     counts as open (it may exist remotely). An intent whose state record was
     never written (crash) is counted for every repo, conservatively."""
     latest = {}
-    for rec in file_log.read_records(ledger_path):
+    for rec in ledger_records(ledger_path):
         if rec.get("kind") == "executor_state":
             latest[rec["message_id"]] = (rec["state"], rec.get("repo"))
     out = [m for m, (state, r) in latest.items()
@@ -152,7 +168,7 @@ class Executor:
         raise NotImplementedError
 
     def _repo_of(self, message_id):
-        for rec in reversed(file_log.read_records(self.ledger_path)):
+        for rec in reversed(ledger_records(self.ledger_path)):
             if rec.get("kind") == "executor_state" and rec.get("message_id") == message_id:
                 return rec.get("repo")
         return None
@@ -173,17 +189,16 @@ class Executor:
         self._audit("state", message_id=message_id, state=state)
         return True
 
-    # -- shared transaction ---------------------------------------------
-    def submit(self, spec):
+    def _reserve(self, spec):
         # 1. local policy first, so a refusal never consumes an approval
         if len(open_tasks(self.ledger_path, spec.repo)) >= self.max_open_per_repo:
             self._audit("submit_refused", task_id=spec.task_id, reason="open_task_limit")
             raise ExecutorError("open_task_limit")
-        # 2. approval
+        # 2. approval (one-time; consumed only when it returns True)
         if self._authorizer is None or not self._authorizer(spec):
             self._audit("submit_refused", task_id=spec.task_id, reason="not_authorized")
             raise NotAuthorized("not_authorized")
-        # 3. send transaction
+        # 3. durable intent BEFORE any remote effect
         try:
             file_log.send_intent(self.ledger_path, spec.project_id, spec.message_id,
                                  spec.nonce, content_hash=spec.spec_sha256,
@@ -191,6 +206,19 @@ class Executor:
         except ValueError:
             self._audit("submit_refused", task_id=spec.task_id, reason="duplicate_submission")
             raise ExecutorError("duplicate_submission") from None
+
+    # -- shared transaction ---------------------------------------------
+    def submit(self, spec):
+        # One critical section for "is there room?" + approval + intent. Without
+        # it two concurrent submissions could both pass the open-task check.
+        # The lock is released before any network call.
+        os.makedirs(os.path.dirname(os.path.abspath(self.ledger_path)), exist_ok=True)
+        try:
+            with FileLock(self.ledger_path + ".submit.lock", timeout=10):
+                self._reserve(spec)
+        except TimeoutError:
+            self._audit("submit_refused", task_id=spec.task_id, reason="submit_busy")
+            raise ExecutorError("submit_busy") from None
         self._set_state(spec.message_id, "PREPARED", repo=spec.repo)
         try:
             handle = self._submit(spec)

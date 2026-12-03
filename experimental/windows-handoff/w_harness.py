@@ -5,7 +5,7 @@ It REFUSES to write a "windows_real_chrome" result anywhere except on Windows,
 so a cloud/Linux run can never be mistaken for Windows acceptance. Statuses:
 PASS, FAIL, NOT_RUN, BLOCKED (needs something the operator must supply).
 Manual steps are recorded with `record`; the overall verdict is NOT_ACCEPTED
-unless every task W1-W10 is PASS.
+unless every task W1-W13 is PASS.
 
 Stdlib only. Run from the repository root, e.g.:
     py -3 experimental\windows-handoff\w_harness.py --root %USERPROFILE%\agent-relay-acceptance env
@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.join(REPO, "tests"))
 
 from devtools_redact import find_leaks  # noqa: E402
 
-TASKS = tuple("W%d" % n for n in range(1, 11))
+TASKS = tuple("W%d" % n for n in range(1, 14))
 STATUSES = ("PASS", "FAIL", "NOT_RUN", "BLOCKED")
 PINNED_MCP = "chrome-devtools-mcp@1.15.0"
 PINNED_INTEGRITY = "sha512-aTzn91oqq4e/uHE8NJvXF21yGS4svisILdBisKJ1jx1BZEuxRbuZTokCAYe2cD7KimB3MY/PTJH4gkIPMu67Pw=="
@@ -85,7 +85,7 @@ def load_results(root, date=None):
 
 
 def verdict(results):
-    """ACCEPTED only when every W1-W10 is a PASS recorded on Windows."""
+    """ACCEPTED only when every W1-W13 is a PASS recorded on Windows."""
     rows, accepted = [], True
     for task in TASKS:
         r = results.get(task)
@@ -204,6 +204,40 @@ def cmd_diagnose(args):
     return 0 if status == "PASS" else 1
 
 
+def evaluate_soak(result, planned_rounds):
+    """Pure function: soak summary -> (status, checks)."""
+    checks = {"soak_status": result.get("status"), "rounds": result.get("rounds"),
+              "ok_rounds": result.get("ok_rounds"),
+              "mcp_unavailable_rounds": result.get("mcp_unavailable_rounds"),
+              "planned_rounds": planned_rounds}
+    ok = (result.get("status") == "completed" and result.get("rounds") == planned_rounds
+          and result.get("ok_rounds") == planned_rounds and result.get("mcp_unavailable_rounds") == 0
+          and result.get("relay_affected") is False and planned_rounds >= 120)
+    # A short smoke run can never pass W12: it must cover at least ~2 h at 60 s.
+    return ("PASS" if ok else "FAIL"), checks
+
+
+def cmd_soak(args):
+    from devtools_diagnostics import soak
+    from devtools_session import DevToolsSession, DevToolsUnavailable
+    rounds = max(1, int(args.hours * 3600 / args.interval))
+    try:
+        session = DevToolsSession(args.node, args.entry, dedicated_profile=args.profile, headless=False)
+        session.start()
+    except DevToolsUnavailable as error:
+        write_result(args.root, "W12", "FAIL", {"reason": error.reason}, "", args.simulate)
+        print(json.dumps({"W12": "FAIL", "reason": error.reason}))
+        return 1
+    try:
+        result = soak(session, args.extension_id, rounds, args.interval)
+    finally:
+        session.close()
+    status, checks = evaluate_soak(result, rounds)
+    write_result(args.root, "W12", status, checks, "smoke run" if rounds < 120 else "", args.simulate)
+    print(json.dumps({"W12": status, "checks": checks}))
+    return 0 if status == "PASS" else 1
+
+
 def cmd_record(args):
     path = write_result(args.root, args.task, args.status, {"operator_recorded": True},
                         args.note, args.simulate)
@@ -255,6 +289,14 @@ def build_parser():
     p.add_argument("--expect-host-signal", default=None,
                    choices=("native_host_not_registered", "native_host_connected", "native_host_disconnected"))
     p.set_defaults(fn=cmd_diagnose)
+    p = sub.add_parser("soak")
+    p.add_argument("--node", required=True)
+    p.add_argument("--entry", required=True)
+    p.add_argument("--profile", required=True)
+    p.add_argument("--extension-id", default="jeelmedmciafjnfdpnjgbgipplcddhka")
+    p.add_argument("--hours", type=float, default=2.0)
+    p.add_argument("--interval", type=float, default=60.0)
+    p.set_defaults(fn=cmd_soak)
     p = sub.add_parser("record")
     p.add_argument("--task", required=True, choices=TASKS)
     p.add_argument("--status", required=True, choices=STATUSES)

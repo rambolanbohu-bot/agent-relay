@@ -19,7 +19,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "..", "orchestrator"))
 import file_log  # noqa: E402
 
-from executor_base import ExecutorError, SECRET_RES, TERMINAL_STATES, task_states  # noqa: E402
+from executor_base import (ExecutorError, SECRET_RES, TERMINAL_STATES, ledger_records,  # noqa: E402
+                           task_states)
 
 SOURCES = ("manual_observation", "executor_report")
 UNITS = ("credits",)
@@ -45,7 +46,7 @@ class UsageLedger:
             "amount": amount, "unit": unit, "source": source, "note": note})
 
     def entries(self, executor=None):
-        return [r for r in file_log.read_records(self.path)
+        return [r for r in ledger_records(self.path)
                 if r.get("kind") == "executor_usage"
                 and (executor is None or r.get("executor") == executor)]
 

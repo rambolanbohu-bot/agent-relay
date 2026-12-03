@@ -35,7 +35,14 @@ class AuditLog:
         record = {"kind": "executor_audit", "event": _clean(event)}
         for key, value in fields.items():
             record[str(key)[:40]] = _clean(value)
-        file_log.append_record(self.path, record)
+        try:
+            file_log.append_record(self.path, record)
+        except Exception:
+            # Auditing is best effort for control flow: a broken audit file must
+            # not abort a submission between its intent and its outcome.
+            self.failures += 1
+
+    failures = 0
 
     def events(self):
         return [r for r in file_log.read_records(self.path) if r.get("kind") == "executor_audit"]

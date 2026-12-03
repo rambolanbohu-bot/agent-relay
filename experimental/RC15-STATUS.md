@@ -1,8 +1,30 @@
-# RC15 开发状态(Kiro 工作分支,第二阶段)
+# RC15 开发状态(Kiro 工作分支,第三阶段:集成验收与收尾)
 
 分支 `kiro/rc15-devtools-executor`,基于 `origin/dev/rc15-devtools@09a9612`。`main`、`dev/rc15-devtools`、三个 `review/*` 分支未改动。不合并、不发布、不部署。发布状态:**HOLD**。
 
 证据等级:**S** 模拟(假 MCP 传输、假 GitHub);**C** 云端 Linux 无头 Chrome for Testing 151 + 真实上游 `chrome-devtools-mcp@1.15.0`;**W** Windows 真机(本分支为 0);**K** 真实 Kiro Web(本分支为 0)。
+
+## 0. 第三阶段:功能冻结与验收记录
+
+**功能冻结**:RC15 进入集成验收与收尾,不再增加新功能,不重新设计架构。本阶段只做:独立安全复核及其发现的缺陷修复、PoC 与 Windows 交接材料、文档。DevTools MCP 诊断、RC14 浏览器传输层、通用 Executor Adapter 的边界保持独立。
+
+**CI 验收记录(GitHub Actions,提交 `b855441`)**
+- 运行 `47006681275`:`completed / success`,12 个作业全部成功:`core`(ubuntu、windows)× 批次 1–4、`experimental`(ubuntu、windows)、`clean release directory`(ubuntu、windows)。
+- 由 ChatGPT 独立核实,我也用 API 复核了状态与 12/12 成功计数。这是真实 Windows/Linux 操作系统上的测试,**不是**真实 Chrome、扩展、Native Host 或用户安装,不能顶替 W1–W13。
+- 取消的运行(未算结果):`46997905516`、`46999257663`、`47002068743`、`47006620709`。
+- 本阶段改动之后的新 CI 结果:见最终报告,**此处不预先声称**。
+
+**安全复核**:`experimental/RC15-SECURITY-REVIEW.md`(发现并修复 3 个真实缺陷:提交竞态、评论失败误记为未发送、监督线程累积;另加固账本读取与审计)。
+**Kiro PoC 操作指南**:`experimental/kiro-poc/POC-RUNBOOK.md`(BLOCKED,等待授权)。
+**Windows 任务书**:`experimental/windows-handoff/TASKBOOK.md`(W1–W13,全部 NOT_RUN)。
+**剩余发布门**:`experimental/RC15-RELEASE-GATES.md`。**用户指南草稿**:`docs/RC15-USER-GUIDE-DRAFT.md`。
+
+**历史 harness(记录,不再重复搜索同一来源)**
+| 文件 | 当前 blob 大小 | 当前 SHA-256 | 清单记录的 SHA-256 | 现有测试结果 |
+|---|---|---|---|---|
+| `tests/rc14v5_b4_harness.js` | 73568 | `92278424034e9948…83dae` | `d848d12fb31bdd0e…85d0` | 原件对 v6 `content.js`:11 项中 `b4_unique_exact_prompt_new_reply_pass` 失败,退出码 1(v5 提示词过期);派生 v6 文件 11/11 |
+| `tests/rc14v6_stop_harness.js` | 71178 | `029c233c0f5e242c…1c836` | `1d2d8097f9b4630e…a2b4` | 4/4 通过,退出码 0 |
+原始发行 ZIP 缺失,无法核实哪一个是被审计的版本;大小核算只表明二者不是同一内容(间接推算)。没有修改清单哈希,没有伪造验收记录。待解决:取得原始发行 ZIP(G16)。
 
 ## 1. 两个 harness 哈希差异(任务 A)的证据链
 
