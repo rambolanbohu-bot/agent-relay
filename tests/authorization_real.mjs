@@ -121,13 +121,26 @@ async function launch(root, { nativeHost = false, profile } = {}) {
   profile = profile || path.join(root, "profile");
   fs.mkdirSync(profile, { recursive: true });
   const skill = nativeHost ? registerNativeHost(profile, root) : null;
+  // Branded Google Chrome ignores --load-extension; the unpacked extension is installed over
+  // the (pipe-only) DevTools connection instead. The manifest key keeps the extension id.
   const browser = await puppeteer.launch({
     executablePath: process.env.RC15_REAL_CHROME, headless: true, pipe: true,
     userDataDir: profile, enableExtensions: true, defaultViewport: { width: 900, height: 700 },
-    args: ["--no-sandbox", "--disable-crash-reporter", "--load-extension=" + ext,
-           "--disable-features=DisableLoadExtensionCommandLineSwitch", "--no-first-run"],
+    args: ["--no-sandbox", "--disable-crash-reporter", "--no-first-run"],
     handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false,
   });
+  let id;
+  try {
+    const installed = await browser.installExtension(ext);
+    id = typeof installed === "string" ? installed : installed && (installed.id || installed.extensionId);
+  } catch (e) {
+    await browser.close().catch(() => {});
+    throw e;
+  }
+  if (id !== EXT_ID) {
+    await browser.close().catch(() => {});
+    throw new Error("unexpected extension id " + JSON.stringify(id));
+  }
   return { browser, profile, skill, root };
 }
 
@@ -451,4 +464,4 @@ try {
   results.error = String(e && e.stack || e).slice(0, 2000);
   results.partial = partial;
 }
-console.log(JSON.stringify({ results }));
+process.stdout.write(JSON.stringify({ results }) + "\n", () => process.exit(0));
