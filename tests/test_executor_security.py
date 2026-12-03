@@ -306,17 +306,6 @@ class ManualTriggerTests(Base):
         self.assertIn("none_a_human_triggers_kiro_in_the_github_ui", ex.scope("manual")["actions"])
         self.assertNotIn("apply_label_kiro", ex.scope("manual")["actions"])
 
-    def test_poc_task_text_passes_the_spec_rules(self):
-        text = (ROOT / "experimental" / "kiro-poc" / "hello-kiro.spec.md").read_text(encoding="utf-8")
-        self.assertEqual(TaskSpec("POC-1", "o/poc", "Add HELLO-KIRO.md", text).task_id, "POC-1")
-
-    def test_poc_evidence_requires_every_documented_check(self):
-        import policy
-        self.assertEqual(len(policy.REQUIRED_POC_CHECKS), 11)
-        runbook = (ROOT / "experimental" / "kiro-poc" / "POC-RUNBOOK.md").read_text(encoding="utf-8")
-        for name in policy.REQUIRED_POC_CHECKS:
-            self.assertIn("`%s`" % name, runbook)
-
 
 class EvidenceAuthorityTests(unittest.TestCase):
     def test_no_core_code_reads_diagnostic_evidence(self):

@@ -62,5 +62,22 @@ class PocRecordTests(unittest.TestCase):
             self.assertEqual(pr.main(["--file", draft, "finalize", "--out", out]), 1)
 
 
+class PocMaterialsTests(unittest.TestCase):
+    """The PoC task text and runbook (kept outside the release) must stay consistent with the code."""
+
+    def test_poc_task_text_passes_the_spec_rules(self):
+        from executor_base import TaskSpec
+        with open(os.path.join(HERE, "hello-kiro.spec.md"), encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertEqual(TaskSpec("POC-1", "o/poc", "Add HELLO-KIRO.md", text).task_id, "POC-1")
+
+    def test_runbook_documents_every_required_check(self):
+        self.assertEqual(len(policy.REQUIRED_POC_CHECKS), 11)
+        with open(os.path.join(HERE, "POC-RUNBOOK.md"), encoding="utf-8") as handle:
+            runbook = handle.read()
+        for name in policy.REQUIRED_POC_CHECKS:
+            self.assertIn("`%s`" % name, runbook)
+
+
 if __name__ == "__main__":
     unittest.main()
