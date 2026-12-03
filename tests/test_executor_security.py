@@ -246,6 +246,10 @@ class ResourceTests(Base):
         for w in list(mon._abandoned):
             w.join(5)
         ex._status = original
+        self.assertEqual(mon.abandoned_workers(), 0)  # the stuck call has finished: not skipped any more
+        # The success-path poll must not race a 0.05 s wall clock (a busy Windows runner can take
+        # longer to run a fake status call); same ledger, generous bound. Product default unchanged.
+        mon.poll_budget = 30
         self.assertEqual(mon.poll_once(ex, "exec-T1", handle)["poll"], "ok")
 
     def test_broken_audit_log_does_not_break_submission(self):

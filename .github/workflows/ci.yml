@@ -220,6 +220,6 @@ jobs:
       - name: positive control - candidate 2 test_console_encoding still shows the reset
         run: python experimental/repeat_tests.py --rounds 40 --parallel 3 --from-zip candidate/rc15/rc15-candidate-2-b032ad3.zip --expect-bad test_console_encoding
       - name: working tree - 30 rounds, 3 in parallel
-        run: python experimental/repeat_tests.py --rounds 30 --parallel 3 test_console_encoding test_health_read_only test_executor_supervision test_executor_security
+        run: python experimental/repeat_tests.py --rounds 30 --parallel 3 test_console_encoding test_health_read_only test_executor_supervision test_executor_security test_adapter_nonce
       - name: candidate 3 ZIP (what Codex runs) - 15 rounds, 3 in parallel
         run: python experimental/repeat_tests.py --rounds 15 --parallel 3 --from-zip candidate/rc15/rc15-candidate-3-2ae459d.zip test_console_encoding test_health_read_only test_executor_supervision

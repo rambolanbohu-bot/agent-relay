@@ -114,7 +114,11 @@ class TestAdapterNonce(unittest.TestCase):
             except Exception:
                 return
             if msg is None:
-                return  # EOF / host exited
+                # None is an idle timeout OR EOF. An idle gap is scheduling delay on a busy
+                # runner: keep serving; stop only when the host exited (same fix as D19).
+                if self.proc.poll() is not None:
+                    return
+                continue
             if not isinstance(msg, dict):
                 continue
             nonce = msg.get("nonce")
