@@ -1,0 +1,21 @@
+{
+  "platform": "win32",
+  "python": "3.11.9",
+  "test": "test_run.TestTwoModes.test_execute_allowed_with_approval_writes_file",
+  "isolated": {
+    "runs": 100,
+    "failures": 0
+  },
+  "loaded": {
+    "runs": 1258,
+    "failures": 0
+  },
+  "failure_files": [],
+  "background_module_runs_completed": {
+    "test_host_integrity": 9,
+    "test_host_replay": 25,
+    "test_consumption_race": 55,
+    "test_executor_security": 24
+  },
+  "loaded_seconds": 900
+}
