@@ -69,7 +69,9 @@ BATCHES = {
           "test_executors", "test_executor_dispatch", "test_executor_registry",
           "test_executor_supervision", "test_executor_security", "test_executor_recovery", "test_branch_protection", "test_build_dist", "test_console_encoding", "test_hang_watchdog",
           # RC15 candidate 4: authorization positive control + mutations, real Chrome (opt-in).
-          "test_authorization_controls", "test_authorization_real"],
+          "test_authorization_controls", "test_authorization_real",
+          # RC15 candidate 5: transaction replay (real host processes), live chat identity.
+          "test_host_replay", "test_live_identity"],
 }
 TEST_MODULES = [name for batch in BATCHES.values() for name in batch]
 

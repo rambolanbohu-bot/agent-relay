@@ -24,7 +24,8 @@ jobs:
   core:
     name: core (${{ matrix.os }}, batch ${{ matrix.batch }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # candidate 5: batch 4 adds the candidate-4 positive control and 8 mutations (real host processes)
+    timeout-minutes: 45
     env:
       AGENT_RELAY_TEST_LIVE: "1"
       AGENT_RELAY_TEST_HANG_SECONDS: "900"
@@ -51,7 +52,7 @@ jobs:
     # Per-batch jobs cannot see one test damaging the environment of later ones.
     name: core single process, empty-valued Git config (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       AGENT_RELAY_TEST_LIVE: "1"
       AGENT_RELAY_TEST_HANG_SECONDS: "1500"
@@ -98,7 +99,7 @@ jobs:
   dist:
     name: clean release directory (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       AGENT_RELAY_TEST_LIVE: "1"
       AGENT_RELAY_TEST_HANG_SECONDS: "1500"
@@ -124,7 +125,7 @@ jobs:
     # else. Fixture pages only, no accounts. Still NOT Windows user-machine acceptance.
     name: controlled browser, real Chrome (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -177,10 +178,11 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
           RC15_REAL_REQUIRED: "1"
         run: python -m unittest -v test_devtools_browser test_real_browser_lifecycle
-      - name: candidate 4 user authorization and chat privacy, real Chrome, synthetic pages
+      - name: candidate 4+5 user authorization, grant lifecycle, live chat identity, real Chrome, synthetic pages
         # Synthetic chatgpt.com / muse.ai pages via request interception; no network, no account.
-        # Linux also runs the real native_host.py + adapter.py end to end. Includes the candidate-3
-        # positive control (the old defects must show up in the same browser).
+        # Linux also runs the real native_host.py + adapter.py end to end (candidate 5: host killed
+        # mid-send and restarted, real service-worker stop, extension reload). Includes the candidate-3
+        # and candidate-4 positive controls (the old defects must show up in the same browser).
         working-directory: tests
         env:
           PYTHONDONTWRITEBYTECODE: "1"

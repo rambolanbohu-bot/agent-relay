@@ -469,7 +469,8 @@ MutationObserverStub.fireAll = function () {
 const sentMessages = []; // chrome.runtime.sendMessage records
 
 const windowStub = {
-  location: { hostname: "chatgpt.com", origin: "https://chatgpt.com" },
+  // candidate 5: content.js checks the live chat identity (pathname).
+  location: { hostname: "chatgpt.com", origin: "https://chatgpt.com", pathname: "/c/harness-0001" },
   HTMLTextAreaElement: { prototype: textareaProto },
   HTMLInputElement: { prototype: {} },
   MutationObserver: MutationObserverStub,
@@ -525,8 +526,16 @@ function dispatch(msg) {
   let responded = false;
   const sendResponse = (resp) => { response = resp; responded = true; };
   // candidate 4: every page command carries the grant the background added.
-  const ret = onMessageListener(Object.assign({ grant_id: "g-harness", generation: 1 }, msg),
-                                { id: "harness-ext" }, sendResponse);
+  // candidate 5: activate carries chat identity + expiry and is committed.
+  msg = Object.assign({ grant_id: "g-harness", generation: 1 }, msg);
+  if (msg.type === "activate") {
+    msg = Object.assign({ chat_key: "chatgpt:harness-0001", expires_at: Date.now() + 3600 * 1000 }, msg);
+  }
+  const ret = onMessageListener(msg, { id: "harness-ext" }, sendResponse);
+  if (msg.type === "activate" && response && response.ok) {
+    onMessageListener({ type: "commit", grant_id: msg.grant_id, generation: msg.generation },
+                      { id: "harness-ext" }, () => {});
+  }
   return {
     ret,
     respondedNow: () => responded,

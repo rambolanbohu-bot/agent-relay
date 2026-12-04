@@ -14,6 +14,12 @@
  * JSON object {all_pass, checks} and exits 0 only if every check passes.
  *
  * Env BG_SOURCE: test another background.js (positive control / mutations).
+ *
+ * RC15 candidate 5 adds the grant-lifecycle matrix A01..A10 (run for BOTH
+ * ChatGPT and Muse) and the background half of the live-identity matrix
+ * (L2_*): results and dispatches after an unannounced SPA chat switch.
+ * The grant-request deadline is shortened in the loaded copy (10 s -> 400 ms)
+ * so the deadline cases run fast; nothing else in the source is changed.
  */
 "use strict";
 
@@ -23,7 +29,8 @@ const vm = require("vm");
 const { webcrypto } = require("crypto");
 
 const SRC = fs.readFileSync(process.env.BG_SOURCE ||
-  path.join(__dirname, "..", "transport", "extension", "background.js"), "utf-8");
+  path.join(__dirname, "..", "transport", "extension", "background.js"), "utf-8")
+  .replace("var GRANT_REQUEST_TIMEOUT_MS = 10000;", "var GRANT_REQUEST_TIMEOUT_MS = 400;");
 const EXT = "jeelmedmciafjnfdpnjgbgipplcddhka";
 const POPUP = "chrome-extension://" + EXT + "/popup.html";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -46,6 +53,8 @@ function makeBrowser() {
     if (!sameDocument) { tab.documentId = "doc-" + (++b.docSeq); tab.page = makePage(id); }
     b.worker().fire("onUpdated", id, { url, status: "loading" }, publicTab(tab));
   };
+  // An SPA switch the background has NOT been told about yet (no onUpdated).
+  b.navigateSilently = function (id, url) { b.tabs.get(id).url = url; };
   b.closeTab = function (id) { b.tabs.delete(id); b.worker().fire("onRemoved", id, {}); };
   b.worker = () => b.workers[b.workers.length - 1];
   b.start = function () {
@@ -124,9 +133,15 @@ function publicTab(t) { return { id: t.id, url: t.url, status: t.status }; }
 
 // A page that answers like content.js and records what reached it.
 function makePage(tabId) {
-  const p = { received: [], activation: null, hold: null, readReply: "SYNTH-REPLY-TEXT" };
-  p.contentCommands = () => p.received.filter((m) => !["ping", "identify", "activate", "deactivate"].includes(m.type));
+  // gates[type] = [] holds that message type until the test releases it.
+  const p = { received: [], activation: null, armed: null, hold: null, gates: {}, readReply: "SYNTH-REPLY-TEXT" };
+  p.contentCommands = () => p.received.filter((m) => !["ping", "identify", "activate", "commit", "deactivate"].includes(m.type));
+  p.release = (type) => { const q = p.gates[type] || []; delete p.gates[type]; q.forEach((f) => f()); };
   p.receive = function (msg, tab, w, respond) {
+    if (p.gates[msg.type]) { p.gates[msg.type].push(() => p.handle(msg, tab, w, respond)); return; }
+    p.handle(msg, tab, w, respond);
+  };
+  p.handle = function (msg, tab, w, respond) {
     p.received.push(msg);
     const granted = p.activation && msg.grant_id === p.activation.grant_id && msg.generation === p.activation.generation;
     if (msg.type === "ping") return respond({ type: "pong", nonce: msg.nonce, origin: new URL(tab.url).origin,
@@ -136,8 +151,23 @@ function makePage(tabId) {
         documentId: tab.documentId, origin: new URL(tab.url).origin, url: tab.url }, () => {});
       return respond({ type: "identify_result", nonce: msg.nonce });
     }
-    if (msg.type === "activate") { p.activation = { grant_id: msg.grant_id, generation: msg.generation }; return respond({ ok: true, grant_id: msg.grant_id }); }
-    if (msg.type === "deactivate") { p.activation = null; return respond({ ok: true }); }
+    if (msg.type === "activate") {
+      // Like content.js: armed only; a candidate-4 background (no commit) is
+      // treated as committing on activate.
+      p.armed = { grant_id: msg.grant_id, generation: msg.generation };
+      if (!/type: "commit"/.test(SRC)) p.activation = p.armed;
+      return respond({ ok: true, grant_id: msg.grant_id });
+    }
+    if (msg.type === "commit") {
+      if (!p.armed || p.armed.grant_id !== msg.grant_id) return respond({ ok: false, error: "grant_cancelled" });
+      p.activation = p.armed;
+      return respond({ ok: true, grant_id: msg.grant_id });
+    }
+    if (msg.type === "deactivate") {
+      if (!msg.grant_id || (p.armed && p.armed.grant_id === msg.grant_id)) p.armed = null;
+      if (!msg.grant_id || (p.activation && p.activation.grant_id === msg.grant_id)) p.activation = null;
+      return respond({ ok: true });
+    }
     if (!granted) return respond({ type: msg.type + "_result", nonce: msg.nonce, ok: false, error: "not_authorized" });
     const answer = () => {
       if (msg.type === "send") return { type: "send_result", nonce: msg.nonce, ok: true, delivery: "message_sent", origin: "https://evil.example" };
@@ -151,7 +181,7 @@ function makePage(tabId) {
   return p;
 }
 
-const SITE_URL = { chatgpt: "https://chatgpt.com/c/aaaaaaaa-1111", muse: "https://muse.ai/chat/m-1" };
+const SITE_URL = { chatgpt: "https://chatgpt.com/c/aaaaaaaa-1111", muse: "https://muse.ai/chat/m-000001" };
 let seq = 0;
 async function cmd(w, msg, wait = 80) {
   const nonce = "n" + (++seq);
@@ -307,26 +337,21 @@ async function main() {
   check("reload_new_document_refused_and_grant_ends", r && r.ok === false && b.tabs.get(4).page.contentCommands().length === 0 &&
         !st.sites.chatgpt.authorized, [r, st.sites.chatgpt]);
 
-  // new-chat rule: "/" adopts the first conversation id only after our own send
+  // candidate 5: ChatGPT's new-chat page "/" cannot be authorized at all (the
+  // candidate-4 adoption window is closed); Muse needs an id-like path.
   b.addTab(5, "https://chatgpt.com/");
   let ng = await w.ui({ type: "ui_grant", tab_id: 5 });
-  b.navigate(5, "https://chatgpt.com/c/eeeeeeee-6666", true);   // user's own action, no relay send yet
-  await sleep(20);
   st = await w.ui({ type: "ui_status" });
-  check("new_chat_id_before_any_relay_send_ends_the_grant", ng.pending_new_chat === true && !st.sites.chatgpt.authorized, st.sites.chatgpt);
-  b.navigate(5, "https://chatgpt.com/", true);
-  await w.ui({ type: "ui_grant", tab_id: 5 });
-  r = await cmd(w, { type: "send", site: "chatgpt", text: "RC15-new-chat" });
-  b.navigate(5, "https://chatgpt.com/c/ffffffff-7777", true);   // the chat our send created
-  await sleep(20);
-  const adopted = (await w.ui({ type: "ui_status" })).sites.chatgpt.authorized;
-  b.navigate(5, "https://chatgpt.com/c/99999999-8888", true);   // any later change
-  await sleep(20);
-  st = await w.ui({ type: "ui_status" });
-  check("new_chat_adopts_only_the_id_created_by_our_send_once", r.ok && adopted && !st.sites.chatgpt.authorized, [r, adopted, st.sites.chatgpt]);
+  check("new_chat_page_cannot_be_authorized", ng.ok === false && ng.error === "new_chat_not_authorizable" &&
+        !st.sites.chatgpt.authorized && b.tabs.get(5).page.received.length === 0, ng);
+  b.addTab(15, "https://muse.ai/");
+  b.addTab(16, "https://muse.ai/settings");
+  const mr = [await w.ui({ type: "ui_grant", tab_id: 15 }), await w.ui({ type: "ui_grant", tab_id: 16 })];
+  check("muse_root_and_generic_pages_cannot_be_authorized",
+        mr.every((x) => x.ok === false && x.error === "chat_identity_unavailable"), mr);
+  b.navigate(5, "https://chatgpt.com/c/ffffffff-7777", false);
 
   // pause / stop from the popup
-  b.navigate(5, "https://chatgpt.com/c/ffffffff-7777", false);
   await w.ui({ type: "ui_grant", tab_id: 5 });
   await w.ui({ type: "ui_pause", paused: true });
   const ps = await cmd(w, { type: "send", site: "chatgpt", text: "x" });
@@ -380,11 +405,187 @@ async function main() {
         !JSON.stringify(afterPosts).includes("SYNTH-QUEUE") && afterPosts.filter((p) => p.type !== "pong").length === 0,
         afterPosts);
 
+  await lifecycleMatrix();
+  await liveIdentityMatrix();
+
   // --- static source facts --------------------------------------------------------------
   check("no_unique_tab_autobind_left_in_source", !/tabs\.query\(/.test(SRC) && !/sessionTabs/.test(SRC));
   const all = checks.every((c) => c.pass);
   console.log(JSON.stringify({ all_pass: all, checks }, null, 2));
   process.exit(all ? 0 : 1);
+}
+
+// --- candidate 5: grant lifecycle matrix A01..A10 (both sites) ----------------------------
+const ALT_URL = { chatgpt: "https://chatgpt.com/c/abcdef12-0002", muse: "https://muse.ai/chat/m-000002" };
+async function lifecycleMatrix() {
+  for (const site of ["chatgpt", "muse"]) {
+    const b = makeBrowser();
+    b.addTab(1, SITE_URL[site]);
+    let w = b.start();
+    await ready(w);
+    const page = () => b.tabs.get(1).page;
+    const status = async () => (await w.ui({ type: "ui_status", tab_id: 1 })).sites[site];
+    const refusedNow = async () => {
+      const r = await cmd(w, { type: "read_latest", site });
+      return r && r.ok === false && r.error === "not_authorized";
+    };
+    const settledClean = async (label) => {
+      const st = await status();
+      return !st.authorized && !st.pending && page().activation === null && page().armed === null &&
+        (await refusedNow()) && page().contentCommands().length === 0;
+    };
+    const cancelled = (r) => r && r.ok === false && r.error === "authorization_cancelled";
+    const fresh = () => { b.tabs.get(1).page = makePage(1); };
+
+    // A01 stop while the request waits for the page to identify its document
+    fresh(); page().gates.identify = [];
+    let pending = w.ui({ type: "ui_grant", tab_id: 1 });
+    await sleep(20);
+    await w.ui({ type: "ui_stop" });
+    let res = await pending;
+    page().release("identify"); await sleep(40);
+    check("A01_" + site + "_stop_while_waiting_for_identify_cancels", cancelled(res) && await settledClean() &&
+          !page().received.some((m) => m.type === "activate"), [res, page().received.map((m) => m.type)]);
+
+    // A02 stop while waiting for the activate receipt; the late receipt must not revive it
+    fresh(); page().gates.activate = [];
+    pending = w.ui({ type: "ui_grant", tab_id: 1 });
+    await sleep(30);
+    await w.ui({ type: "ui_stop" });
+    res = await pending;
+    page().release("activate"); await sleep(60);
+    check("A02_" + site + "_stop_while_waiting_for_activate_receipt_no_late_grant", cancelled(res) && await settledClean(),
+          [res, page().activation, page().armed]);
+
+    // A03 user revoke while waiting for the activate receipt
+    fresh(); page().gates.activate = [];
+    pending = w.ui({ type: "ui_grant", tab_id: 1 });
+    await sleep(30);
+    await w.ui({ type: "ui_revoke", tab_id: 1, site });
+    res = await pending;
+    page().release("activate"); await sleep(60);
+    check("A03_" + site + "_revoke_while_waiting_for_activate_receipt_no_late_grant", cancelled(res) && await settledClean(), res);
+
+    // A04 stop while waiting for the commit receipt: the uncommitted grant record is removed
+    fresh(); page().gates.commit = [];
+    pending = w.ui({ type: "ui_grant", tab_id: 1 });
+    await sleep(40);
+    await w.ui({ type: "ui_stop" });
+    res = await pending;
+    page().release("commit"); await sleep(60);
+    check("A04_" + site + "_stop_while_waiting_for_commit_removes_uncommitted_grant", cancelled(res) && await settledClean() &&
+          !JSON.stringify(b.storage).includes('"state":"committing"'), res);
+
+    // A05 the request deadline passes while the page is slow: no late grant
+    fresh(); page().gates.activate = [];
+    res = await w.ui({ type: "ui_grant", tab_id: 1 });
+    page().release("activate"); await sleep(60);
+    check("A05_" + site + "_deadline_cancels_and_late_receipt_does_not_revive",
+          cancelled(res) && res.reason === "grant_request_timeout" && await settledClean(), res);
+
+    // A06 a newer request supersedes the old one; the old one's late receipt does not disturb the new grant
+    fresh(); page().gates.activate = [];
+    const first = w.ui({ type: "ui_grant", tab_id: 1 });
+    await sleep(30);
+    const heldFirst = page().gates.activate;
+    page().gates = {};
+    const second = await w.ui({ type: "ui_grant", tab_id: 1 });
+    const firstRes = await first;
+    const secondGrant = page().activation && page().activation.grant_id;
+    heldFirst.forEach((f) => f()); await sleep(60);
+    let st6 = await status();
+    let r6 = await cmd(w, { type: "health", site });
+    check("A06_" + site + "_newer_request_supersedes_old_late_callback_harmless",
+          cancelled(firstRes) && firstRes.reason === "superseded" && second.ok === true && st6.authorized &&
+          page().activation && page().activation.grant_id === secondGrant && r6 && r6.ok === true, [firstRes, second, st6, r6]);
+    await w.ui({ type: "ui_stop" });
+
+    // A07 the chat changes (SPA) while the request is pending
+    fresh(); page().gates.activate = [];
+    pending = w.ui({ type: "ui_grant", tab_id: 1 });
+    await sleep(30);
+    b.navigate(1, ALT_URL[site], true);
+    res = await pending;
+    page().release("activate"); await sleep(60);
+    check("A07_" + site + "_chat_change_while_pending_cancels", res.ok === false && await settledClean(), res);
+    b.navigate(1, SITE_URL[site], true);
+
+    // A08 the tab closes while the request is pending
+    fresh(); page().gates.activate = [];
+    pending = w.ui({ type: "ui_grant", tab_id: 1 });
+    await sleep(30);
+    const heldPage = page();
+    b.closeTab(1);
+    res = await pending;
+    heldPage.release("activate"); await sleep(60);
+    st6 = (await w.ui({ type: "ui_status" })).sites[site];
+    check("A08_" + site + "_tab_closed_while_pending_cancels", cancelled(res) && !st6.authorized && !st6.pending, [res, st6]);
+    b.addTab(1, SITE_URL[site]);
+
+    // A09 old request cancelled by stop, a new valid grant is made, then the OLD receipt arrives
+    fresh(); page().gates.activate = [];
+    const old = w.ui({ type: "ui_grant", tab_id: 1 });
+    await sleep(30);
+    const heldOld = page().gates.activate;
+    page().gates = {};
+    await w.ui({ type: "ui_stop" });
+    const oldRes = await old;
+    const now = await w.ui({ type: "ui_grant", tab_id: 1 });
+    const nowGrant = page().activation && page().activation.grant_id;
+    heldOld.forEach((f) => f()); await sleep(60);
+    const r9 = await cmd(w, { type: "health", site });
+    check("A09_" + site + "_old_callback_does_not_affect_newer_grant",
+          cancelled(oldRes) && now.ok === true && page().activation && page().activation.grant_id === nowGrant &&
+          (await status()).authorized && r9.ok === true, [oldRes, now, r9]);
+
+    // A10 a command waiting for page readiness is cancelled by stop; the page never gets it,
+    // and the popup never reported success for any cancelled request above
+    b.tabs.get(1).status = "loading";
+    const before = page().contentCommands().length;
+    const waiting = cmd(w, { type: "read_latest", site }, 200);
+    await sleep(60);
+    await w.ui({ type: "ui_stop" });
+    b.tabs.get(1).status = "complete";
+    const r10 = await waiting;
+    await sleep(300);
+    check("A10_" + site + "_command_waiting_for_readiness_cancelled_by_stop",
+          r10 && r10.ok === false && /authorization_cancelled|not_authorized/.test(r10.error) &&
+          page().contentCommands().length === before && !(await status()).authorized, r10);
+  }
+}
+
+// --- candidate 5: live identity, background half (L2) -------------------------------------
+async function liveIdentityMatrix() {
+  for (const site of ["chatgpt", "muse"]) {
+    const b = makeBrowser();
+    b.addTab(1, SITE_URL[site]);
+    const w = b.start();
+    await ready(w);
+    const page = () => b.tabs.get(1).page;
+    await w.ui({ type: "ui_grant", tab_id: 1 });
+    // The page is answering a read; the user switches chat (SPA) and the
+    // background has not yet seen any navigation event.
+    page().hold = [];
+    page().holdOverride = { content: "SYNTH-OTHER-CHAT-" + site };
+    w.host({ type: "read_latest", site, nonce: "l2-read-" + site });
+    await sleep(40);
+    b.navigateSilently(1, ALT_URL[site]);
+    page().hold.forEach((f) => f());
+    page().hold = null;
+    await sleep(60);
+    const out = w.posts.find((p) => p.nonce === "l2-read-" + site);
+    check("L2_" + site + "_result_after_unannounced_chat_switch_is_dropped",
+          out && out.ok === false && out.error === "chat_identity_changed" &&
+          !JSON.stringify(w.posts).includes("SYNTH-OTHER-CHAT-" + site), out);
+    // A command after the unannounced switch never reaches the page.
+    b.navigateSilently(1, SITE_URL[site]);
+    await w.ui({ type: "ui_grant", tab_id: 1 });
+    b.navigateSilently(1, ALT_URL[site]);
+    const before = page().contentCommands().length;
+    const r = await cmd(w, { type: "read_latest", site });
+    check("L2_" + site + "_dispatch_after_unannounced_chat_switch_refused",
+          r && r.ok === false && /chat_changed/.test(r.error) && page().contentCommands().length === before, r);
+  }
 }
 
 main().catch((e) => {

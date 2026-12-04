@@ -1,4 +1,4 @@
-# Agent Relay 使用指南(普通用户,RC15 Candidate 4)
+# Agent Relay 使用指南(普通用户,RC15 Candidate 5)
 
 Agent Relay 让 Muse 和 ChatGPT 在**你自己的 Chrome** 里互相传递消息。你照常使用浏览器、照常登录;只有你明确授权的那两个聊天会被 Agent Relay 读取或发送。
 
@@ -13,7 +13,7 @@ Agent Relay 让 Muse 和 ChatGPT 在**你自己的 Chrome** 里互相传递消�
    ```
    和发布说明里的值不一致就停止。
 2. 解压,双击 `install.bat`,按提示完成。默认安装在 `%USERPROFILE%\agent-relay-skill`。安装器会显示一次性审批 PIN,请自己保存,不要发给任何 AI。
-3. 在 Chrome 打开 `chrome://extensions`,打开"开发者模式",点"加载已解压的扩展程序",选择安装目录里的 `transport\extension` 文件夹。确认 **Agent Relay Browser Adapter 1.0.4** 已启用。
+3. 在 Chrome 打开 `chrome://extensions`,打开"开发者模式",点"加载已解压的扩展程序",选择安装目录里的 `transport\extension` 文件夹。确认 **Agent Relay Browser Adapter 1.0.5** 已启用。
 4. 把扩展图标固定到工具栏(拼图图标 → 图钉),方便下一步使用。
 
 ## 2. 自己登录
@@ -22,9 +22,9 @@ Agent Relay 让 Muse 和 ChatGPT 在**你自己的 Chrome** 里互相传递消�
 
 ## 3. 指定参加协作的聊天并授权
 
-1. 在 ChatGPT 打开**要参加协作的那个聊天**(最好是一个已有的聊天,地址里有聊天编号)。
+1. 在 ChatGPT 打开**要参加协作的那个聊天**。必须是已有的聊天,地址里有聊天编号(`chatgpt.com/c/...`)。全新的聊天页(`chatgpt.com/`)不能授权:请先自己在里面发第一条消息,等地址栏出现聊天编号后再授权。Muse 也要打开具体的聊天,首页不能授权。
 2. 点击工具栏上的 Agent Relay 图标,弹窗里会显示"当前标签页:ChatGPT 聊天,可授权"。
-3. 点"**授权当前聊天**"。弹窗显示"已授权。授权不会自动发送任何消息。"
+3. 点"**授权当前聊天**"。弹窗先显示"正在授权…",然后显示"已授权。授权不会自动发送任何消息。"如果这期间你按了"停止"或"撤销",或者切换了聊天,弹窗会显示"授权已取消",不会授权任何聊天;重新授权即可。
 4. 在 Muse 打开要参加协作的聊天,同样点图标 → "授权当前聊天"。
 
 弹窗里能看到 ChatGPT、Muse 各自是否已授权,以及协作状态。其他的 ChatGPT 或 Muse 聊天、其他网站,Agent Relay 都不会读取。
@@ -52,7 +52,7 @@ py -3 "$root\orchestrator\run.py" --skill-root "$root" create --topic "讨论主
 
 协调器自己的暂停仍可用:`run.py pause --project-id <项目ID>`。
 
-下面这些情况授权会自动结束,需要你重新授权:切换到别的聊天、关闭标签页、刷新页面、离开 ChatGPT/Muse 网站、重启浏览器、重新加载扩展、超过 12 小时。授权结束后 Agent Relay 不会自己换到别的聊天。
+下面这些情况授权会自动结束,需要你重新授权:切换到别的聊天(包括在同一个标签页里切换)、关闭标签页、刷新页面、离开 ChatGPT/Muse 网站、重启浏览器、重新加载扩展、超过 12 小时。授权结束后 Agent Relay 不会自己换到别的聊天。
 
 ## 6. 遇到真人验证(例如 Cloudflare)
 
@@ -60,7 +60,7 @@ py -3 "$root\orchestrator\run.py" --skill-root "$root" create --topic "讨论主
 
 ## 7. 出现 UNCERTAIN 怎么办
 
-"UNCERTAIN"表示无法确认一条消息是否真的发出去了(例如你在发送的一瞬间撤销了授权)。Agent Relay 会停下,**绝不自动重发**。请看一下聊天里是否已经有这条消息,再按协调器提示对账:`run.py reconcile --project-id <项目ID>`。
+"UNCERTAIN"表示无法确认一条消息是否真的发出去了(例如你在发送的一瞬间撤销了授权或切换了聊天,或者发送时本机组件重启了)。Agent Relay 会停下,**绝不自动重发**。请看一下聊天里是否已经有这条消息,再按协调器提示对账:`run.py reconcile --project-id <项目ID>`。
 
 ## 8. 退出、卸载、回退
 

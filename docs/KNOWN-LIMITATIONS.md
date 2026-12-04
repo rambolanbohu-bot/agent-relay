@@ -99,3 +99,13 @@ Hotfix7 修了：命令与参数分开存（`PY=py` + `PYARGS=-3`，兜底 `PY=p
 - On Muse (not ChatGPT), a message the user types into the authorized chat during a collaboration can make the next relayed reply ambiguous; do not type into authorized chats while a collaboration runs.
 - Static content scripts stay injected but dormant. Injecting only after authorization (`chrome.scripting`) would need the `scripting` permission and was not adopted without review.
 - Service-worker restart and extension reload are tested in simulation; the real-Chrome test covers browser restart, tabs, documents, SPA chat switches, revocation races and the Native Host boundary with synthetic pages.
+
+## RC15 Candidate 5: authorization lifecycle, live chat identity, transaction replay (extension 1.0.5)
+
+- A grant is a request with a 10 s deadline; stop, revoke, a newer request, a tab or chat change cancel it, and a late page answer can never turn it into a grant (`docs/AUTHORIZATION-MODEL.md` 3.1). The popup reports "Authorization cancelled" instead of success.
+- ChatGPT's new-chat page (`/`) can no longer be authorized; send the first message yourself and authorize once the address shows the chat id.
+- Muse needs an id-like last path segment (letters/digits/`-`/`_`, 6+ characters, at least one digit). This is a heuristic: whether Muse can show a different chat under the same path has not been verified on the real site (UAT-06). If it can, Muse must stay disabled.
+- A send in flight when the native host restarts ends UNCERTAIN (its late result reaches a new host process and is refused); it is never resent automatically.
+- Commands older than 30 s are refused by the host (`command_expired`); a large clock jump can therefore refuse commands (safe direction).
+- Real Chrome: service-worker stop and native-host kill/restart are covered with synthetic pages; extension reload could not be verified in real Chrome (the pipe-installed test extension does not come back after `chrome.runtime.reload()`), only in simulation. Everything still needs the real-site UAT (UAT-00 to UAT-09) by the user and Codex.
+

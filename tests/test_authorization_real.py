@@ -11,6 +11,14 @@ Positive control: candidate 3's background.js and content.js, in the same
 real browser, must show the original defects (unauthorized page text sent
 to the host; unauthorized sends typed into a chat).
 
+RC15 candidate 5: c5_lifecycle (delayed grant receipts with stop meanwhile;
+SPA chat switch racing an in-flight read with the background's navigation
+listener disabled in the test copy; both sites) and, on Linux, c5_host (the
+real native host is killed mid-send and restarted by the extension, a real
+service-worker stop, extension reload). Positive control 2: candidate 4's
+background.js and content.js in the same scenario must show the late grant
+and the relayed read after a chat switch.
+
 Skipped unless RC15_REAL_ENTRY (pinned chrome-devtools-mcp entry; its bundled
 Puppeteer is used) and RC15_REAL_CHROME are set. Set RC15_REAL_REQUIRED=1 to
 turn a missing configuration into a failure (CI). NOT a user acceptance.
@@ -29,6 +37,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PKG = os.path.dirname(HERE)
 NEEDED = ("RC15_REAL_ENTRY", "RC15_REAL_CHROME")
 C3_ZIP = os.path.join(PKG, "candidate", "rc15", "rc15-candidate-3-2ae459d.zip")
+C4_ZIP = os.path.join(PKG, "candidate", "rc15", "rc15-candidate-4-88ae202.zip")
 CONFIGURED = all(os.environ.get(k) for k in NEEDED) and shutil.which("node")
 if os.environ.get("RC15_REAL_REQUIRED") and not CONFIGURED:
     raise RuntimeError("RC15_REAL_REQUIRED is set but RC15_REAL_ENTRY / RC15_REAL_CHROME / node are missing")
@@ -144,6 +153,90 @@ class RealAuthorization(unittest.TestCase):
         self.assertEqual(n["sends"]["a"]["sends"], ["RC15-SYNTH-NH-SEND-1"])
         self.assertEqual(n["sends"]["b"]["sends"], [])
         self.assertTrue(json.loads(n["verify"])["ok"])
+
+
+    # --- candidate 5 ---------------------------------------------------------------
+    def test_c5_delayed_grant_receipts_never_become_grants(self):
+        c = self.r["c5_lifecycle"]
+        for key in ("chatgpt_delayresp", "muse_delayresp", "chatgpt_delaymsg"):
+            x = c[key]
+            self.assertEqual(x["grant"].get("error"), "authorization_cancelled", key)   # the popup is told; no success
+            self.assertFalse(x["status"]["authorized"] or x["status"]["pending"], key)
+            self.assertFalse(x["diag"]["active"] or x["diag"]["armed"], (key, x["diag"]))
+            self.assertEqual(x["read"]["error"], "not_authorized", key)
+            self.assertEqual(x["sends"]["sends"], [], key)
+            self.assertEqual(x["diag"]["counts"]["reply_reads"] + x["diag"]["counts"]["hashes"], 0, key)
+        late = c["chatgpt_delaymsg"]["diag"]["counts"]
+        self.assertEqual(late["activations"], 0)
+        self.assertGreaterEqual(late["dead_grant_refused"], 1)   # the late activate was refused
+
+    def test_c5_spa_switch_racing_a_read_relays_nothing(self):
+        for site in ("chatgpt", "muse"):
+            x = self.r["c5_lifecycle"]["spa_" + site]
+            self.assertTrue(x["grant"]["ok"] and x["send"]["ok"] and x["send2"]["ok"], site)
+            self.assertTrue(x["control_found"] and x["control_has_reply"], site)   # control: same chat works
+            self.assertEqual(len(x["race"]), 1, site)
+            race = x["race"][0]
+            self.assertEqual((race["ok"], race["found"]), (False, False), site)
+            self.assertNotIn("content", race)
+            self.assertIn(race["error"], ("chat_identity_changed", "authorization_revoked"), site)
+            self.assertFalse(x["leaked"], site)
+            self.assertFalse(x["after"]["active"], site)
+            self.assertGreaterEqual(x["after"]["counts"]["identity_mismatch"], 1, site)
+            self.assertEqual(x["after"]["counts"]["runtime_messages"], x["before"]["counts"]["runtime_messages"], site)
+            self.assertEqual(x["late"]["error"], "not_authorized", site)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "native host scenario registers a POSIX host script")
+    def test_c5_real_host_restart_worker_stop_and_reload(self):
+        h = self.r["c5_host"]
+        self.assertTrue(h["grant"]["ok"] and h["send1"]["ok"])
+        self.assertEqual(h["read1"]["content"], "SYNTH-REPLY to RC15-C5-NH-SEND-1")
+        # host killed while send 2 waited for its confirmation
+        self.assertIs(h["killed"], True)
+        self.assertNotEqual(h["pid1"], h["pid2"])
+        self.assertEqual((h["send2"]["ok"], h["send2"].get("delivery")), (False, "uncertain"))
+        self.assertEqual(h["sends_after_restart"]["sends"].count("RC15-C5-NH-SEND-2"), 1)
+        self.assertEqual(h["sends_final"]["sends"].count("RC15-C5-NH-SEND-2"), 1)   # never resent
+        self.assertIn("no_forwarded_command", h["disk"]["drops"])   # the late result reached a NEW host: refused
+        self.assertEqual(h["read2"]["error"], "reply_not_linked_to_transaction")
+        self.assertEqual(h["disk"]["duplicate_accepted"], [])
+        self.assertEqual(h["disk"]["journal_sends"], h["disk"]["journal_unique"])
+        self.assertLessEqual(h["disk"]["reply2_bodies"], 1)
+        # real worker stop: the host is restarted, the verified grant is restored
+        self.assertEqual(h["worker_stop"], "stopAllWorkers")
+        self.assertNotEqual(h["pid3"], h["pid2"])
+        self.assertTrue(h["status_after_worker_restart"]["authorized"])
+        self.assertTrue(h["send3"]["ok"])
+        # extension reload: nothing is sent afterwards (see KNOWN-LIMITATIONS: the
+        # reloaded test extension does not come back under Puppeteer)
+        self.assertFalse(h["send4"]["ok"])
+        self.assertNotIn("RC15-C5-NH-SEND-4", h["sends_final"]["sends"])
+
+
+@unittest.skipUnless(CONFIGURED and os.path.isfile(C4_ZIP), "real Chrome or candidate 4 ZIP not available")
+class RealPositiveControlCandidate4(unittest.TestCase):
+    """Candidate 4 in the same real-Chrome scenario must show the P0-A / P0-B defects."""
+
+    def test_candidate_4_late_grant_and_read_after_switch(self):
+        tmp = tempfile.mkdtemp(prefix="rc15-c4-real-")
+        try:
+            with zipfile.ZipFile(C4_ZIP) as zf:
+                for name in ("background.js", "content.js"):
+                    with open(os.path.join(tmp, name), "wb") as handle:
+                        handle.write(zf.read("transport/extension/" + name))
+            r = run_real(BG_SOURCE=os.path.join(tmp, "background.js"),
+                         CONTENT_SOURCE=os.path.join(tmp, "content.js"), AUTH_ONLY="c5_lifecycle")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        c = r.get("c5_lifecycle") or r["partial"]["c5_lifecycle"]
+        late = c["chatgpt_delayresp"]
+        # P0-A: after the user pressed stop, the late activate answer still armed the page.
+        self.assertTrue(late["diag"]["active"] or late["status"]["authorized"], late)
+        # P0-B: a read racing an SPA chat switch was relayed (candidate 4 had no live identity check).
+        races = [c["spa_" + s]["race"] for s in ("chatgpt", "muse") if ("spa_" + s) in c]
+        self.assertTrue(any(x and (x[0].get("found") or "content" in x[0]) for x in races) or
+                        any(c["spa_" + s]["after"]["active"] for s in ("chatgpt", "muse") if ("spa_" + s) in c),
+                        races)
 
 
 @unittest.skipUnless(CONFIGURED and os.path.isfile(C3_ZIP), "real Chrome or candidate 3 ZIP not available")

@@ -193,6 +193,14 @@ CANDIDATE_4_ADDED_FILES = (
     "docs/USER-GUIDE-en.md",
 )
 REQUIRED_FILES = REQUIRED_FILES + CANDIDATE_4_ADDED_FILES
+# Candidate 4 was built with exactly this list.
+REQUIRED_FILES_CANDIDATE_4 = REQUIRED_FILES
+# RC15 candidate 5: grant lifecycle, live chat identity, transaction replay.
+CANDIDATE_5_ADDED_FILES = (
+    "tests/test_host_replay.py",                # C01..C15: real host processes, crash/restart
+    "tests/test_live_identity.py",              # B00..B12, AP1..AP4 for ChatGPT and Muse
+)
+REQUIRED_FILES = REQUIRED_FILES + CANDIDATE_5_ADDED_FILES
 
 # Manifest exclusion list (also recorded inside MANIFEST.json).
 MANIFEST_EXCLUDED_NOTE = (

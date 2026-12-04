@@ -100,6 +100,10 @@ class TestNativeHost(unittest.TestCase):
         self.tmp.cleanup()
 
     def _append_inbox(self, cmd):
+        # Candidate 5: page commands carry the adapter's issued_at (the host
+        # refuses stale commands; see tests/test_host_replay.py).
+        cmd = dict(cmd)
+        cmd.setdefault("issued_at", time.time())
         with open(self.inbox, "a", encoding="utf-8") as f:
             f.write(json.dumps(cmd, ensure_ascii=False) + "\n")
 

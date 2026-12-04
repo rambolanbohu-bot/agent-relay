@@ -946,7 +946,7 @@ class Candidate3IntegrityTests(_CandidateIntegrity, unittest.TestCase):
 class Candidate4IntegrityTests(_CandidateIntegrity, unittest.TestCase):
     CAND, FILE_LIST, DIFF = "4", "FILE-LIST-4.txt", "DIFF-3-TO-4.txt"
     SUPERSEDES_SHA = "3784b11b84f05dc7443caf371ed3c754357ad05c4ab1947bff5064eca511b915"
-    VERSION, REQUIRED = "1.0.4", "REQUIRED_FILES"
+    VERSION, REQUIRED = "1.0.4", "REQUIRED_FILES_CANDIDATE_4"
 
     def test_package_unchanged_since_the_build_commit(self):
         import build_dist

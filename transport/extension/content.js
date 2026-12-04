@@ -1,5 +1,13 @@
 /**
- * Agent Relay Browser Adapter — content script (RC15 candidate 4, extension 1.0.4).
+ * Agent Relay Browser Adapter — content script (RC15 candidate 5, extension 1.0.5).
+ *
+ * RC15 CANDIDATE 5 (P0-A, P0-B): "activate" only ARMS the document; it starts
+ * reading nothing until "commit" arrives (and disarms itself without one).
+ * A grant id the background ended is remembered as dead, so a late
+ * "activate" cannot revive it. stillActive() also checks, at every step, that
+ * the page's LIVE location still shows the authorized chat (same rules as the
+ * background) and that the grant has not expired; on a mismatch the
+ * activation ends at once, before anything is read, hashed or sent.
  *
  * RC15 CANDIDATE 4 (P0-B): DORMANT UNTIL THE USER AUTHORIZES THIS CHAT.
  * This script is injected into every chatgpt.com / muse.ai page, but on its
@@ -217,13 +225,52 @@
   var abortConfirmation = null;
   // Counters for tests (isolated world: the page cannot see them).
   var diag = { activations: 0, observers_started: 0, reply_reads: 0, hashes: 0,
-               runtime_messages: 0, refused: 0 };
+               runtime_messages: 0, refused: 0, commits: 0, identity_mismatch: 0,
+               dead_grant_refused: 0 };
+  // Candidate 5 (P0-A): grant ids the background ended. A late "activate" or
+  // "commit" for one of them is refused, so a cancelled grant cannot revive.
+  var deadGrants = {};
+  // An armed (activated, not yet committed) page disarms itself after this.
+  var COMMIT_TIMEOUT_MS = 5000;
+
+  // Candidate 5 (P0-B, layer 1): the chat this document shows NOW, from the
+  // live location, with the same rules as background.js chatIdentity(). A
+  // single-page app can switch chats (history.pushState) before the
+  // background hears about it; every content-touching step re-checks this.
+  function liveChatKey() {
+    var origin, path;
+    try { origin = window.location.origin; path = window.location.pathname || ""; } catch (e) { return null; }
+    if (origin === "https://chatgpt.com") {
+      var m = path.match(/^\/(?:g\/[A-Za-z0-9_-]+\/)?c\/([A-Za-z0-9-]{8,})\/?$/);
+      return m ? "chatgpt:" + m[1] : null;
+    }
+    if (origin === "https://muse.ai") {
+      var p = path.replace(/\/+$/, "");
+      var segs = p.split("/").filter(function (x) { return x; });
+      if (!segs.length) return null;
+      var last = segs[segs.length - 1];
+      if (!/^[A-Za-z0-9_-]{6,}$/.test(last) || !/[0-9]/.test(last)) return null;
+      return "muse:" + p;
+    }
+    return null;
+  }
+  // True only for the SAME, committed activation, while this document still
+  // shows the authorized chat and the grant has not expired. A mismatch ends
+  // the activation at once (fail closed).
   function stillActive(a) {
-    return a !== null && a !== undefined && activation === a;
+    if (a === null || a === undefined || activation !== a || !a.committed) return false;
+    if (Date.now() > a.expires_at || liveChatKey() !== a.chat_key) {
+      diag.identity_mismatch++;
+      deactivate();
+      return false;
+    }
+    return true;
   }
   function grantOf(msg) {
     return activation && msg && msg.grant_id === activation.grant_id &&
-      msg.generation === activation.generation ? activation : null;
+      msg.generation === activation.generation && !deadGrants[msg.grant_id] &&
+      (typeof msg.chat_key === "undefined" || msg.chat_key === activation.chat_key) &&
+      stillActive(activation) ? activation : null;
   }
   function runtimeAlive() {
     try { return !!(chrome.runtime && chrome.runtime.id); } catch (e) { return false; }
@@ -234,6 +281,7 @@
     try { chrome.runtime.sendMessage(obj); } catch (e) { deactivate(); }
   }
   function deactivate() {
+    if (activation && activation.commitTimer) clearTimeout(activation.commitTimer);
     activation = null;
     tx = null;
     stopCompletionWatch();
@@ -1596,13 +1644,14 @@
   // samples (every ~500ms plus a final sample at timeout) into
   // the timeline passed in, and resolves {button, timeline}.
   // A hidden tab gets the longer HIDDEN_BUTTON_TIMEOUT_MS bound.
-  function waitForSendButton(comp, text, timeline, t0) {
+  function waitForSendButton(comp, text, timeline, t0, a) {
     return new Promise(function (resolve) {
       var timeout = visibilityState() === "hidden"
         ? HIDDEN_BUTTON_TIMEOUT_MS : SEND_BUTTON_TIMEOUT_MS;
       var deadline = Date.now() + timeout;
       var lastSampleAt = Date.now();
       (function poll() {
+        if (a && !stillActive(a)) { resolve({ button: null, revoked: true, timeline: timeline }); return; }
         var btn = sendButton();
         if (btn && composerHasText(comp, text) && !btn.disabled) {
           timeline.push(buttonSample(comp, text, "button_found", t0));
@@ -1653,6 +1702,7 @@
     // visible-tab one and distinguish the four button states.
     var timeline = [];
     var t0 = Date.now();
+    if (!stillActive(a)) return fail("authorization_revoked");
     var comp = composer();
     if (!comp) {
       return fail("composer_or_send_button_missing");
@@ -1716,7 +1766,8 @@
       if (!richTextPending) return fail("composer_input_not_accepted");
     }
     timeline.push(buttonSample(comp, text, "after_input", t0));
-    return waitForSendButton(comp, text, timeline, t0).then(function (res) {
+    return waitForSendButton(comp, text, timeline, t0, a).then(function (res) {
+      if (res.revoked) return fail("authorization_revoked");
       var send = res.button;
       if (!send) {
         // No ENABLED button ever appeared after the input, and we
@@ -1840,7 +1891,7 @@
       // check this document still holds ITS activation.
       sendResponse({ type: "pong", origin: window.location.origin,
                      nonce: msg.nonce || null, document_ready_state: document.readyState,
-                     active_grant: activation ? activation.grant_id : null });
+                     active_grant: activation && stillActive(activation) ? activation.grant_id : null });
       return true;
     }
     if (msg.type === "identify") {
@@ -1852,17 +1903,56 @@
       return true;
     }
     if (msg.type === "activate") {
-      if (typeof msg.grant_id !== "string" || typeof msg.generation !== "number") {
+      // Candidate 5: "activate" only ARMS this document. Nothing is read or
+      // observed until the background re-verified the tab and sent "commit".
+      if (typeof msg.grant_id !== "string" || typeof msg.generation !== "number" ||
+          typeof msg.chat_key !== "string" || typeof msg.expires_at !== "number") {
         sendResponse({ type: "activate_result", ok: false, error: "bad_grant" });
         return true;
       }
+      if (deadGrants[msg.grant_id]) {
+        diag.dead_grant_refused++;
+        sendResponse({ type: "activate_result", ok: false, error: "grant_cancelled" });
+        return true;
+      }
+      if (liveChatKey() !== msg.chat_key) {
+        diag.identity_mismatch++;
+        sendResponse({ type: "activate_result", ok: false, error: "chat_changed" });
+        return true;
+      }
       deactivate();
-      activation = { grant_id: msg.grant_id, generation: msg.generation };
+      var armed = { grant_id: msg.grant_id, generation: msg.generation, chat_key: msg.chat_key,
+                    expires_at: msg.expires_at, committed: false, commitTimer: null };
+      armed.commitTimer = setTimeout(function () {
+        if (activation === armed && !armed.committed) deactivate();
+      }, COMMIT_TIMEOUT_MS);
+      activation = armed;
       diag.activations++;
       sendResponse({ type: "activate_result", ok: true, grant_id: msg.grant_id });
       return true;
     }
+    if (msg.type === "commit") {
+      var c = activation;
+      if (!c || c.committed || msg.grant_id !== c.grant_id || msg.generation !== c.generation ||
+          deadGrants[msg.grant_id]) {
+        sendResponse({ type: "commit_result", ok: false, error: "grant_cancelled" });
+        return true;
+      }
+      if (Date.now() > c.expires_at || liveChatKey() !== c.chat_key) {
+        diag.identity_mismatch++;
+        deactivate();
+        sendResponse({ type: "commit_result", ok: false, error: "chat_changed" });
+        return true;
+      }
+      clearTimeout(c.commitTimer);
+      c.commitTimer = null;
+      c.committed = true;
+      diag.commits++;
+      sendResponse({ type: "commit_result", ok: true, grant_id: c.grant_id });
+      return true;
+    }
     if (msg.type === "deactivate") {
+      if (typeof msg.grant_id === "string" && msg.grant_id) deadGrants[msg.grant_id] = true;
       if (!activation || !msg.grant_id || msg.grant_id === activation.grant_id) deactivate();
       sendResponse({ type: "deactivate_result", ok: true });
       return true;
@@ -1927,7 +2017,8 @@
   // Candidate 4: nothing starts on page load. No observer, no timer, no
   // reading until the user authorizes this chat (see "activate").
   globalThis.__agentRelayDiag = function () {
-    return { active: !!activation, watching: !!watch, transaction: !!tx,
+    return { active: !!(activation && activation.committed), armed: !!(activation && !activation.committed),
+             watching: !!watch, transaction: !!tx,
              counts: Object.assign({}, diag) };
   };
 })();

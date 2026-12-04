@@ -1,5 +1,5 @@
 /**
- * Agent Relay popup (RC15 candidate 4): the ONLY place a chat is authorized.
+ * Agent Relay popup (RC15 candidate 5): the ONLY place a chat is authorized.
  *
  * The user opens a ChatGPT or Muse chat, clicks the extension icon and
  * presses "Authorize this chat". Authorizing never sends anything; the
@@ -17,7 +17,7 @@ var TEXT = {
     tab_ok: "当前标签页：{site} 聊天，可授权", tab_here: "当前标签页：已授权的聊天",
     tab_other: "当前标签页不是 ChatGPT 或 Muse 聊天",
     tab_bad: "当前页面不能授权：{why}", granted: "已授权。授权不会自动发送任何消息。",
-    granted_new: "已授权新聊天。第一条由 Agent Relay 发出的消息会确定这个聊天。",
+    pending: "正在授权…", cancelled: "授权已取消（{why}），没有授权任何聊天。",
     revoked: "已撤销授权。", stopped: "已停止协作并撤销全部授权。",
     failed: "未能授权：{why}",
     note: "只有你在这里点击授权的聊天才会被 Agent Relay 读取或发送。切换到别的聊天、关闭标签页、重启浏览器后需要重新授权。遇到真人验证（如 Cloudflare），请你自己在页面上完成。",
@@ -25,7 +25,11 @@ var TEXT = {
     why: { not_a_chat_page: "请先打开一个具体的聊天", chat_identity_unavailable: "请先打开一个具体的聊天",
            unsupported_site: "不是 ChatGPT 或 Muse", page_not_ready_reload_the_tab: "页面还没准备好，请刷新后再试",
            chat_changed: "聊天刚刚变了，请再试一次", page_did_not_activate: "页面没有响应，请刷新后再试",
-           no_active_tab: "没有找到当前标签页", navigated_away: "不是 ChatGPT 或 Muse" }
+           no_active_tab: "没有找到当前标签页", navigated_away: "不是 ChatGPT 或 Muse",
+           new_chat_not_authorizable: "新聊天页不能授权：请先在这个聊天里自己发一条消息，等地址栏出现聊天编号后再授权",
+           stopped_by_user: "你停止了协作", revoked_by_user: "你撤销了授权", superseded: "有更新的授权请求",
+           grant_request_timeout: "页面响应超时", tab_closed: "标签页已关闭", tab_replaced: "标签页已替换",
+           no_longer_valid: "授权条件已变化", browser_startup: "浏览器已重启" }
   },
   en: {
     title: "Agent Relay chat authorization", run: "Collaboration", grant: "Authorize this chat",
@@ -36,7 +40,7 @@ var TEXT = {
     tab_ok: "This tab: a {site} chat, can be authorized", tab_here: "This tab: the authorized chat",
     tab_other: "This tab is not a ChatGPT or Muse chat", tab_bad: "This page cannot be authorized: {why}",
     granted: "Authorized. Authorizing never sends a message by itself.",
-    granted_new: "New chat authorized. Agent Relay's first message in it fixes which chat it is.",
+    pending: "Authorizing…", cancelled: "Authorization cancelled ({why}); no chat was authorized.",
     revoked: "Authorization revoked.", stopped: "Collaboration stopped; all authorizations revoked.",
     failed: "Not authorized: {why}",
     note: "Agent Relay only reads from or sends to chats you authorize here. After switching chats, closing the tab or restarting the browser, authorize again. If a human check (e.g. Cloudflare) appears, complete it yourself on the page.",
@@ -44,7 +48,11 @@ var TEXT = {
     why: { not_a_chat_page: "open a specific chat first", chat_identity_unavailable: "open a specific chat first",
            unsupported_site: "not ChatGPT or Muse", page_not_ready_reload_the_tab: "the page is not ready; reload it and retry",
            chat_changed: "the chat just changed; try again", page_did_not_activate: "the page did not answer; reload it and retry",
-           no_active_tab: "no active tab found", navigated_away: "not ChatGPT or Muse" }
+           no_active_tab: "no active tab found", navigated_away: "not ChatGPT or Muse",
+           new_chat_not_authorizable: "a new-chat page cannot be authorized: send one message in it yourself, wait until the address shows a chat id, then authorize",
+           stopped_by_user: "you stopped the collaboration", revoked_by_user: "you revoked it", superseded: "a newer request was made",
+           grant_request_timeout: "the page took too long", tab_closed: "the tab was closed", tab_replaced: "the tab was replaced",
+           no_longer_valid: "the conditions changed", browser_startup: "the browser restarted" }
   }
 };
 var lang = (chrome.i18n && chrome.i18n.getUILanguage && /^zh/i.test(chrome.i18n.getUILanguage())) ? "zh" : "en";
@@ -71,6 +79,7 @@ function render() {
   });
   var anyWaiting = st.sites.chatgpt.waiting_for_reply || st.sites.muse.waiting_for_reply;
   var anyAuth = st.sites.chatgpt.authorized || st.sites.muse.authorized;
+  var anyPending = st.sites.chatgpt.pending || st.sites.muse.pending;
   var run = st.host !== "connected" ? t("host_down") : st.paused ? t("paused") :
     anyWaiting ? t("waiting") : anyAuth ? t("active") : t("idle");
   $("st-run").textContent = run;
@@ -85,7 +94,8 @@ function render() {
   $("revoke").disabled = !canRevoke;
   $("pause").textContent = st.paused ? t("resume") : t("pause");
   $("pause").disabled = !anyAuth && !st.paused;
-  $("stop").disabled = !anyAuth;
+  $("stop").disabled = !anyAuth && !anyPending;
+  if (tab && tab.site && st.sites[tab.site] && st.sites[tab.site].pending) $("revoke").disabled = false;
   $("msg").textContent = current.message || "";
 }
 
@@ -116,8 +126,13 @@ function refresh() {
 
 $("grant").addEventListener("click", function () {
   $("grant").disabled = true;
+  current.message = t("pending");
+  render();
   ask({ type: "ui_grant", tab_id: current.tabId }, function (r) {
-    current.message = r.ok ? (r.pending_new_chat ? t("granted_new") : t("granted")) : t("failed", { why: why(r.error) });
+    // Candidate 5: success is shown only for ok:true; a cancelled request says so.
+    current.message = r.ok === true ? t("granted") :
+      r.error === "authorization_cancelled" ? t("cancelled", { why: why(r.reason) }) :
+      t("failed", { why: why(r.error) });
     refresh();
   });
 });

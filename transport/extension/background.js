@@ -1,5 +1,5 @@
 /**
- * Agent Relay Browser Adapter — background service worker (RC15 candidate 4, extension 1.0.4).
+ * Agent Relay Browser Adapter — background service worker (RC15 candidate 5, extension 1.0.5).
  *
  * Routes messages between the content scripts (chatgpt.com / muse.ai tabs)
  * and the native host (transport/native_host.py) over Chrome Native
@@ -15,6 +15,22 @@
  * session_id). Unauthorized pages are never contacted for chat content and
  * their messages are dropped here, before any queue. See "user authorization"
  * below and docs/AUTHORIZATION-MODEL.md.
+ *
+ * RC15 CANDIDATE 5 (P0-A, P0-B): AUTHORIZATION LIFECYCLE AND LIVE IDENTITY.
+ * - A popup grant is a REQUEST with its own id, epochs and deadline:
+ *   UNAUTHORIZED -> PENDING -> (armed) -> ACTIVE -> REVOKED / EXPIRED /
+ *   CANCELLED. Stop, revoke, a newer request, the tab closing or navigating,
+ *   and the deadline cancel it; every async callback re-checks it
+ *   (requestLive) and a cancelled request can never become a grant later.
+ * - Two-phase activation: "activate" only ARMS the page (it still reads
+ *   nothing); the grant is stored and the page is told to "commit" only after
+ *   the tab is re-verified; an armed page that gets no commit disarms itself.
+ * - Before dispatching a command and again before relaying its result, the
+ *   tab's CURRENT url must still be the granted chat; a result that comes back
+ *   from a chat that changed is dropped (never queued, cached or forwarded).
+ * - ChatGPT's new-chat page "/" is no longer authorizable (the Candidate 4
+ *   "adopt the first conversation id" window is removed). Muse needs an
+ *   id-like path segment.
  *
  * LEAST PRIVILEGE (condition 1):
  * - Only permissions: nativeMessaging + tabs + storage. tabs gives the
@@ -270,7 +286,14 @@ var lastRevoked = {};       // site key -> {reason, at} (status only)
 var grantsReady = false;
 var grantsCleared = false;  // lifecycle reset happened while loading
 var whenGrantsReady = [];   // tab events / host commands that arrived early
-var pendingIdentify = {};   // nonce -> {tabId, done}
+var pendingIdentify = {};   // nonce -> {tabId, req, done}
+// Candidate 5 (P0-A): grant requests. A request is valid only while it is the
+// site's current request, no stop/revoke happened since it began (epochs),
+// and its deadline has not passed.
+var GRANT_REQUEST_TIMEOUT_MS = 10000;
+var pendingGrant = {};      // site key -> current request
+var authEpoch = 0;          // bumped by stop and lifecycle resets
+var siteEpoch = { chatgpt: 0, muse: 0 };  // bumped by a user revoke of the site
 
 function randomHex(bytes) {
   var a = new Uint8Array(bytes);
@@ -286,9 +309,22 @@ function siteOfUrl(url) {
 }
 
 // Chat identity from the URL Chrome reports for the tab (local only; never
-// logged, never sent to the host). ChatGPT: the conversation id in the path; the
-// new-chat page "/" has no id yet (see grantMatchesUrl). Muse: the path; the
-// root page cannot identify a chat and is refused.
+// logged, never sent to the host). content.js liveChatKey() applies the SAME
+// rules to the page's live location. ChatGPT: the conversation id in the path;
+// the new-chat page "/" has no id and is refused (candidate 5). Muse: the path,
+// and only when its last segment looks like an id (letters/digits/-/_, at
+// least 6 characters, at least one digit); the root and generic pages are
+// refused. Whether Muse can show another chat under the same path is NOT
+// proven: see docs/KNOWN-LIMITATIONS.md and the UAT gate.
+function museChatKey(pathname) {
+  var path = String(pathname || "").replace(/\/+$/, "");
+  var segs = path.split("/").filter(function (x) { return x; });
+  if (!segs.length) return null;
+  var last = segs[segs.length - 1];
+  if (!/^[A-Za-z0-9_-]{6,}$/.test(last) || !/[0-9]/.test(last)) return null;
+  return "muse:" + path;
+}
+
 function chatIdentity(siteKey, url) {
   var u;
   try { u = new URL(url); } catch (_) { return { ok: false, reason: "url_unavailable" }; }
@@ -297,34 +333,19 @@ function chatIdentity(siteKey, url) {
   if (siteKey === "chatgpt") {
     var m = p.match(/^\/(?:g\/[A-Za-z0-9_-]+\/)?c\/([A-Za-z0-9-]{8,})\/?$/);
     if (m) return { ok: true, key: "chatgpt:" + m[1], pending: false };
-    if (p === "/") return { ok: true, key: null, pending: true };
+    if (p === "/") return { ok: false, reason: "new_chat_not_authorizable" };
     return { ok: false, reason: "not_a_chat_page" };
   }
-  var path = p.replace(/\/+$/, "");
-  if (!path) return { ok: false, reason: "chat_identity_unavailable" };
-  return { ok: true, key: "muse:" + path, pending: false };
+  var key = museChatKey(p);
+  if (!key) return { ok: false, reason: "chat_identity_unavailable" };
+  return { ok: true, key: key, pending: false };
 }
 
-// "ok", or why the tab no longer shows the authorized chat. The only accepted
-// change: a grant made on ChatGPT's new-chat page ("/", no id yet) adopts the
-// FIRST conversation id that page gets, and only after Agent Relay dispatched a
-// send under this grant (our message is what creates the chat). Any other
-// change, including a second one, ends the grant.
+// "ok", or why the tab no longer shows the authorized chat. Any change ends
+// the grant (candidate 5: no adoption of a new conversation id).
 function grantMatchesUrl(g, url) {
   var id = chatIdentity(g.site, url);
-  if (!id.ok) return id.reason;
-  if (g.chat_pending) {
-    if (id.pending) return "ok";
-    if (id.key && g.send_dispatched && !g.adopted) {
-      g.chat_key = id.key;
-      g.chat_pending = false;
-      g.adopted = true;
-      saveGrants();
-      log("authorized new chat received its conversation id");
-      return "ok";
-    }
-    return "chat_changed";
-  }
+  if (!id.ok) return id.reason === "new_chat_not_authorizable" ? "chat_changed" : id.reason;
   return id.key === g.chat_key ? "ok" : "chat_changed";
 }
 
@@ -344,6 +365,8 @@ function saveGrants() {
 }
 
 function clearGrants(reason) {
+  authEpoch += 1;
+  cancelAllRequests(reason);
   for (var k in grants) notifyDeactivate(grants[k]);
   grants = {};
   paused = false;
@@ -448,14 +471,23 @@ function forEachGrantOnTab(tabId, fn) {
 }
 
 chrome.tabs.onRemoved.addListener(function (tabId) {
+  cancelRequestsOnTab(tabId, "tab_closed");
   afterGrantsReady(function () { forEachGrantOnTab(tabId, function (k) { revoke(k, "tab_closed"); }); });
 });
 chrome.tabs.onReplaced.addListener(function (addedId, removedId) {
+  cancelRequestsOnTab(removedId, "tab_replaced");
   afterGrantsReady(function () { forEachGrantOnTab(removedId, function (k) { revoke(k, "tab_replaced"); }); });
 });
 chrome.tabs.onUpdated.addListener(function (tabId, info) {
   if (!info || typeof info.url !== "string") return;
   var url = info.url;
+  Object.keys(pendingGrant).forEach(function (k) {
+    var r = pendingGrant[k];
+    if (r && r.tabId === tabId) {
+      var id = chatIdentity(r.site, url);
+      if (!id.ok || id.key !== r.chat_key) cancelRequest(r, "chat_changed");
+    }
+  });
   afterGrantsReady(function () {
     forEachGrantOnTab(tabId, function (k, g) {
       var why = grantMatchesUrl(g, url);
@@ -481,6 +513,29 @@ function routingError(msg, error, readiness) {
 
 function sendToTab(tabId, msg, g, siteKey) {
   tabMessage(g, msg, function (resp, err) {
+    if (err || !resp) { relayResult(tabId, msg, g, siteKey, resp, err); return; }
+    // Candidate 5 (P0-B, layer 2): the result is relayed only if, NOW, the
+    // grant is still the one the command was dispatched under and the tab
+    // still shows that chat. Otherwise page data is dropped here (nothing is
+    // queued, cached or forwarded) and the grant ends.
+    chrome.tabs.get(tabId, function (tab) {
+      var why = chrome.runtime.lastError || !tab ? "tab_closed" : grantMatchesUrl(g, tab.url);
+      var current = validGrant(siteKey);
+      var still = current === g && current.grant_id === msg.grant_id &&
+        current.generation === msg.generation && why === "ok";
+      if (!still && why !== "ok" && grants[siteKey] === g) revoke(siteKey, why);
+      if (!still && msg.type !== "send") {
+        sendToHost({ type: resultType(msg.type), nonce: msg.nonce || null, ok: false, found: false,
+                     error: why !== "ok" ? "chat_identity_changed" : "authorization_revoked" });
+        return;
+      }
+      relayResult(tabId, msg, g, siteKey, resp, null, still);
+    });
+  });
+}
+
+function relayResult(tabId, msg, g, siteKey, resp, err, stillOk) {
+  (function () {
     if (err) {
       // The granted document is gone (reload / new document): the grant ends.
       if (/document|frame|Receiving end|Could not establish|No tab/i.test(err)) revoke(siteKey, "document_changed");
@@ -495,7 +550,8 @@ function sendToTab(tabId, msg, g, siteKey) {
     }
     if (!resp) return;
     var current = validGrant(siteKey);
-    var still = current && current.grant_id === msg.grant_id && current.generation === msg.generation;
+    var still = stillOk === true && current === g && current.grant_id === msg.grant_id &&
+      current.generation === msg.generation;
     if (!still && msg.type !== "send") {
       // Revoked while the page was answering: never relay page data.
       sendToHost({ type: resultType(msg.type), nonce: msg.nonce || null, ok: false, found: false,
@@ -514,7 +570,7 @@ function sendToTab(tabId, msg, g, siteKey) {
     if (msg.session_id) out.session_id = msg.session_id;
     if (isReadOnlyCommand(msg.type)) out.document_readiness_verified = true;
     sendToHost(out);
-  });
+  })();
 }
 
 function isReadOnlyCommand(type) {
@@ -563,11 +619,21 @@ function dispatchBoundTab(tab, msg, siteKey, g) {
   }
   function checkReady() {
     if (settled) return;
+    if (validGrant(siteKey) !== g || g.grant_id !== msg.grant_id || g.generation !== msg.generation) {
+      finish("authorization_cancelled");
+      return;
+    }
     chrome.tabs.get(tab.id, function (current) {
       if (settled) return;
+      if (validGrant(siteKey) !== g) { finish("authorization_cancelled"); return; }
       if (chrome.runtime.lastError || !current ||
           current.url !== tab.url || originState(current.url) !== "match") {
         finish("bound_tab_changed");
+        return;
+      }
+      if (grantMatchesUrl(g, current.url) !== "ok") {
+        revoke(siteKey, "chat_changed");
+        finish("chat_identity_changed");
         return;
       }
       readiness = describe(current);
@@ -640,10 +706,12 @@ function routeHostCommand(msg) {
     }
     var cmd = {};
     for (var k in msg) if (k !== "tab_id") cmd[k] = msg[k];
+    // The grant may have ended while the tab was looked up.
+    if (validGrant(siteKey) !== g) { routingError(msg, "authorization_cancelled"); return; }
     cmd.grant_id = g.grant_id;
     cmd.generation = g.generation;
+    cmd.chat_key = g.chat_key;
     if (msg.type === "send") {
-      g.send_dispatched = true;
       g.active_send = typeof msg.nonce === "string" ? msg.nonce : null;
       g.last_activity = Date.now();
       saveGrants();
@@ -660,6 +728,12 @@ function authSummary() {
 
 function sendToHost(obj) {
   if (!linkReady) {
+    // Candidate 5: page data is never queued (only content-free control
+    // envelopes may wait for the link).
+    if (obj && (typeof obj.content !== "undefined" || obj.type !== "authorization_event")) {
+      log("cannot forward to host yet: envelope dropped (not queued)");
+      return;
+    }
     if (pendingToHost.length < MAX_PENDING_TO_HOST) pendingToHost.push(obj);
     else log("cannot forward to host: startup queue full, envelope dropped");
     return;
@@ -702,7 +776,7 @@ function onDocHello(msg, sender) {
   if (!wait || wait.tabId !== sender.tab.id || sender.frameId !== 0 ||
       typeof sender.documentId !== "string") return;
   delete pendingIdentify[msg.nonce];
-  wait.done(sender.documentId, sender.tab.url);
+  wait.done(sender.documentId, sender.tab.url || "");
 }
 
 function verifyContentSender(msg, sender) {
@@ -751,6 +825,18 @@ function handleUi(msg, reply) {
   if (msg.type === "ui_grant") { uiGrant(msg.tab_id, reply); return; }
   if (msg.type === "ui_revoke") {
     var done = 0;
+    // Candidate 5: a revoke also cancels any grant still being made for this
+    // tab or site (waiting for identify, activate or commit).
+    Object.keys(pendingGrant).forEach(function (k) {
+      var r = pendingGrant[k];
+      if (r && (r.tabId === msg.tab_id || k === msg.site)) {
+        siteEpoch[k] += 1;
+        cancelRequest(r, "revoked_by_user");
+        done++;
+      }
+    });
+    forEachGrantOnTab(msg.tab_id, function (k) { siteEpoch[k] += 1; });
+    if (SITES[msg.site]) siteEpoch[msg.site] += 1;
     forEachGrantOnTab(msg.tab_id, function (k) { revoke(k, "revoked_by_user"); done++; });
     if (SITES[msg.site] && grants[msg.site]) { revoke(msg.site, "revoked_by_user"); done++; }
     reply({ ok: true, revoked: done });
@@ -765,6 +851,8 @@ function handleUi(msg, reply) {
     return;
   }
   if (msg.type === "ui_stop") {
+    authEpoch += 1;
+    cancelAllRequests("stopped_by_user");
     Object.keys(grants).forEach(function (k) { revoke(k, "stopped_by_user"); });
     paused = false;
     saveGrants();
@@ -780,6 +868,7 @@ function uiStatus(tabId, reply) {
     var g = validGrant(k);
     sites[k] = { authorized: !!g, session_bound: !!(g && g.session_id),
                  waiting_for_reply: !!(g && g.active_send), since: g ? g.created_at : null,
+                 pending: !!pendingGrant[k],
                  last_ended: lastRevoked[k] ? lastRevoked[k].reason : null };
   }
   var base = { ok: true, sites: sites, paused: paused, host: link.phase };
@@ -795,6 +884,63 @@ function uiStatus(tabId, reply) {
   });
 }
 
+// Candidate 5 (P0-A): the grant request lifecycle.
+//   PENDING   request made; waiting for the page to identify its document
+//   (armed)   the page got "activate" and is armed but still reads nothing
+//   ACTIVE    re-verified, stored, the page committed
+//   CANCELLED stop / revoke / newer request / tab closed or navigated /
+//             deadline / page refused; the popup is told so, never "success"
+// requestLive(req) is checked after EVERY asynchronous step.
+function requestLive(req) {
+  return !!req && !req.done && pendingGrant[req.site] === req && req.authEpoch === authEpoch &&
+    req.siteEpoch === siteEpoch[req.site] && Date.now() < req.deadline;
+}
+
+function cancelRequest(req, reason) {
+  if (!req || req.done) return;
+  req.done = true;
+  req.state = "cancelled";
+  clearTimeout(req.timer);
+  if (pendingGrant[req.site] === req) delete pendingGrant[req.site];
+  if (req.nonce) delete pendingIdentify[req.nonce];
+  if (req.g) {
+    // Disarm the page (it remembers the grant id as dead, so a late
+    // "activate" cannot arm it again) and drop an uncommitted grant record.
+    notifyDeactivate(req.g);
+    if (grants[req.site] === req.g) {
+      delete grants[req.site];
+      genCounter += 1;
+      saveGrants();
+    }
+  }
+  log("authorization request cancelled for " + req.site + " (" + reason + ")");
+  req.reply({ ok: false, error: "authorization_cancelled", reason: reason });
+}
+
+function cancelAllRequests(reason) {
+  Object.keys(pendingGrant).forEach(function (k) { cancelRequest(pendingGrant[k], reason); });
+}
+
+function cancelRequestsOnTab(tabId, reason) {
+  Object.keys(pendingGrant).forEach(function (k) {
+    if (pendingGrant[k] && pendingGrant[k].tabId === tabId) cancelRequest(pendingGrant[k], reason);
+  });
+}
+
+function failRequest(req, error) {
+  if (!req || req.done) return;
+  req.done = true;
+  req.state = "failed";
+  clearTimeout(req.timer);
+  if (pendingGrant[req.site] === req) delete pendingGrant[req.site];
+  if (req.nonce) delete pendingIdentify[req.nonce];
+  if (req.g) {
+    notifyDeactivate(req.g);
+    if (grants[req.site] === req.g) { delete grants[req.site]; genCounter += 1; saveGrants(); }
+  }
+  req.reply({ ok: false, error: error });
+}
+
 function uiGrant(tabId, reply) {
   if (typeof tabId !== "number") { reply({ ok: false, error: "no_active_tab" }); return; }
   chrome.tabs.get(tabId, function (tab) {
@@ -803,41 +949,64 @@ function uiGrant(tabId, reply) {
     if (!siteKey) { reply({ ok: false, error: "unsupported_site" }); return; }
     var id = chatIdentity(siteKey, tab.url);
     if (!id.ok) { reply({ ok: false, error: id.reason }); return; }
+    if (pendingGrant[siteKey]) cancelRequest(pendingGrant[siteKey], "superseded");
+    var req = { request_id: randomHex(16), site: siteKey, tabId: tabId, chat_key: id.key,
+                authEpoch: authEpoch, siteEpoch: siteEpoch[siteKey], state: "pending",
+                deadline: Date.now() + GRANT_REQUEST_TIMEOUT_MS, done: false, g: null,
+                nonce: randomHex(16), reply: reply, timer: null };
+    pendingGrant[siteKey] = req;
+    req.timer = setTimeout(function () { cancelRequest(req, "grant_request_timeout"); },
+                           GRANT_REQUEST_TIMEOUT_MS);
     // Learn the document from Chrome (sender.documentId of the page's answer).
-    var nonce = randomHex(16);
-    var timer = setTimeout(function () {
-      if (!pendingIdentify[nonce]) return;
-      delete pendingIdentify[nonce];
-      reply({ ok: false, error: "page_not_ready_reload_the_tab" });
-    }, IDENTIFY_TIMEOUT_MS);
-    pendingIdentify[nonce] = { tabId: tabId, done: function (documentId, urlNow) {
-      clearTimeout(timer);
+    pendingIdentify[req.nonce] = { tabId: tabId, req: req, done: function (documentId, urlNow) {
+      if (!requestLive(req)) { cancelRequest(req, "no_longer_valid"); return; }
       var again = chatIdentity(siteKey, urlNow || "");
-      if (!again.ok || again.key !== id.key) { reply({ ok: false, error: "chat_changed" }); return; }
-      if (grants[siteKey]) revoke(siteKey, "replaced_by_new_grant");
+      if (!again.ok || again.key !== req.chat_key) { failRequest(req, "chat_changed"); return; }
       genCounter += 1;
       var now = Date.now();
       var g = { grant_id: randomHex(16), site: siteKey, tab_id: tabId, document_id: documentId,
-                chat_key: id.key, chat_pending: id.pending, adopted: false, generation: genCounter,
-                state: "active", session_id: null, created_at: now, expires_at: now + GRANT_TTL_MS,
-                send_dispatched: false, active_send: null, last_activity: null };
-      tabMessage(g, { type: "activate", grant_id: g.grant_id, generation: g.generation }, function (resp, err) {
+                chat_key: req.chat_key, generation: genCounter, request_id: req.request_id,
+                state: "armed", session_id: null, created_at: now, expires_at: now + GRANT_TTL_MS,
+                active_send: null, last_activity: null };
+      req.g = g;
+      req.state = "armed";
+      tabMessage(g, { type: "activate", grant_id: g.grant_id, generation: g.generation,
+                      chat_key: g.chat_key, expires_at: g.expires_at }, function (resp, err) {
+        if (!requestLive(req)) { cancelRequest(req, "no_longer_valid"); notifyDeactivate(g); return; }
         if (err || !resp || resp.ok !== true || resp.grant_id !== g.grant_id) {
-          reply({ ok: false, error: "page_did_not_activate" });
+          failRequest(req, resp && resp.error === "chat_changed" ? "chat_changed" : "page_did_not_activate");
           return;
         }
-        grants[siteKey] = g;
-        saveGrants();
-        log("chat authorized by the user for " + siteKey);
-        sendToHost({ type: "authorization_event", site: siteKey, event: "granted", reason: "user" });
-        reply({ ok: true, site: siteKey, pending_new_chat: g.chat_pending });
+        chrome.tabs.get(tabId, function (now2) {
+          if (!requestLive(req)) { cancelRequest(req, "no_longer_valid"); notifyDeactivate(g); return; }
+          if (chrome.runtime.lastError || !now2) { failRequest(req, "no_active_tab"); return; }
+          if (grantMatchesUrl(g, now2.url) !== "ok") { failRequest(req, "chat_changed"); return; }
+          if (grants[siteKey]) revoke(siteKey, "replaced_by_new_grant");
+          g.state = "committing";
+          grants[siteKey] = g;
+          saveGrants();
+          tabMessage(g, { type: "commit", grant_id: g.grant_id, generation: g.generation }, function (cr, cerr) {
+            if (!requestLive(req) || grants[siteKey] !== g) { cancelRequest(req, "no_longer_valid"); return; }
+            if (cerr || !cr || cr.ok !== true || cr.grant_id !== g.grant_id) {
+              failRequest(req, cr && cr.error === "chat_changed" ? "chat_changed" : "page_did_not_activate");
+              return;
+            }
+            g.state = "active";
+            req.state = "active";
+            req.done = true;
+            clearTimeout(req.timer);
+            delete pendingGrant[siteKey];
+            saveGrants();
+            log("chat authorized by the user for " + siteKey);
+            sendToHost({ type: "authorization_event", site: siteKey, event: "granted", reason: "user" });
+            reply({ ok: true, site: siteKey });
+          });
+        });
       });
     } };
-    chrome.tabs.sendMessage(tabId, { type: "identify", nonce: nonce }, { frameId: 0 }, function () {
-      if (chrome.runtime.lastError && pendingIdentify[nonce]) {
-        delete pendingIdentify[nonce];
-        clearTimeout(timer);
-        reply({ ok: false, error: "page_not_ready_reload_the_tab" });
+    chrome.tabs.sendMessage(tabId, { type: "identify", nonce: req.nonce }, { frameId: 0 }, function () {
+      if (chrome.runtime.lastError && pendingIdentify[req.nonce]) {
+        failRequest(req, "page_not_ready_reload_the_tab");
       }
     });
   });

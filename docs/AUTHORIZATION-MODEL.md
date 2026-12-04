@@ -1,4 +1,4 @@
-# 用户授权与聊天隐私模型(RC15 Candidate 4,扩展 1.0.4)
+# 用户授权与聊天隐私模型(RC15 Candidate 5,扩展 1.0.5)
 
 本文说明 Agent Relay 何时可以读取或操作一个聊天页面。适用于 `transport/extension/background.js`、`content.js`、`popup.html/js`、`transport/native_host.py`、`transport/adapter.py`。
 
@@ -27,10 +27,34 @@
 | `session_id` | 协作会话,第一次带 `session_id` 的命令绑定,之后必须一致 |
 | `expires_at` | 12 小时后失效 |
 | `active_send` | 本次授权下 Agent Relay 刚发出的那条消息的 nonce |
+| `request_id` | Candidate 5:产生这个授权的授权请求 |
+| `state` | `armed`(页面已收到 activate,尚未提交)/ `committing` / `active`;只有 `active` 有效 |
 
 每个站点最多一个授权。`chrome.storage.session` 只在内存中,浏览器关闭即清空,不写磁盘,不上传。聊天 URL 不写日志,不发给 Native Host。
 
 ## 3. 状态机
+
+### 3.1 授权请求的生命周期(Candidate 5,P0-A)
+
+Candidate 4 的问题:用户点"授权"后、页面回执到达前按下"停止"或"撤销",迟到的回执仍会写入授权(4/4 复现)。Candidate 5 把每次点击变成一个**授权请求**:
+
+```
+UNAUTHORIZED ──点击授权──▶ PENDING(等页面报告文档 ID)
+PENDING ──doc_hello──▶ ARMED(发 activate;页面只"待命",不读任何东西)
+ARMED ──activate 回执 + 重新核对标签页 URL──▶ COMMITTING(写入授权记录,发 commit)
+COMMITTING ──commit 回执──▶ ACTIVE(弹窗显示"已授权")
+任一阶段 ──停止 / 撤销 / 更新的请求 / 标签页关闭或替换 / 聊天变化 / 10 秒期限 / 页面拒绝──▶ CANCELLED
+ACTIVE ──撤销 / 停止 / 导航 / 过期 / 重启 …──▶ REVOKED / EXPIRED
+```
+
+- 每个请求有随机 `request_id`、两个纪元(`authEpoch`:停止和生命周期重置递增;`siteEpoch[site]`:用户撤销该站点时递增)和 10 秒期限。
+- **每个异步回调**(doc_hello、activate 回执、`chrome.tabs.get`、commit 回执)执行前都调用 `requestLive(req)`:请求未结束、仍是该站点的当前请求、两个纪元未变、未过期。不成立就取消,绝不写入授权。
+- 取消时:回复弹窗 `authorization_cancelled`(附原因),**绝不显示成功**;向页面发 `deactivate`;删除尚未提交的授权记录;删除等待中的 doc_hello。
+- 页面端:`activate` 只让内容脚本"待命"(armed),不读、不观察、不哈希;5 秒内收不到 `commit` 自动回到休眠。内容脚本记住被结束的 `grant_id`(dead grants):迟到的 `activate`/`commit` 一律拒绝,已取消的授权不会复活。
+- 等待页面就绪的命令(`dispatchBoundTab` 的轮询)每次轮询都核对授权仍是同一个、仍有效;停止或撤销后返回 `authorization_cancelled`,页面收不到命令。
+- 旧请求的迟到回调不会影响新的有效授权(按对象身份和 `grant_id` 比较,`deactivate` 只结束同一 `grant_id`)。
+
+### 3.2 授权的状态
 
 ```
             用户点击"授权当前聊天"(弹窗)
@@ -50,11 +74,19 @@
 
 ## 4. 聊天身份与导航失效
 
-- **ChatGPT**:身份是路径里的会话 ID(`/c/<id>`、`/g/<gpt>/c/<id>`)。新聊天页 `/` 还没有 ID,这时授权记为"待定"。**唯一允许的变化**:在 Agent Relay 已经在这个授权下发出消息之后,该页第一次得到的会话 ID 被采纳;此前用户自己让页面得到 ID,或之后任何再次变化,都会结束授权。
-- **Muse**:身份是路径。根路径 `/` 无法识别聊天,拒绝授权。
+- **ChatGPT**:身份是路径里的会话 ID(`/c/<id>`、`/g/<gpt>/c/<id>`)。**Candidate 5:新聊天页 `/` 不能授权**(`new_chat_not_authorizable`)。Candidate 4 的"采纳第一个会话 ID"窗口无法证明安全,已删除;用户先在新聊天里自己发一条消息,地址栏出现会话 ID 后再授权。任何身份变化都结束授权。
+- **Muse**:身份是路径,且最后一段必须像 ID(字母/数字/`-`/`_`,至少 6 个字符,至少一个数字)。根路径和 `/settings` 这类通用页面拒绝授权(`chat_identity_unavailable`)。**这是启发式**:没有证据表明 Muse 不会在同一路径下显示另一个聊天,见第 7 节和 UAT-06。
 - 其他页面(例如 ChatGPT 的设置页)拒绝授权。
 - 每条命令发送前都用 `chrome.tabs.get` 重新比对 URL;`chrome.tabs.onUpdated` 发现 URL 变化立即核对(SPA 内切换聊天也会触发)。
 - 每条发往页面的消息都指定 `frameId: 0` 和授权时的 `documentId`;页面重新加载后 Chrome 会拒绝投递,授权随之结束。
+
+### 4.1 实时聊天身份(Candidate 5,P0-B)
+
+Candidate 4 的问题:单页应用切换聊天时,`history.pushState` 立刻改变页面地址,但后台的 `onUpdated` 事件稍后才处理;这段时间里转发的读取会读到新聊天(两个站点都复现)。Candidate 5 不再依赖导航事件,三层各自成立:
+
+1. **内容脚本(第一层)**:`activate` 带 `chat_key` 和 `expires_at`。`liveChatKey()` 用与后台相同的规则从页面**当前** `location` 计算身份。`stillActive()` 在每个接触页面的步骤前检查:是否同一个已提交的激活、身份是否仍等于 `chat_key`、是否过期——找文本、哈希、启动观察器、读取、输入、点击、延迟读取、MutationObserver 回调、Promise 回调、哈希完成、向后台发消息之前都会检查。不一致就立即结束激活(fail closed),切回原聊天也不会恢复。
+2. **后台(第二层)**:派发前用 `chrome.tabs.get` 核对当前 URL;等待就绪时每次轮询核对;**收到页面结果后、转交 Host 之前再核对一次**授权、代际和当前 URL。不一致:`read_latest` 结果替换成 `chat_identity_changed`(不含正文),授权结束;结果不进入发送队列、任何缓存或 Native Host。带正文的信封在 Host 连接建立前不排队。
+3. **身份不确定就拒绝(第三层)**:ChatGPT 只授权已有会话 ID 的聊天;Muse 只授权带 ID 样路径段的页面,不读取其他私人聊天来推断身份。
 
 ## 5. 双向数据边界
 
@@ -83,9 +115,32 @@
 - 撤销(`deactivate`)立即停止观察器、清除定时器、中止正在进行的发送确认;所有异步步骤(定时器、哈希、轮询)执行前重新核对激活状态。撤销发生在点击之前:不点击,`not_sent`;发生在点击之后:停止读取,结果为 `UNCERTAIN`(或点击前已确认的 `message_sent`),绝不重发。
 - 扩展被重新加载后,旧页面里的内容脚本发现自己失联,自动回到休眠。
 
-**Native Host 接收边界**(`native_host.py`):扩展发来的结果必须对应 Host 自己转发过的命令(同一 `nonce`、匹配的类型;`reply_complete` 必须对应一条 `send`)。转发记录从只追加的 `inbox.jsonl` 重建,Host 重启后仍有效。不对应的信封不写入 outbox,只记一行不含内容的审计记录(`unsolicited_envelope_dropped`)。
+**Native Host 接收边界**(`native_host.py`,Candidate 5 重写,P0-C):
 
-**编排器**(`adapter.py`):`read_latest` 的结果必须写明 `reply_to_nonce`,且它是账本里本项目已确认送达(`send_success` 或核对为已发送)的一次发送;否则返回 `reply_not_linked_to_transaction`,正文不写入账本。`not_authorized`、`paused_by_user`、`session_mismatch` 等在点击前被拒绝的发送记为确定未发送;点击后被撤销的记为 `UNCERTAIN`。nonce 唯一、message_id 唯一、内容哈希、`send_result` 与 `reply_complete` 分离、UNCERTAIN 不自动重发、审批防重放,都保持不变。
+Candidate 4 的问题:转发记录从 `inbox.jsonl` 重建,Host 重启后历史结果仍被接受;同一个读取结果可以写入两次。另外 `_poll_inbox()` 整批处理后才保存偏移,崩溃会让已转发的命令再次派发(Candidate 4 上用故障注入复现:C09,两条 send 在重启后都被重新派发)。
+
+请求状态机(每个 nonce):
+
+```
+未派发 ──(send:先写 dispatch.jsonl;所有命令:fsync 偏移)──▶ 派发意图已持久化
+       ──写入 stdout──▶ 已派发、等待结果 ──结果到达(锁内标记已消费,再写 outbox)──▶ 已消费
+已派发 ──用户撤销/暂停该站点──▶ 取消(之后只接受不含正文的结果;send 的 send_result 仍接受)
+已派发 ──超过结果期限(读取 120 秒,send 30 分钟)──▶ 过期
+偏移不可读 / 日志不可读时积压中的 send ──▶ UNCERTAIN(dispatch_state_unknown,不派发)
+```
+
+- **只接受本进程派发过的请求的结果**:内存请求表 + 每进程随机 `generation`。重启后的 Host 请求表为空,旧进程的请求都是终态;`inbox.jsonl`/`outbox.jsonl` 只做审计,不能让结果被接受。
+- **消费次数**:`send` 一个 `send_result` 加一个 `reply_complete`(两个独立事件,互不阻塞);`send_result` 为 `not_sent` 时不再接受 `reply_complete`;其他命令各一个结果(`read_result` 与 `read_latest_result` 共用一个名额)。
+- 结果的 `session_id` 必须与命令一致。
+- 消费在锁内先标记、再写 outbox:崩溃最多丢一条结果(适配器得到 UNCERTAIN),不会写两次;不依赖事后删除重复。
+- **派发前持久化**:send 先写无内容的 `dispatch.jsonl`(nonce、类型、generation),再 fsync 偏移文件,最后才转发。崩溃只会让一条命令"没发出"(适配器超时,UNCERTAIN,不自动重发),不会派发两次。日志里已有的 send nonce 再出现一律拒绝(`duplicate_send_nonce`)。
+- 命令带适配器写入的 `issued_at`,超过 30 秒(或时钟超前 5 秒)拒绝为 `command_expired`(确定未发送);页面命令缺少 `issued_at` 拒绝为 `missing_issued_at`。积压的旧命令永远不会在之后被回放。
+- 偏移文件不可读或越界、而 inbox 已有内容:启动时已有的行视为积压,其中 send 拒绝为 `dispatch_state_unknown`(适配器记 UNCERTAIN),不派发;日志不可读时所有 send 同样处理。
+- 只处理以换行结束的完整 inbox 行;半行等写完再处理。
+- 拒绝记录只有原因码(`unsolicited_envelope_dropped` + `reason` + `envelope_type`),不含内容,不带 `nonce` 字段(适配器按 nonce 匹配结果);`bad_inbox_json` 只记行号,不再回显内容。
+- Host 恢复不会恢复授权,不会自动重发,不清空 inbox。
+
+**编排器**(`adapter.py`):`read_latest` 的结果必须写明 `reply_to_nonce`,且它是账本里本项目已确认送达(`send_success` 或核对为已发送)的一次发送;否则返回 `reply_not_linked_to_transaction`,正文不写入账本。`not_authorized`、`paused_by_user`、`session_mismatch`、`authorization_cancelled`、`chat_identity_changed`、`command_expired`、`missing_issued_at` 等在点击前被拒绝的发送记为确定未发送;`dispatch_state_unknown` 和点击后被撤销的记为 `UNCERTAIN`。每条命令写入 `issued_at`。nonce 唯一、message_id 唯一、内容哈希、`send_result` 与 `reply_complete` 分离、UNCERTAIN 不自动重发、审批防重放,都保持不变。
 
 ## 6. 权限
 
@@ -95,9 +150,11 @@
 
 ## 7. 残余风险
 
-1. **Muse 的聊天身份依赖 URL 路径。** 如果 Muse 在不改变 URL 的情况下切换聊天,扩展无法察觉。缓解:根路径拒绝授权;真机 UAT 需要确认 Muse 的 URL 结构。
-2. **ChatGPT 新聊天的采纳窗口。** 在"授权新聊天"之后、Agent Relay 第一次发送之前,如果用户自己在这个页面里开始了另一个新聊天,该聊天会被结束授权;但在 Agent Relay 发送之后、页面得到 ID 之前的极短窗口内,页面如果被用户导航到另一个新建聊天,第一次出现的 ID 会被采纳。缓解:只采纳一次;建议用户先打开已有聊天再授权。
+1. **Muse 的聊天身份依赖 URL 路径(启发式)。** 如果 Muse 在不改变 URL 的情况下切换聊天,扩展无法察觉。缓解:只授权带 ID 样路径段的页面;UAT-06 由真人在真实 Muse 上验证;**如果发现同一 URL 能显示另一个聊天,Muse 必须保持停用**,不得放行。
+2. **ChatGPT 新聊天不能授权(Candidate 5)。** 采纳窗口已删除。代价:用户要先自己在新聊天里发第一条消息。
 3. **授权后在同一聊天里用户自己发的消息(仅 Muse)。** 只有 Agent Relay 发送之后出现的新回复才会被转交。ChatGPT 上,识别逻辑要求最新的用户消息就是 Agent Relay 确认发出的那条,用户自己又发一条后不会返回任何回复。Muse 上没有这条约束:用户在 Agent Relay 发送之后自己又发一条,`read_latest` 可能返回回答用户那条的回复。缓解:协作期间不要在授权的聊天里手工发消息(用户指南里写明)。
 4. **页面 DOM 是不可信数据。** 页面可以伪造看起来像回复的节点,但只能出现在用户已授权的聊天里。
 5. **12 小时有效期**是固定值,不能在界面里调整。
-6. **真实 Chrome 中 Service Worker 重启、扩展重新加载**只在模拟环境中测试(Puppeteer 附加调试器时无法可靠强制),真实浏览器重启已测试。
+6. **真实 Chrome 中的覆盖(Candidate 5)**:真实 Service Worker 停止已测试(从弹窗页面用 CDP `ServiceWorker.stopAllWorkers`,不附加调试器到 worker;Host 进程随之重启,核实过的授权被恢复)。真实 Native Host 进程被杀死并由扩展重启已测试。**扩展重新加载在真实 Chrome 中仍无法验证**:Puppeteer 通过管道安装的测试扩展在 `chrome.runtime.reload()` 后页面被阻止(`ERR_BLOCKED_BY_CLIENT`),Host 不再启动;观察到的行为是之后的 send 从未派发、页面没有收到任何文字,但"重新加载后授权被清空"只在模拟环境中验证。
+7. **Host 重启时正在进行的 send 一律 UNCERTAIN。** 旧进程派发的 send,其迟到的 `send_result` 到达新进程时被拒绝(`no_forwarded_command`),适配器记 UNCERTAIN,需要人工核对,不自动重发。这是有意的取舍:无法证明的结果不接受。
+8. **时钟。** `issued_at` 依赖本机时钟;时钟跳变超过 30 秒会让命令被拒绝(安全方向),不会导致重放。

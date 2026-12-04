@@ -1,6 +1,8 @@
-# Agent Relay Browser Adapter — Chrome 扩展（RC15 Candidate 4，扩展版本 1.0.4）
+# Agent Relay Browser Adapter — Chrome 扩展（RC15 Candidate 5，扩展版本 1.0.5）
 
 > **用户授权(Candidate 4)**:只有用户在扩展弹窗(`popup.html`)里点"授权当前聊天"的那个聊天才会被读取或发送;唯一标签页、Host 给的 `tab_id`、内容脚本主动发来的消息都不再是授权。内容脚本在未授权页面完全休眠。设计见 `docs/AUTHORIZATION-MODEL.md`,用户步骤见 `docs/USER-GUIDE-zh.md` / `USER-GUIDE-en.md`。
+>
+> **Candidate 5**:授权是一个带期限的请求,停止/撤销/切换聊天会取消它,迟到的页面回执不能再变成授权(`activate` 只让页面待命,后台核对后再 `commit`);内容脚本在每一步核对页面当前地址仍是授权的聊天;ChatGPT 新聊天页 `/` 不能授权;Muse 需要 ID 样的路径段。权限不变。
 
 这是 skill 里的**一个通信环节**，不是 skill 本身。它让 Muse 通过用户自己
 Chrome 里已登录的 ChatGPT / Muse 标签页收发消息：读用页面读取，写用

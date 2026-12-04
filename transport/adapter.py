@@ -112,6 +112,17 @@ DEFINITELY_NOT_SENT = {
     "session_mismatch",
     "authorized_tab_missing",
     "authorization_revoked",
+    # RC15 candidate 5: refused by the native host BEFORE dispatch (the
+    # offset is written before any command leaves the host, so a command
+    # past the durable offset was never forwarded). "dispatch_state_unknown"
+    # is deliberately NOT here: it means the host cannot prove the send was
+    # not dispatched by an earlier process, so the send stays UNCERTAIN.
+    "command_expired",
+    "missing_issued_at",
+    # Candidate 5 (P0-A): the grant was cancelled/stopped/revoked or the chat
+    # changed before the page was given the command.
+    "authorization_cancelled",
+    "chat_identity_changed",
 }
 # Same, as prefixes (the reason follows the colon).
 NOT_SENT_PREFIXES = ("no_tab_for_site", "authorization_invalid:")
@@ -176,6 +187,9 @@ class Adapter:
         os.makedirs(self.nh_dir, exist_ok=True)
         secret = self._read_secret()
         cmd = dict(cmd)
+        # RC15 candidate 5: the host refuses a command older than its TTL, so
+        # a backlog (crashed or stopped host) is never replayed later.
+        cmd.setdefault("issued_at", time.time())
         if secret:
             cmd["auth"] = secret
         with FileLock(self.inbox + ".lock", timeout=10):

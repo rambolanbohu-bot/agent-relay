@@ -1,4 +1,4 @@
-# Agent Relay user guide (RC15 Candidate 4)
+# Agent Relay user guide (RC15 Candidate 5)
 
 Agent Relay passes messages between Muse and ChatGPT in **your own Chrome**. You use your browser and log in as usual; Agent Relay only reads from or sends to the two chats you explicitly authorize.
 
@@ -13,7 +13,7 @@ You do **not** need a separate "clean Chrome", MCP, tab ids, ports, the Native H
    ```
    Stop if it differs from the release notes.
 2. Unzip and double-click `install.bat`. The default location is `%USERPROFILE%\agent-relay-skill`. The installer shows a one-time approval PIN: keep it to yourself and never paste it into an AI chat.
-3. Open `chrome://extensions`, turn on Developer mode, click "Load unpacked" and choose the `transport\extension` folder of the installation. Check that **Agent Relay Browser Adapter 1.0.4** is enabled.
+3. Open `chrome://extensions`, turn on Developer mode, click "Load unpacked" and choose the `transport\extension` folder of the installation. Check that **Agent Relay Browser Adapter 1.0.5** is enabled.
 4. Pin the extension icon to the toolbar (puzzle icon → pin).
 
 ## 2. Log in yourself
@@ -22,9 +22,9 @@ Open and log in to ChatGPT and Muse the way you normally do. Agent Relay never l
 
 ## 3. Choose the chats and authorize them
 
-1. In ChatGPT open **the chat that should take part** (preferably an existing chat whose address contains a chat id).
+1. In ChatGPT open **the chat that should take part**. It must be an existing chat whose address contains a chat id (`chatgpt.com/c/...`). A brand-new chat page (`chatgpt.com/`) cannot be authorized: send the first message yourself, wait until the address shows the chat id, then authorize. On Muse, open the specific chat; the start page cannot be authorized.
 2. Click the Agent Relay icon. The popup says "This tab: a ChatGPT chat, can be authorized".
-3. Click **Authorize this chat**. The popup says "Authorized. Authorizing never sends a message by itself."
+3. Click **Authorize this chat**. The popup first says "Authorizing…", then "Authorized. Authorizing never sends a message by itself." If you press Stop or Revoke meanwhile, or switch chats, it says "Authorization cancelled" and nothing is authorized; just authorize again.
 4. Do the same in the Muse chat that should take part.
 
 The popup shows whether ChatGPT and Muse are authorized and the collaboration status. Other ChatGPT or Muse chats and other websites are never read.
@@ -52,7 +52,7 @@ In the popup:
 
 The coordinator's own pause still works: `run.py pause --project-id <project id>`.
 
-An authorization also ends by itself, and you authorize again, when you switch to another chat, close the tab, reload the page, leave ChatGPT/Muse, restart the browser, reload the extension, or after 12 hours. Agent Relay never moves to another chat on its own.
+An authorization also ends by itself, and you authorize again, when you switch to another chat (even inside the same tab, before the page finished loading), close the tab, reload the page, leave ChatGPT/Muse, restart the browser, reload the extension, or after 12 hours. Agent Relay never moves to another chat on its own.
 
 ## 6. Human checks (e.g. Cloudflare)
 
@@ -60,7 +60,7 @@ If a page asks you to prove you are human, **complete it yourself on the page**.
 
 ## 7. UNCERTAIN
 
-"UNCERTAIN" means Agent Relay cannot confirm whether a message was sent (for example you revoked at the moment of sending). It stops and **never resends automatically**. Check whether the message is in the chat, then reconcile as the coordinator says: `run.py reconcile --project-id <project id>`.
+"UNCERTAIN" means Agent Relay cannot confirm whether a message was sent (for example you revoked or switched chats at the moment of sending, or the local component restarted while a message was being sent). It stops and **never resends automatically**. Check whether the message is in the chat, then reconcile as the coordinator says: `run.py reconcile --project-id <project id>`.
 
 ## 8. Exit, uninstall, roll back
 

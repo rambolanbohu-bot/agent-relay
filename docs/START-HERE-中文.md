@@ -1,6 +1,6 @@
 # Agent Relay RC14 v6 — Windows 中文使用说明
 
-> **RC15 Candidate 4 起(扩展 1.0.4):** 使用前必须在扩展弹窗里授权参加协作的 ChatGPT 聊天和 Muse 聊天;未授权时所有读取和发送都会被拒绝(`not_authorized`)。完整步骤见 [USER-GUIDE-zh.md](USER-GUIDE-zh.md),设计见 [AUTHORIZATION-MODEL.md](AUTHORIZATION-MODEL.md)。下文其余内容是 RC14 v6 的说明。
+> **RC15 Candidate 4 起(扩展 1.0.4;Candidate 5 为扩展 1.0.5):** 使用前必须在扩展弹窗里授权参加协作的 ChatGPT 聊天和 Muse 聊天;未授权时所有读取和发送都会被拒绝(`not_authorized`)。完整步骤见 [USER-GUIDE-zh.md](USER-GUIDE-zh.md),设计见 [AUTHORIZATION-MODEL.md](AUTHORIZATION-MODEL.md)。下文其余内容是 RC14 v6 的说明。
 
 
 > **版本定位：公开测试版（Pre-release）**。本指南介绍真实支持的操作，不将自然语言指令描述成自动触发器。

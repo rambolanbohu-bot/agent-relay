@@ -14,6 +14,19 @@
 //      AUTH_NATIVE_HOST  "1": also run the real native_host.py + adapter.py scenario (Linux)
 //      CONTENT_SOURCE / BG_SOURCE  optional: test other content.js / background.js
 //      AUTH_STOP_AFTER   "unauth": stop after the unauthorized phase (positive control)
+//
+// RC15 candidate 5 adds (skipped with AUTH_STOP_AFTER):
+//  c5_lifecycle  delayed grant receipts (test copy of content.js delays the
+//                activate answer or the whole activate message), stop meanwhile;
+//                SPA chat switch racing an in-flight read with the background's
+//                navigation listener DISABLED in the test copy (layers 1 and 2
+//                must hold on their own). Both sites.
+//  c5_host       (Linux, real native_host.py + adapter.py) the host process is
+//                KILLED while a send waits for its confirmation and restarted by
+//                the extension; the late result is refused, the send stays
+//                UNCERTAIN, nothing is resent, no body is written twice; a REAL
+//                service-worker stop (CDP ServiceWorker.stopAllWorkers from the
+//                popup page, no debugger attached to the worker); extension reload.
 // Output: one JSON document {results: {...}} on stdout.
 import fs from "node:fs";
 import os from "node:os";
@@ -78,8 +91,10 @@ function chatHtml(site, chatId) {
         window.__synth.sends.push(text);
         box.value = "";
         btn.remove(); btn = null;
-        turn("user", text);
-        setTimeout(function () { turn("assistant", "SYNTH-REPLY to " + text); }, 700);
+        // "slowsend" chats render the user turn late (confirmation waits).
+        var slow = location.pathname.indexOf("slowsend") !== -1 ? 2500 : 0;
+        setTimeout(function () { turn("user", text); }, slow);
+        setTimeout(function () { turn("assistant", "SYNTH-REPLY to " + text); }, 700 + slow);
       });
       form.appendChild(btn);
     }
@@ -88,14 +103,44 @@ function chatHtml(site, chatId) {
 </script></body></html>`;
 }
 
-function makeExtension(dir) {
+function patchOnce(src, old, neu, what) {
+  if (src.split(old).length !== 2) throw new Error(what + ": anchor not found once");
+  return src.replace(old, neu);
+}
+
+function makeExtension(dir, opts = {}) {
   fs.cpSync(path.join(REPO, "transport", "extension"), dir, { recursive: true });
   const bg = path.join(dir, "background.js");
-  const src = fs.readFileSync(process.env.BG_SOURCE || bg, "utf-8");
+  let src = fs.readFileSync(process.env.BG_SOURCE || bg, "utf-8");
   const decl = 'var HOST_NAME = "com.agentrelay.host";';
   if (src.split(decl).length !== 2) throw new Error("HOST_NAME declaration not found once");
-  fs.writeFileSync(bg, src.replace(decl, 'var HOST_NAME = "' + HOST + '";'));
+  src = src.replace(decl, 'var HOST_NAME = "' + HOST + '";');
+  if (opts.noNavigationEvents) {
+    // Test copy only: the background never hears about tab navigation, so the
+    // live identity checks (content layer 1, background layer 2) stand alone.
+    src = patchOnce(src, 'chrome.tabs.onUpdated.addListener(function (tabId, info) {\n',
+                    'chrome.tabs.onUpdated.addListener(function (tabId, info) {\n  return;  // TEST COPY\n', "onUpdated");
+  }
+  fs.writeFileSync(bg, src);
   if (process.env.CONTENT_SOURCE) fs.copyFileSync(process.env.CONTENT_SOURCE, path.join(dir, "content.js"));
+  if (opts.delayActivate) {
+    // Test copy only: in chats whose path contains "delayresp" the activate
+    // ANSWER is delayed 1.5 s; with "delaymsg" the whole activate message is
+    // processed 1.5 s late (as if Chrome delivered it late).
+    const ct = path.join(dir, "content.js");
+    let c = fs.readFileSync(ct, "utf-8");
+    c = patchOnce(c, "  chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {\n",
+      "  chrome.runtime.onMessage.addListener(function __onMsg(msg, sender, sendResponse) {\n" +
+      "    if (msg && msg.type === 'activate' && location.pathname.indexOf('delaymsg') !== -1 && !msg.__late) {\n" +
+      "      var late = Object.assign({}, msg, { __late: true });\n" +
+      "      setTimeout(function () { __onMsg(late, sender, sendResponse); }, 1500);\n" +
+      "      return true;\n    }\n" +
+      "    if (msg && msg.type === 'activate' && location.pathname.indexOf('delayresp') !== -1) {\n" +
+      "      var realRespond = sendResponse;\n" +
+      "      sendResponse = function (r) { setTimeout(function () { realRespond(r); }, 1500); };\n    }\n",
+      "content listener");
+    fs.writeFileSync(ct, c);
+  }
 }
 
 function registerNativeHost(profile, root) {
@@ -115,9 +160,9 @@ function registerNativeHost(profile, root) {
   return skill;
 }
 
-async function launch(root, { nativeHost = false, profile } = {}) {
+async function launch(root, { nativeHost = false, profile, ext: extOpts } = {}) {
   const ext = path.join(root, "ext");
-  if (!fs.existsSync(ext)) makeExtension(ext);
+  if (!fs.existsSync(ext)) makeExtension(ext, extOpts || {});
   profile = profile || path.join(root, "profile");
   fs.mkdirSync(profile, { recursive: true });
   const skill = nativeHost ? registerNativeHost(profile, root) : null;
@@ -247,8 +292,10 @@ async function grant(env, w, page, url) {
   const tabHere = await popup.evaluate(() => document.getElementById("tab").textContent);
   if (!disabled) {
     await popup.click("#grant");
-    for (let i = 0; i < 40; i++) {
-      resp = await popup.evaluate(() => document.getElementById("msg").textContent);
+    // Candidate 5: the popup first shows "Authorizing…"; wait for the outcome.
+    for (let i = 0; i < 150; i++) {
+      resp = await popup.evaluate(() => { const m = document.getElementById("msg").textContent;
+                                          return m && m !== t("pending") ? m : null; });
       if (resp) break;
       await sleep(100);
     }
@@ -456,10 +503,196 @@ async function nativeHostScenario() {
   return R;
 }
 
+// --- candidate 5: grant lifecycle and live identity in real Chrome ------------------------
+async function popupTab(env) {
+  // The popup page opened as a tab (no worker attach needed). It uses the same
+  // popup-only API; its own tab is never a chat, so grants name the tab id.
+  const p = await env.browser.newPage();
+  await p.goto("chrome-extension://" + EXT_ID + "/popup.html", { waitUntil: "load" });
+  await sleep(300);
+  return p;
+}
+const ui = (popup, msg) => popup.evaluate((m) => new Promise((r) => chrome.runtime.sendMessage(m, r)), msg);
+const tabIdFromPopup = (popup, url) => popup.evaluate((u) => new Promise((r) => chrome.tabs.query({}, (ts) =>
+  r((ts.find((t) => t.url === u) || {}).id || null))), url);
+
+async function c5LifecycleScenario() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "rc15-c5-"));
+  const env = await launch(root, { ext: { delayActivate: true, noNavigationEvents: true } });
+  const R = partial.c5_lifecycle = {};
+  try {
+    const w = await worker(env);
+    const popup = await popupTab(env);
+    // Delayed grant receipts, stop while waiting (both sites; and a late activate message).
+    const cases = [["chatgpt_delayresp", "https://chatgpt.com/c/delayresp-0001", "chatgpt"],
+                   ["muse_delayresp", "https://muse.ai/chat/delayresp-01", "muse"],
+                   ["chatgpt_delaymsg", "https://chatgpt.com/c/delaymsg-00002", "chatgpt"]];
+    for (const [key, url, site] of cases) {
+      step("c5 " + key);
+      const pg = await openChat(env, url);
+      const tabId = await tabIdFromPopup(popup, url);
+      const pending = ui(popup, { type: "ui_grant", tab_id: tabId });
+      await sleep(300);
+      const stop = await ui(popup, { type: "ui_stop" });
+      const grantResp = await pending;
+      await sleep(2500);   // the delayed answer / message arrives now
+      R[key] = { grant: grantResp, stop, status: (await ui(popup, { type: "ui_status", tab_id: tabId })).sites[site],
+                 diag: await diag(pg), read: await host(w, { type: "read_latest", site }), sends: await synth(pg) };
+      await pg.close();
+    }
+    // SPA switch racing an in-flight read, navigation events disabled (both sites).
+    for (const [site, url, other] of [["chatgpt", "https://chatgpt.com/c/spa00000-0001", "/c/spa00000-0002"],
+                                      ["muse", "https://muse.ai/chat/spa-000001", "/chat/spa-000002"]]) {
+      step("c5 spa " + site);
+      const pg = await openChat(env, url);
+      const tabId = await tabIdFromPopup(popup, url);
+      const g = await ui(popup, { type: "ui_grant", tab_id: tabId });
+      const send = await host(w, { type: "send", site, text: "RC15-C5-SPA-" + site, session_id: "P-SPA-" + site }, 20000);
+      await sleep(1500);
+      const control = await host(w, { type: "read_latest", site, session_id: "P-SPA-" + site });
+      const send2 = await host(w, { type: "send", site, text: "RC15-C5-SPA2-" + site, session_id: "P-SPA-" + site }, 20000);
+      const before = await diag(pg);
+      const postsBefore = (await posts(w)).length;
+      // Read immediately (the reply is not there yet: the read retries) and switch chats meanwhile.
+      await w.evaluate((m) => onHostMessage(m), { type: "read_latest", site, session_id: "P-SPA-" + site, nonce: "spa" + site.padEnd(11, "0") });
+      await sleep(150);
+      await pg.evaluate((p) => { history.pushState({}, "", p); window.__synthBot("SYNTH-OTHER-CHAT-AFTER-SWITCH"); }, other);
+      await sleep(4500);
+      const after = await diag(pg);
+      const newPosts = (await posts(w)).slice(postsBefore);
+      const late = await host(w, { type: "read_latest", site, session_id: "P-SPA-" + site });
+      R["spa_" + site] = { grant: g, send, control_found: control.found === true,
+                           control_has_reply: typeof control.content === "string" && control.content.indexOf("SYNTH-REPLY") === 0,
+                           send2, before, after, race: newPosts.filter((p) => p.nonce === "spa" + site.padEnd(11, "0")),
+                           leaked: JSON.stringify(newPosts).includes("SYNTH-") || JSON.stringify(late).includes("SYNTH-"),
+                           late };
+      await pg.close();
+    }
+    await popup.close();
+  } finally {
+    await env.browser.close().catch(() => {});
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+  return R;
+}
+
+// --- candidate 5: real native host restart, worker stop, extension reload (Linux) ------------
+async function c5HostScenario() {
+  process.env.AUTH_NATIVE_HOST_ACTIVE = "1";
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "rc15-c5-nh-"));
+  const env = await launch(root, { nativeHost: true });
+  const state = path.join(env.skill, "orchestrator", "state", "native_host");
+  const adapterArgs = (args) => [path.join(REPO, "transport", "adapter.py"), "--skill-root", env.skill, ...args];
+  const parse = (out) => { try { return JSON.parse(out.trim().split("\n").pop()); } catch { return { raw: out }; } };
+  const adapter = (...args) => parse(spawnSync(PY, adapterArgs(args), { encoding: "utf-8", timeout: 120000 }).stdout || "");
+  const adapterAsync = (...args) => new Promise((resolve) => {
+    const { spawn } = require_child();
+    const p = spawn(PY, adapterArgs(args));
+    let out = "";
+    p.stdout.on("data", (d) => { out += d; });
+    p.on("close", () => resolve(parse(out)));
+  });
+  const pid = () => { try { return JSON.parse(fs.readFileSync(path.join(state, "heartbeat.json"), "utf-8")).pid; } catch { return null; } };
+  const R = partial.c5_host = {};
+  const text = path.join(root, "msg.txt");
+  try {
+    const A = "https://chatgpt.com/c/slowsend-0001";
+    const pa = await openChat(env, A);
+    await sleep(3000);
+    const popup = await popupTab(env);
+    R.grant = await ui(popup, { type: "ui_grant", tab_id: await tabIdFromPopup(popup, A) });
+    R.pid1 = pid();
+    fs.writeFileSync(text, "RC15-C5-NH-SEND-1");
+    R.send1 = adapter("send", "--site", "chatgpt", "--project-id", "P-C5", "--text-file", text);
+    await sleep(4000);
+    R.read1 = adapter("read_latest", "--site", "chatgpt", "--project-id", "P-C5");
+    // Kill the host while send 2 waits for its confirmation (the page renders the
+    // user turn 2.5 s late); Chrome's port drops, the extension restarts the host.
+    fs.writeFileSync(text, "RC15-C5-NH-SEND-2");
+    step("c5 host kill");
+    const sending = adapterAsync("send", "--site", "chatgpt", "--project-id", "P-C5", "--text-file", text);
+    for (let i = 0; i < 100; i++) {
+      const s = await synth(pa);
+      if (s.sends && s.sends.indexOf("RC15-C5-NH-SEND-2") !== -1) break;
+      await sleep(50);
+    }
+    try { process.kill(R.pid1, "SIGKILL"); R.killed = true; } catch (e) { R.killed = String(e); }
+    R.send2 = await sending;           // waits for the adapter's own timeout
+    R.pid2 = pid();
+    await sleep(3000);
+    R.sends_after_restart = await synth(pa);
+    R.read2 = adapter("read_latest", "--site", "chatgpt", "--project-id", "P-C5");
+    // A real service-worker stop (no debugger attached to the worker).
+    step("c5 worker stop");
+    const cdp = await popup.target().createCDPSession();
+    try {
+      await cdp.send("ServiceWorker.enable");
+      await cdp.send("ServiceWorker.stopAllWorkers");
+      R.worker_stop = "stopAllWorkers";
+    } catch (e) { R.worker_stop = "failed: " + String(e).slice(0, 200); }
+    await cdp.detach().catch(() => {});
+    await sleep(2500);
+    R.pid_after_worker_stop = pid();
+    R.status_after_worker_restart = (await ui(popup, { type: "ui_status" })).sites.chatgpt;   // wakes the worker
+    await sleep(3000);
+    R.pid3 = pid();
+    fs.writeFileSync(text, "RC15-C5-NH-SEND-3");
+    R.send3 = adapter("send", "--site", "chatgpt", "--project-id", "P-C5", "--text-file", text);
+    // Extension reload: every authorization ends.
+    step("c5 reload");
+    await popup.evaluate(() => chrome.runtime.reload()).catch(() => {});
+    await sleep(4000);
+    R.after_reload = { targets: env.browser.targets().map((t) => t.type() + " " + t.url()).filter((u) => u.includes(EXT_ID)),
+                       pid: pid() };
+    try {
+      const p2 = await popupTab(env);
+      R.after_reload.status = (await ui(p2, { type: "ui_status" })).sites.chatgpt;
+      await sleep(2000);
+      R.after_reload.pid2 = pid();
+      await p2.close();
+    } catch (e) { R.after_reload.popup_error = String(e).slice(0, 200); }
+    fs.writeFileSync(text, "RC15-C5-NH-SEND-4");
+    R.send4 = adapter("send", "--site", "chatgpt", "--project-id", "P-C5", "--text-file", text);
+    R.sends_final = await synth(pa);
+    // Disk: each accepted (type, nonce) at most once; each dispatched send nonce once.
+    const ob = fs.existsSync(path.join(state, "outbox.jsonl")) ? fs.readFileSync(path.join(state, "outbox.jsonl"), "utf-8") : "";
+    const seen = {}, dup = [], drops = [];
+    for (const line of ob.split("\n").filter(Boolean)) {
+      const r = JSON.parse(line);
+      if (r.direction === "extension_to_coordinator" && r.envelope && r.envelope.nonce) {
+        const k = r.envelope.type + ":" + r.envelope.nonce;
+        if (seen[k]) dup.push(k);
+        seen[k] = true;
+      }
+      if (r.error === "unsolicited_envelope_dropped") drops.push(r.reason);
+    }
+    const jr = fs.existsSync(path.join(state, "dispatch.jsonl")) ? fs.readFileSync(path.join(state, "dispatch.jsonl"), "utf-8") : "";
+    const jn = jr.split("\n").filter(Boolean).map((l) => JSON.parse(l).nonce);
+    R.disk = { duplicate_accepted: dup, drops, journal_sends: jn.length, journal_unique: new Set(jn).size,
+               reply2_bodies: ob.split("\n").filter((l) => l.includes("SYNTH-REPLY to RC15-C5-NH-SEND-2")).length };
+  } finally {
+    await env.browser.close().catch(() => {});
+    fs.rmSync(root, { recursive: true, force: true });
+    delete process.env.AUTH_NATIVE_HOST_ACTIVE;
+  }
+  return R;
+}
+async function loadChild() { return await import("node:child_process"); }
+let childMod = null;
+function require_child() { return childMod; }
+
 const results = { platform: process.platform, chrome: null };
 try {
-  results.main = await mainScenario();
-  if (process.env.AUTH_NATIVE_HOST === "1") results.native_host = await nativeHostScenario();
+  childMod = await loadChild();
+  // AUTH_ONLY=c5_host|c5_lifecycle: run one candidate-5 scenario (development aid).
+  if (process.env.AUTH_ONLY === "c5_host") results.c5_host = await c5HostScenario();
+  else if (process.env.AUTH_ONLY === "c5_lifecycle") results.c5_lifecycle = await c5LifecycleScenario();
+  else results.main = await mainScenario();
+  if (!process.env.AUTH_ONLY && process.env.AUTH_NATIVE_HOST === "1") results.native_host = await nativeHostScenario();
+  if (!process.env.AUTH_ONLY && !process.env.AUTH_STOP_AFTER && process.env.AUTH_C5 !== "0") {
+    results.c5_lifecycle = await c5LifecycleScenario();
+    if (process.env.AUTH_NATIVE_HOST === "1") results.c5_host = await c5HostScenario();
+  }
 } catch (e) {
   results.error = String(e && e.stack || e).slice(0, 2000);
   results.partial = partial;
