@@ -1,0 +1,100 @@
+{
+  "branch": "kiro/rc15-candidate-5",
+  "ci_for_build_commit": {
+    "core_release_real_chrome_repeat_jobs": "15/15 success on windows-latest and ubuntu-latest (core batches, single-process Windows, clean release directory, real Chrome incl. candidate-5 lifecycle/live-identity scenarios with synthetic pages, Linux real native host kill/restart and service-worker stop, candidate-3 and candidate-4 positive controls, repeat-under-load)",
+    "experimental_jobs": "failed by design at this commit: the acceptance tools still pinned candidate 4; the acceptance-tools commit re-pins them",
+    "first_attempt": true,
+    "note": "GitHub Actions; not a user-machine acceptance",
+    "run": 47244426647,
+    "superseded_build_run": {
+      "commit": "bfdb8222311b8d8495d558d549083d8efb4ccdab",
+      "result": "real-Chrome job failed on both OSes ('onUpdated: anchor not found once': CRLF checkout); all core, release-directory and repeat jobs passed",
+      "run": 47241991782
+    }
+  },
+  "core_tests_inside_built_directory": {
+    "errors": 0,
+    "failures": 0,
+    "run": 480,
+    "skip_reason": "8 need a Git checkout; 18 opt-in real-Chrome tests; 4 positive-control tests need the candidate-3/4 ZIPs (not in a release directory)",
+    "skipped": 30,
+    "tracebacks_in_output": 0
+  },
+  "deterministic_rebuild_identical": true,
+  "diff_from_candidate_4": {
+    "added": 2,
+    "changed": 26,
+    "file": "DIFF-4-TO-5.txt",
+    "removed": 0
+  },
+  "executors_default": "disabled",
+  "extension": {
+    "action_popup": "popup.html",
+    "host_permissions": [
+      "https://chatgpt.com/*",
+      "https://muse.ai/*"
+    ],
+    "id": "jeelmedmciafjnfdpnjgbgipplcddhka",
+    "permissions": [
+      "nativeMessaging",
+      "storage",
+      "tabs"
+    ],
+    "version": "1.0.5"
+  },
+  "fixes": [
+    "P0-A: grant requests with request id, epochs and a 10 s deadline, re-checked after every async step; two-phase activate (arm) / commit; stop and revoke cancel pending requests, uncommitted grant records and commands waiting for page readiness; the page refuses late activate/commit for ended grant ids and disarms without a commit; the popup reports authorization_cancelled, never success",
+    "P0-B: content script checks the live location against the grant's chat_key and expiry before every content-touching step (fail closed); background re-checks the tab URL while waiting for readiness and before relaying any result (chat_identity_changed, no content); page data never queued before the host link; ChatGPT new-chat page not authorizable (adoption window removed); Muse needs an id-like path segment",
+    "P0-C: native host accepts results only for requests dispatched by the current process, consumed once per protocol slot (send: send_result + reply_complete) under a lock before the body is written; session must match; revoke/pause cancel pending page data; offset fsynced and sends journalled (dispatch.jsonl, content-free) before forwarding; unknown dispatch state refuses backlog sends (dispatch_state_unknown, UNCERTAIN); commands carry issued_at and expire after 30 s; incomplete inbox lines wait; rejection records are content-free",
+    "offset crash replay (measured on candidate 4 by fault injection, tests/test_host_replay.py C09): the batch-end offset re-dispatched both sends after a kill inside the forward; fixed by the durable per-command offset",
+    "test-only: authorization_real.mjs test-copy patches accept CRLF sources (superseded build bfdb822 failed the real-Chrome job on that)"
+  ],
+  "freeze_commit": "bf0f63d7f7bf2c721f5cd01f79a7be6e6e2acc79",
+  "host_exe_sha256": "0e6a9748685d48e435a7f07775bdb9ba020f1348661a154b9276e3bc37bf36de",
+  "host_exe_unchanged_from_candidate_4": true,
+  "manifest_copy": "MANIFEST-5.json",
+  "manifest_file_count": 140,
+  "manifest_total_bytes": 2172910,
+  "mcp_evidence_authority": "none",
+  "mcp_required_for_customers": false,
+  "native_host_name_for_acceptance": "com.agentrelay.host.rc15e",
+  "new_permissions": [],
+  "not_in_package": [
+    "experimental/",
+    "candidate/",
+    ".git",
+    ".github",
+    ".gitattributes",
+    ".gitignore"
+  ],
+  "parent_candidate_tools_commit": "f8c8651fb58539c8d2550ae7b9b7000a736b0008",
+  "poc_verified": false,
+  "real_chrome_not_verified": [
+    "real ChatGPT / Muse pages (W15, W16)",
+    "whether Muse can show another chat under the same URL (UAT-06)",
+    "extension reload in real Chrome (the pipe-installed test extension does not come back; simulation only)"
+  ],
+  "software": {
+    "chrome_devtools_mcp": "1.15.0 (diagnostics only; not needed by customers)",
+    "node": "^20.19.0 || ^22.12.0 || >=23 (JS tests, diagnostics)",
+    "python": "3.11+",
+    "third_party_python_packages": "none"
+  },
+  "source_commit": "bf0f63d7f7bf2c721f5cd01f79a7be6e6e2acc79",
+  "source_tree": "a0bd1eaff081f0d0f796e6a1c0e343f460181bd8",
+  "status": "RC15 CANDIDATE 5 - HOLD - NOT A RELEASE - NOT WINDOWS-ACCEPTED",
+  "superseded_unreleased_build": {
+    "commit": "bfdb8222311b8d8495d558d549083d8efb4ccdab",
+    "reason": "the candidate-5 real-Chrome scenarios failed in CI (test-copy patch anchors did not match CRLF checkouts); never committed to candidate/, never handed over",
+    "zip_sha256": "686e1973c7f6198b5f2d84ed5ce58d7dee4f6b18e54e2ecc7634c52cb65fb429"
+  },
+  "supersedes": {
+    "kept": true,
+    "zip_name": "rc15-candidate-4-88ae202.zip",
+    "zip_sha256": "88b2fe9e62f4135c6191ece2f1889d39ccdd67aaed1cb86b5cccb51d4e51b1c0"
+  },
+  "zip_bytes": 710300,
+  "zip_entries": 141,
+  "zip_name": "rc15-candidate-5-bf0f63d.zip",
+  "zip_sha256": "2bc51a1e10b488509f2736e5dd5925e9bc3ec2415d9a31be8e53363ff9b2b53e"
+}

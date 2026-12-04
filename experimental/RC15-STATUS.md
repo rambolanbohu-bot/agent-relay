@@ -230,3 +230,13 @@ Codex 报告 W3 FAIL(`not_listed`)。查明两个 Agent Relay 自身缺陷:诊�
 - 测试稳定性(只改测试):`test_executor_security`(并发测试的写线程失败时会让读线程无限循环,导致 Windows 上 61/150 与 600 秒挂起;成功路径轮询与 0.05 秒竞争)、`test_adapter_nonce`(模拟扩展把空闲超时当 EOF)。即 Candidate 3 报告里登记的两项同类潜在问题。
 - 验收工具:当前候选 4(连接名 `.rc15d`,批次 `evidence\c4\c4-<UTC>`),新增 W15 客户模式授权与隐私;Candidate 1–3 证据只读;`TASKBOOK-3.md` 冻结。交接:`CODEX-HANDOFF-4.md`。
 - 构建 `99a5e10`(ZIP `63c44455…dbfb`)在 Windows 重复负载作业中暴露出测试读线程让 FileLock 写线程超时;只改测试后在 `88ae202` 重建。`99a5e10` 的 ZIP 从未交付,已从 `candidate/` 移除(Git 历史保留)。残余风险:`FileLock` 是轮询式非公平锁,极端频繁的读者理论上可让写者超时(真实读者不会这样循环,产品锁未改)。
+
+## 14. Candidate 5(分支 `kiro/rc15-candidate-5`,HOLD)
+
+- 起因:Candidate 4 Windows 安全预检 Gate A FAIL(W0、W1、W2、W10、W13 PASS;Gate B、C BLOCKED;NOT_ACCEPTED):P0-A 停止/撤销后迟到的授权回执仍生效(4/4);P0-B 单页应用切换聊天时读取先于导航事件(两站);P0-C Native Host 重启后接受历史结果、同一读取结果写两次。Candidate 4 的结论与证据不改。
+- 修复(构建提交 `bf0f63d`):授权请求生命周期与两段式 activate/commit;内容脚本与后台的实时聊天身份;ChatGPT 新聊天页不可授权、Muse 需 ID 样路径;Native Host 每进程请求表、按协议槽位消费、派发前持久化(偏移 fsync + `dispatch.jsonl`)、命令 30 秒过期、状态不明拒绝。设计:`docs/AUTHORIZATION-MODEL.md` 3.1、4.1、5。
+- 偏移崩溃重放:在 Candidate 4 代码上故障注入实测复现(在转发中途杀死 Host,重启后两条 send 都被再次派发);Candidate 5 不再派发。证据:`experimental/RC15-CANDIDATE-5-EVIDENCE.md`。
+- ZIP `rc15-candidate-5-bf0f63d.zip`,SHA-256 `2bc51a1e…b53e`,两次构建一致;构建目录核心测试 480 项 0 失败。扩展 1.0.5,权限不变,exe 不变。
+- 首个构建 `bfdb822`(ZIP `686e1973…b429`)在 CI 真实 Chrome 作业失败(测试副本的补丁锚点不认 CRLF 检出),只改测试后在 `bf0f63d` 重建;`bfdb822` 的 ZIP 从未提交、从未交付。
+- 验收工具:当前候选 5(连接名 `.rc15e`,批次 `evidence\c5\c5-<UTC>`,工作目录 `$Root\c5\`);W15 增加安全预检 U13–U18;新增 W16 真实客户 UAT-00 至 UAT-09;Candidate 1–4 证据只读;`TASKBOOK-4.md` 冻结。交接:`CODEX-HANDOFF-5.md`。
+- 残余风险:Muse 身份是 URL 启发式(UAT-06 决定能否启用);Host 重启时进行中的 send 一律 UNCERTAIN;真实 Chrome 中扩展重新加载只在模拟中验证;`issued_at` 依赖本机时钟。

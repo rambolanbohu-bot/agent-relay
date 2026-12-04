@@ -25,13 +25,19 @@ sys.path.insert(0, os.path.join(REPO, "tests"))
 
 from devtools_redact import find_leaks  # noqa: E402
 
-TASKS = tuple("W%d" % n for n in range(1, 16))   # W15 (customer-mode authorization) from candidate 4
+# W15 (customer-mode authorization) from candidate 4; W16 (real-customer UAT-00..UAT-09 on the
+# real sites, user + Codex) from candidate 5.
+TASKS = tuple("W%d" % n for n in range(1, 17))
 
 
 def tasks_for(candidate):
-    """The tasks a candidate's verdict requires: W15 exists from candidate 4 on, so earlier
-    candidates' verdicts are computed exactly as before."""
-    return TASKS if candidate not in ("1", "2", "3") else TASKS[:14]
+    """The tasks a candidate's verdict requires: W15 exists from candidate 4 on and W16 from
+    candidate 5 on, so earlier candidates' verdicts are computed exactly as before."""
+    if candidate in ("1", "2", "3"):
+        return TASKS[:14]
+    if candidate == "4":
+        return TASKS[:15]
+    return TASKS
 STATUSES = ("PASS", "FAIL", "NOT_RUN", "BLOCKED")
 ACCEPTANCE_BASELINE = "6fb9e7ba1b09872da9ae677d38f2a00aa933099a"
 # Published candidate identities. Pinned here, never read from editable files.
@@ -48,9 +54,12 @@ CANDIDATES = {
     "4": {"zip": "rc15-candidate-4-88ae202.zip",
           "sha256": "88b2fe9e62f4135c6191ece2f1889d39ccdd67aaed1cb86b5cccb51d4e51b1c0",
           "build_commit": "88ae202393c086bd68c10ce5e54ada18ad609e95", "host_name": "com.agentrelay.host.rc15d"},
+    "5": {"zip": "rc15-candidate-5-bf0f63d.zip",
+          "sha256": "2bc51a1e10b488509f2736e5dd5925e9bc3ec2415d9a31be8e53363ff9b2b53e",
+          "build_commit": "bf0f63d7f7bf2c721f5cd01f79a7be6e6e2acc79", "host_name": "com.agentrelay.host.rc15e"},
 }
-CURRENT_CANDIDATE = "4"            # the only candidate this harness writes evidence for
-BATCHED = ("2", "3", "4")          # candidates whose evidence lives in acceptance batches
+CURRENT_CANDIDATE = "5"            # the only candidate this harness writes evidence for
+BATCHED = ("2", "3", "4", "5")     # candidates whose evidence lives in acceptance batches
 CANDIDATE_ZIP = CANDIDATES["1"]["zip"]          # candidate 1 (historical) names kept for older callers
 CANDIDATE_SHA256 = CANDIDATES["1"]["sha256"]
 # Paths whose content is the package; must be unchanged since the candidate's build commit.
@@ -340,7 +349,8 @@ def load_results(root, date=None):
 
 
 def verdict(results, identity=None, leaks=(), tasks=None):
-    """ACCEPTED only when W0 and every required task (W1-W15 for candidate 4, W1-W14 before)
+    """ACCEPTED only when W0 and every required task (W1-W16 for candidate 5, W1-W15 for
+    candidate 4, W1-W14 before)
     is a PASS recorded on Windows, every result carries the expected candidate identity (and
     batch), and the evidence scan is clean."""
     rows, accepted = [], True
@@ -1019,8 +1029,9 @@ def check_installed_identity(install_dir, zip_path, host_name="com.agentrelay.ho
 
 
 # Extension identity for candidates 2 and 3 (P0-A: bounded reconnects need chrome.storage.session).
-# Extension version per candidate (candidate 4: user authorization popup, 1.0.4).
-EXTENSION_VERSION_BY_CANDIDATE = {"2": "1.0.3", "3": "1.0.3", "4": "1.0.4"}
+# Extension version per candidate (candidate 4: user authorization popup, 1.0.4;
+# candidate 5: grant lifecycle and live chat identity, 1.0.5).
+EXTENSION_VERSION_BY_CANDIDATE = {"2": "1.0.3", "3": "1.0.3", "4": "1.0.4", "5": "1.0.5"}
 EXPECTED_EXTENSION_VERSION = EXTENSION_VERSION_BY_CANDIDATE[CURRENT_CANDIDATE]
 EXPECTED_EXTENSION_PERMISSIONS = ("nativeMessaging", "storage", "tabs")
 EXPECTED_HOST_PERMISSIONS = ("https://chatgpt.com/*", "https://muse.ai/*")
@@ -1681,8 +1692,8 @@ def build_parser():
     parser.add_argument("--root", required=True)
     parser.add_argument("--simulate", action="store_true", help="unit tests only; labels results 'simulated'")
     parser.add_argument("--candidate", choices=sorted(CANDIDATES), default=CURRENT_CANDIDATE,
-                        help="4 = current acceptance (default); 1, 2 and 3 = read their historical evidence only")
-    parser.add_argument("--batch", default=None, help="batch id, e.g. c4-<UTC> (default: evidence/c<N>/CURRENT)")
+                        help="5 = current acceptance (default); 1-4 = read their historical evidence only")
+    parser.add_argument("--batch", default=None, help="batch id, e.g. c5-<UTC> (default: evidence/c<N>/CURRENT)")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("env", help="W0; starts a new candidate-2 batch unless --batch is given").set_defaults(fn=cmd_env)
     sub.add_parser("batch", help="print the current batch id and directory").set_defaults(fn=cmd_batch)
@@ -1758,7 +1769,8 @@ def build_parser():
     p.add_argument("--install-dir", required=True)
     p.add_argument("--zip", required=True)
     p.add_argument("--host-name", default=None,
-                   help="connection name; default: the candidate's own (4: com.agentrelay.host.rc15d, "
+                   help="connection name; default: the candidate's own (5: com.agentrelay.host.rc15e, "
+                        "4: .rc15d, "
                         "3: .rc15c, 2: .rc15b, 1: .rc15)")
     p.add_argument("--ext-dir", default=None, help="the extension directory Chrome loads ($Ext)")
     p.set_defaults(fn=cmd_ident)

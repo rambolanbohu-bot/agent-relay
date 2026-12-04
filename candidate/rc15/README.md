@@ -32,3 +32,12 @@
 - `MANIFEST-4.json` (copy of the ZIP's), `FILE-LIST-4.txt`, `DIFF-3-TO-4.txt` (8 added, 24 changed, 0 removed), `BUILD-INFO-4.json`.
 - P0-A and P0-B fixed: explicit user authorization from the extension popup, dormant content script, chat-level grants, verified data boundaries. Extension 1.0.4, same id, no new permission; Native Host exe unchanged. Connection name `com.agentrelay.host.rc15d`.
 - Still HOLD: not a release, not Windows-accepted. Executors disabled, `poc_verified=false`. Acceptance task book: `experimental/windows-handoff/CODEX-HANDOFF-4.md`.
+
+## Candidate 5 (supersedes candidate 4 for acceptance; candidates 1-4 are kept unchanged)
+
+- `rc15-candidate-5-bf0f63d.zip`: built twice from the fixed commit `bf0f63d7f7bf2c721f5cd01f79a7be6e6e2acc79` (branch `kiro/rc15-candidate-5`); both builds were byte-identical.
+- `rc15-candidate-5-bf0f63d.zip.sha256`: `2bc51a1e10b488509f2736e5dd5925e9bc3ec2415d9a31be8e53363ff9b2b53e`.
+- `MANIFEST-5.json` (copy of the ZIP's), `FILE-LIST-5.txt`, `DIFF-4-TO-5.txt` (2 added, 26 changed, 0 removed), `BUILD-INFO-5.json`.
+- Fixes the three P0 defects of the candidate-4 Windows safety pre-check: late grant after stop/revoke (grant request lifecycle, two-phase activate/commit), reads racing an SPA chat switch (live chat identity in the content script and the background), native host replay (per-process request table, consumption per protocol slot, durable dispatch before forwarding, command expiry). Extension 1.0.5, same id, no new permission; Native Host exe unchanged. Connection name `com.agentrelay.host.rc15e`.
+- The first candidate-5 build `bfdb822` (ZIP `686e1973…b429`) failed the real-Chrome CI job (CRLF test anchors), was never committed here and never handed over.
+- Still HOLD: not a release, not Windows-accepted. Executors disabled, `poc_verified=false`. Acceptance task book: `experimental/windows-handoff/CODEX-HANDOFF-5.md`.
