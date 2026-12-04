@@ -122,16 +122,35 @@ class _Base(unittest.TestCase):
 class B_MultipleHosts(_Base):
     """Two real host processes on the same state directory."""
 
+    def _both_settled(self, hosts, tag):
+        """Readiness by state, not by a sleep: a ping is appended, and each host has
+        settled once it forwarded that ping (it loaded its state and is dispatching)
+        or exited (refused by the lock). Without the lock both hosts forward the ping,
+        so the send that follows meets two dispatching hosts every time (this is what
+        makes mutation M17 detectable regardless of how fast a host starts)."""
+        n = "ping-ready-" + tag
+        self.append(self.cmd("ping", n))
+        deadline = time.time() + 30
+        for h in hosts:
+            while time.time() < deadline:
+                if h.proc.poll() is not None:
+                    break
+                m = h.forwarded(0.2)
+                if m is not None and m.get("nonce") == n:
+                    break
+            else:
+                self.fail("host neither dispatched the readiness ping nor exited within 30 s")
+
     def test_B1_two_live_hosts_never_both_dispatch_a_send(self):
         h1, h2 = self.start(), self.start()
-        time.sleep(1.0)
+        self._both_settled((h1, h2), "b1")
         self.append(self.cmd("send", "s-b1"))
         got = [m.get("nonce") for m in h1.drain(3.0)] + [m.get("nonce") for m in h2.drain(0.5)]
         self.assertEqual(got.count("s-b1"), 1, "the same send was dispatched by %d hosts" % got.count("s-b1"))
 
     def test_B2_two_live_hosts_offset_and_journal_stay_consistent(self):
         h1, h2 = self.start(), self.start()
-        time.sleep(1.0)
+        self._both_settled((h1, h2), "b2")
         for i in range(8):
             self.append(self.cmd("send", "s-b2-%d" % i))
             time.sleep(0.15)
