@@ -38,6 +38,7 @@ PKG = os.path.dirname(HERE)
 NEEDED = ("RC15_REAL_ENTRY", "RC15_REAL_CHROME")
 C3_ZIP = os.path.join(PKG, "candidate", "rc15", "rc15-candidate-3-2ae459d.zip")
 C4_ZIP = os.path.join(PKG, "candidate", "rc15", "rc15-candidate-4-88ae202.zip")
+C5_ZIP = os.path.join(PKG, "candidate", "rc15", "rc15-candidate-5-bf0f63d.zip")
 CONFIGURED = all(os.environ.get(k) for k in NEEDED) and shutil.which("node")
 if os.environ.get("RC15_REAL_REQUIRED") and not CONFIGURED:
     raise RuntimeError("RC15_REAL_REQUIRED is set but RC15_REAL_ENTRY / RC15_REAL_CHROME / node are missing")
@@ -211,6 +212,67 @@ class RealAuthorization(unittest.TestCase):
         # reloaded test extension does not come back under Puppeteer)
         self.assertFalse(h["send4"]["ok"])
         self.assertNotIn("RC15-C5-NH-SEND-4", h["sends_final"]["sends"])
+
+
+    # --- candidate 6 ---------------------------------------------------------------
+    def test_c6_first_async_grant_boundary(self):
+        for site in ("chatgpt", "muse"):
+            x = self.r["c6_lifecycle"]["first_get_" + site]
+            for key in ("afterStop", "afterSwitch"):
+                y = x[key]
+                self.assertNotEqual(y["grant"].get("ok"), True, (site, key))
+                self.assertFalse(y["status"]["authorized"] or y["status"]["pending"], (site, key))
+                self.assertFalse(y["diag"]["active"] or y["diag"]["armed"], (site, key))
+                self.assertEqual(y["diag"]["counts"]["reply_reads"] + y["diag"]["counts"]["hashes"], 0, (site, key))
+                self.assertEqual(y["read"]["error"], "not_authorized", (site, key))
+            self.assertEqual(x["afterSwitch"]["sends"]["sends"], [])
+
+    def test_c6_pause_and_quick_resume_never_revive_a_pending_send(self):
+        for site in ("chatgpt", "muse"):
+            x = self.r["c6_lifecycle"]["pause_" + site]
+            self.assertTrue(x["grant"]["ok"])
+            self.assertTrue(x["paused"]["ok"] and x["paused"]["paused"] and x["paused"]["pages_confirmed"], x["paused"])
+            self.assertEqual((x["old"]["delivery"], x["old"]["error"]), ("not_sent", "paused_by_user"), site)
+            self.assertEqual(x["sendsAfterPause"]["sends"], [], site)
+            self.assertTrue(x["fresh"]["ok"], site)                            # new work after the resume runs
+            self.assertEqual(x["sendsFinal"]["sends"], ["RC15-C6-AFTER-" + site])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "native host scenario registers a POSIX host script")
+    def test_c6_second_host_and_two_way_relay(self):
+        h = self.r["c6_host"]
+        self.assertTrue(all(g["ok"] for g in h["grants"]))
+        self.assertEqual(h["second_host"], {"status": 3, "busy": True})       # refused, dispatched nothing
+        self.assertEqual([(r["site"], r["send_ok"], r["read_found"], r["content"]) for r in h["relay"]],
+                         [("chatgpt", True, True, "SYNTH-REPLY to RC15-C6-RELAY-1"),
+                          ("muse", True, True, "SYNTH-REPLY to RC15-C6-RELAY-2"),
+                          ("chatgpt", True, True, "SYNTH-REPLY to RC15-C6-RELAY-3")])
+        self.assertEqual((h["read_again"]["ok"], h["read_again"]["found"], h["read_again"]["reason"]),
+                         (True, False, "reply_already_consumed"))
+        self.assertEqual(h["sends"]["chatgpt"]["sends"], ["RC15-C6-RELAY-1", "RC15-C6-RELAY-3"])
+        self.assertEqual(h["sends"]["muse"]["sends"], ["RC15-C6-RELAY-2"])
+        self.assertEqual(h["duplicate_accepted"], [])
+
+
+@unittest.skipUnless(CONFIGURED and os.path.isfile(C5_ZIP), "real Chrome or candidate 5 ZIP not available")
+class RealPositiveControlCandidate5(unittest.TestCase):
+    """Candidate 5 in the same real-Chrome scenario must show the first-async and pause defects."""
+
+    def test_candidate_5_first_async_grant_and_pause(self):
+        tmp = tempfile.mkdtemp(prefix="rc15-c5-real-")
+        try:
+            with zipfile.ZipFile(C5_ZIP) as zf:
+                for name in ("background.js", "content.js"):
+                    with open(os.path.join(tmp, name), "wb") as handle:
+                        handle.write(zf.read("transport/extension/" + name))
+            r = run_real(BG_SOURCE=os.path.join(tmp, "background.js"),
+                         CONTENT_SOURCE=os.path.join(tmp, "content.js"), AUTH_ONLY="c6_lifecycle")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        c = r.get("c6_lifecycle") or r["partial"]["c6_lifecycle"]
+        stop = c["first_get_chatgpt"]["afterStop"]
+        self.assertTrue(stop["grant"].get("ok") is True or stop["status"]["authorized"], stop)   # granted after stop
+        p = c["pause_chatgpt"]
+        self.assertIn("RC15-C6-PAUSED-chatgpt", p["sendsAfterPause"]["sends"] + p["sendsFinal"]["sends"])  # clicked after pause
 
 
 @unittest.skipUnless(CONFIGURED and os.path.isfile(C4_ZIP), "real Chrome or candidate 4 ZIP not available")

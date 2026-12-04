@@ -1,5 +1,5 @@
 /**
- * Agent Relay Browser Adapter — background service worker (RC15 candidate 5, extension 1.0.5).
+ * Agent Relay Browser Adapter — background service worker (RC15 candidate 6, extension 1.0.6).
  *
  * Routes messages between the content scripts (chatgpt.com / muse.ai tabs)
  * and the native host (transport/native_host.py) over Chrome Native
@@ -282,6 +282,12 @@ var POPUP_PATH = "popup.html";
 var grants = {};            // site key -> grant (at most one chat per site)
 var genCounter = 0;         // generations are never reused (persisted)
 var paused = false;         // user pause from the popup: no send, no read
+// Candidate 6 (E): every pause or resume starts a new pause epoch. A command
+// carries the epoch it was dispatched in; anything from an earlier epoch is
+// cancelled for good, so a quick resume cannot revive a task begun before the
+// pause. Persisted (monotonic) so a worker restart never goes back.
+var pauseEpoch = 0;
+var PAUSE_ACK_TIMEOUT_MS = 2000;
 var lastRevoked = {};       // site key -> {reason, at} (status only)
 var grantsReady = false;
 var grantsCleared = false;  // lifecycle reset happened while loading
@@ -294,6 +300,11 @@ var GRANT_REQUEST_TIMEOUT_MS = 10000;
 var pendingGrant = {};      // site key -> current request
 var authEpoch = 0;          // bumped by stop and lifecycle resets
 var siteEpoch = { chatgpt: 0, muse: 0 };  // bumped by a user revoke of the site
+// Review A: a request exists from the moment the popup asks, BEFORE the first
+// asynchronous call; its epochs are captured then and never re-read later.
+var grantSeq = 0;                          // order of user requests (newest wins)
+var earlyGrant = {};                       // seq -> request whose site is not known yet
+var siteLatestSeq = { chatgpt: 0, muse: 0 };
 
 function randomHex(bytes) {
   var a = new Uint8Array(bytes);
@@ -360,7 +371,7 @@ function saveGrants() {
   var area = linkArea();
   if (!area) return;
   var value = {};
-  value[GRANTS_KEY] = { grants: grants, gen: genCounter, paused: paused };
+  value[GRANTS_KEY] = { grants: grants, gen: genCounter, paused: paused, pause_epoch: pauseEpoch };
   try { area.set(value, function () {}); } catch (e) { log("grants not saved: " + e.message); }
 }
 
@@ -370,6 +381,7 @@ function clearGrants(reason) {
   for (var k in grants) notifyDeactivate(grants[k]);
   grants = {};
   paused = false;
+  pauseEpoch += 1;
   grantsCleared = true;
   genCounter += 1;
   saveGrants();
@@ -392,6 +404,7 @@ function loadGrants(done) {
       if (saved && typeof saved === "object" && !grantsCleared) {
         genCounter = Math.max(genCounter, Number(saved.gen) || 0);
         paused = saved.paused === true;
+        pauseEpoch = Math.max(pauseEpoch, Number(saved.pause_epoch) || 0);
         var list = saved.grants && typeof saved.grants === "object" ? saved.grants : {};
         for (var k in list) {
           var g = list[k];
@@ -481,12 +494,14 @@ chrome.tabs.onReplaced.addListener(function (addedId, removedId) {
 chrome.tabs.onUpdated.addListener(function (tabId, info) {
   if (!info || typeof info.url !== "string") return;
   var url = info.url;
+  Object.keys(earlyGrant).forEach(function (k) {
+    if (earlyGrant[k] && earlyGrant[k].tabId === tabId) cancelEarly(earlyGrant[k], "chat_changed");
+  });
   Object.keys(pendingGrant).forEach(function (k) {
     var r = pendingGrant[k];
-    if (r && r.tabId === tabId) {
-      var id = chatIdentity(r.site, url);
-      if (!id.ok || id.key !== r.chat_key) cancelRequest(r, "chat_changed");
-    }
+    // Candidate 6: ANY navigation of the tab ends a pending request, also a
+    // switch away and back to the same chat (the request is not resumed).
+    if (r && r.tabId === tabId) cancelRequest(r, "chat_changed");
   });
   afterGrantsReady(function () {
     forEachGrantOnTab(tabId, function (k, g) {
@@ -558,6 +573,11 @@ function relayResult(tabId, msg, g, siteKey, resp, err, stillOk) {
                    error: "authorization_revoked" });
       return;
     }
+    if ((paused || msg.pause_epoch !== pauseEpoch) && msg.type === "read_latest") {
+      // Review E: paused while the page was answering: no page text is relayed.
+      sendToHost({ type: "read_result", nonce: msg.nonce || null, ok: false, found: false, error: "paused_by_user" });
+      return;
+    }
     var out = Object.assign({}, resp);
     // Only a read_latest result may carry chat text (the reply to our send).
     if (msg.type !== "read_latest") delete out.content;
@@ -621,6 +641,10 @@ function dispatchBoundTab(tab, msg, siteKey, g) {
     if (settled) return;
     if (validGrant(siteKey) !== g || g.grant_id !== msg.grant_id || g.generation !== msg.generation) {
       finish("authorization_cancelled");
+      return;
+    }
+    if ((paused || msg.pause_epoch !== pauseEpoch) && (msg.type === "send" || msg.type === "read_latest")) {
+      finish("paused_by_user");
       return;
     }
     chrome.tabs.get(tab.id, function (current) {
@@ -711,6 +735,7 @@ function routeHostCommand(msg) {
     cmd.grant_id = g.grant_id;
     cmd.generation = g.generation;
     cmd.chat_key = g.chat_key;
+    cmd.pause_epoch = pauseEpoch;
     if (msg.type === "send") {
       g.active_send = typeof msg.nonce === "string" ? msg.nonce : null;
       g.last_activity = Date.now();
@@ -822,11 +847,14 @@ function onReplyComplete(msg, sender) {
 // --- popup requests (the only way a grant is made) -------------------------------
 function handleUi(msg, reply) {
   if (msg.type === "ui_status") { uiStatus(msg.tab_id, reply); return; }
-  if (msg.type === "ui_grant") { uiGrant(msg.tab_id, reply); return; }
+  if (msg.type === "ui_grant") { uiGrant(msg.tab_id, reply, msg.expected_url); return; }
   if (msg.type === "ui_revoke") {
     var done = 0;
     // Candidate 5: a revoke also cancels any grant still being made for this
     // tab or site (waiting for identify, activate or commit).
+    Object.keys(earlyGrant).forEach(function (k) {
+      if (earlyGrant[k] && earlyGrant[k].tabId === msg.tab_id) { cancelEarly(earlyGrant[k], "revoked_by_user"); done++; }
+    });
     Object.keys(pendingGrant).forEach(function (k) {
       var r = pendingGrant[k];
       if (r && (r.tabId === msg.tab_id || k === msg.site)) {
@@ -844,10 +872,30 @@ function handleUi(msg, reply) {
   }
   if (msg.type === "ui_pause") {
     paused = msg.paused === true;
+    pauseEpoch += 1;
     saveGrants();
     log(paused ? "collaboration paused by the user" : "collaboration resumed by the user");
     sendToHost({ type: "authorization_event", event: paused ? "paused" : "resumed", reason: "user" });
-    reply({ ok: true, paused: paused });
+    // From here on the background dispatches and relays nothing of an earlier
+    // epoch. The pages are told too (a send still before its click stops); the
+    // popup is answered once every granted page confirmed, or after a timeout
+    // with pages_confirmed:false (a click already under way may then end UNCERTAIN).
+    var epoch = pauseEpoch, keys = Object.keys(grants), left = keys.length, confirmed = 0, answered = false;
+    function answer() {
+      if (answered) return;
+      answered = true;
+      reply({ ok: true, paused: paused, pause_epoch: epoch, pages_confirmed: confirmed === keys.length });
+    }
+    if (!left) { answer(); return; }
+    setTimeout(answer, PAUSE_ACK_TIMEOUT_MS);
+    keys.forEach(function (k) {
+      var pg = grants[k];
+      tabMessage(pg, { type: "pause", grant_id: pg.grant_id, generation: pg.generation, paused: paused,
+                       pause_epoch: epoch }, function (resp, err) {
+        if (!err && resp && resp.ok === true && resp.pause_epoch >= epoch) confirmed++;
+        if (--left === 0) answer();
+      });
+    });
     return;
   }
   if (msg.type === "ui_stop") {
@@ -855,6 +903,7 @@ function handleUi(msg, reply) {
     cancelAllRequests("stopped_by_user");
     Object.keys(grants).forEach(function (k) { revoke(k, "stopped_by_user"); });
     paused = false;
+    pauseEpoch += 1;
     saveGrants();
     reply({ ok: true });
     return;
@@ -918,10 +967,21 @@ function cancelRequest(req, reason) {
 }
 
 function cancelAllRequests(reason) {
+  Object.keys(earlyGrant).forEach(function (k) { cancelEarly(earlyGrant[k], reason); });
   Object.keys(pendingGrant).forEach(function (k) { cancelRequest(pendingGrant[k], reason); });
 }
 
+function cancelEarly(e, reason) {
+  if (!e || e.done) return;
+  e.done = true;
+  delete earlyGrant[e.seq];
+  e.reply({ ok: false, error: "authorization_cancelled", reason: reason });
+}
+
 function cancelRequestsOnTab(tabId, reason) {
+  Object.keys(earlyGrant).forEach(function (k) {
+    if (earlyGrant[k] && earlyGrant[k].tabId === tabId) cancelEarly(earlyGrant[k], reason);
+  });
   Object.keys(pendingGrant).forEach(function (k) {
     if (pendingGrant[k] && pendingGrant[k].tabId === tabId) cancelRequest(pendingGrant[k], reason);
   });
@@ -941,22 +1001,50 @@ function failRequest(req, error) {
   req.reply({ ok: false, error: error });
 }
 
-function uiGrant(tabId, reply) {
+function uiGrant(tabId, reply, expectedUrl) {
   if (typeof tabId !== "number") { reply({ ok: false, error: "no_active_tab" }); return; }
+  // Candidate 6 (A): the target chat is REQUIRED and fixed at the click: the URL
+  // Chrome gave the popup for the tab the user looked at. Without it, refuse.
+  if (typeof expectedUrl !== "string" || !expectedUrl) { reply({ ok: false, error: "target_chat_missing" }); return; }
+  var targetSite = siteOfUrl(expectedUrl);
+  if (!targetSite) { reply({ ok: false, error: "unsupported_site" }); return; }
+  var target = chatIdentity(targetSite, expectedUrl);
+  if (!target.ok) { reply({ ok: false, error: target.reason }); return; }
+  // One deadline for every stage of this request; registered before any async call.
+  var early = { seq: ++grantSeq, tabId: tabId, site: targetSite, chat_key: target.key, authEpoch: authEpoch,
+                siteEpochs: { chatgpt: siteEpoch.chatgpt, muse: siteEpoch.muse },
+                deadline: Date.now() + GRANT_REQUEST_TIMEOUT_MS, done: false, reply: reply };
+  earlyGrant[early.seq] = early;
+  siteLatestSeq[targetSite] = early.seq;          // the newest click for this site wins
+  setTimeout(function () { cancelEarly(early, "grant_request_timeout"); }, GRANT_REQUEST_TIMEOUT_MS);
   chrome.tabs.get(tabId, function (tab) {
+    if (early.done) return;                       // cancelled (and answered) meanwhile
+    delete earlyGrant[early.seq];
+    early.done = true;
     if (chrome.runtime.lastError || !tab) { reply({ ok: false, error: "no_active_tab" }); return; }
     var siteKey = siteOfUrl(tab.url || "");
     if (!siteKey) { reply({ ok: false, error: "unsupported_site" }); return; }
     var id = chatIdentity(siteKey, tab.url);
     if (!id.ok) { reply({ ok: false, error: id.reason }); return; }
+    // The chat the user saw when clicking must still be the one in the tab.
+    if (siteKey !== early.site || id.key !== early.chat_key) { reply({ ok: false, error: "chat_changed" }); return; }
+    if (early.authEpoch !== authEpoch || early.siteEpochs[siteKey] !== siteEpoch[siteKey] ||
+        Date.now() >= early.deadline) {
+      reply({ ok: false, error: "authorization_cancelled", reason: "no_longer_valid" });
+      return;
+    }
+    if (siteLatestSeq[siteKey] !== early.seq) {   // a newer user request for this site exists
+      reply({ ok: false, error: "authorization_cancelled", reason: "superseded" });
+      return;
+    }
     if (pendingGrant[siteKey]) cancelRequest(pendingGrant[siteKey], "superseded");
-    var req = { request_id: randomHex(16), site: siteKey, tabId: tabId, chat_key: id.key,
-                authEpoch: authEpoch, siteEpoch: siteEpoch[siteKey], state: "pending",
-                deadline: Date.now() + GRANT_REQUEST_TIMEOUT_MS, done: false, g: null,
+    var req = { request_id: randomHex(16), site: siteKey, tabId: tabId, chat_key: id.key, seq: early.seq,
+                authEpoch: early.authEpoch, siteEpoch: early.siteEpochs[siteKey], state: "pending",
+                deadline: early.deadline, done: false, g: null,
                 nonce: randomHex(16), reply: reply, timer: null };
     pendingGrant[siteKey] = req;
     req.timer = setTimeout(function () { cancelRequest(req, "grant_request_timeout"); },
-                           GRANT_REQUEST_TIMEOUT_MS);
+                           Math.max(0, early.deadline - Date.now()));
     // Learn the document from Chrome (sender.documentId of the page's answer).
     pendingIdentify[req.nonce] = { tabId: tabId, req: req, done: function (documentId, urlNow) {
       if (!requestLive(req)) { cancelRequest(req, "no_longer_valid"); return; }
@@ -971,6 +1059,7 @@ function uiGrant(tabId, reply) {
       req.g = g;
       req.state = "armed";
       tabMessage(g, { type: "activate", grant_id: g.grant_id, generation: g.generation,
+                      pause_epoch: pauseEpoch, paused: paused,
                       chat_key: g.chat_key, expires_at: g.expires_at }, function (resp, err) {
         if (!requestLive(req)) { cancelRequest(req, "no_longer_valid"); notifyDeactivate(g); return; }
         if (err || !resp || resp.ok !== true || resp.grant_id !== g.grant_id) {
@@ -981,6 +1070,11 @@ function uiGrant(tabId, reply) {
           if (!requestLive(req)) { cancelRequest(req, "no_longer_valid"); notifyDeactivate(g); return; }
           if (chrome.runtime.lastError || !now2) { failRequest(req, "no_active_tab"); return; }
           if (grantMatchesUrl(g, now2.url) !== "ok") { failRequest(req, "chat_changed"); return; }
+          if (grants[siteKey] && (grants[siteKey].request_seq || 0) > req.seq) {
+            failRequest(req, "authorization_cancelled");
+            return;
+          }
+          g.request_seq = req.seq;
           if (grants[siteKey]) revoke(siteKey, "replaced_by_new_grant");
           g.state = "committing";
           grants[siteKey] = g;

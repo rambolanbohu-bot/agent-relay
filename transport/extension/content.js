@@ -1,5 +1,5 @@
 /**
- * Agent Relay Browser Adapter — content script (RC15 candidate 5, extension 1.0.5).
+ * Agent Relay Browser Adapter — content script (RC15 candidate 6, extension 1.0.6).
  *
  * RC15 CANDIDATE 5 (P0-A, P0-B): "activate" only ARMS the document; it starts
  * reading nothing until "commit" arrives (and disarms itself without one).
@@ -265,6 +265,21 @@
       return false;
     }
     return true;
+  }
+  // Candidate 6 (E): pause epochs. The background starts a new epoch at every
+  // pause and resume and stamps each command with the epoch it was dispatched
+  // in. A command (op) is halted for good once the activation is paused or has
+  // moved to another epoch: a quick resume starts new work, it never revives
+  // work begun before the pause. Out-of-order notices are ignored (only a
+  // higher epoch is applied).
+  function opFor(a, msg) {
+    var e = msg && typeof msg.pause_epoch === "number" ? msg.pause_epoch : null;
+    if (e === null) return { epoch: a.pauseEpoch };
+    if (e > a.pauseEpoch) { a.pauseEpoch = e; a.paused = false; }   // the background dispatched it unpaused
+    return { epoch: e };
+  }
+  function halted(a, op) {
+    return !!a && (a.paused === true || (!!op && a.pauseEpoch !== op.epoch));
   }
   function grantOf(msg) {
     return activation && msg && msg.grant_id === activation.grant_id &&
@@ -919,6 +934,7 @@
       if (w.timer) clearTimeout(w.timer);
       w.timer = setTimeout(function () {
         if (watch !== w || !stillActive(a)) return;
+        if (a.paused) return;      // review E: nothing is read while paused; keep watching
         if (isStreaming()) return; // still going; keep watching
         var latest = transactionReply(a);
         if (!latest) return;
@@ -1048,7 +1064,7 @@
     };
   }
 
-  function doReadLatest(nonce, a) {
+  function doReadLatest(nonce, a, op) {
     // FIX 1 (P0): echo the request nonce in both outcomes.
     // HOTFIX 4 (P2-B): retry briefly. A single immediate check can
     // miss a reply that is still rendering — the ATTEMPT-07 page
@@ -1066,9 +1082,9 @@
       }
       var txNonce = tx.nonce;
       (function poll() {
-        if (!stillActive(a)) {
+        if (!stillActive(a) || halted(a, op)) {
           resolve({ type: "read_result", origin: window.location.origin, nonce: nonce || null,
-                    ok: false, found: false, error: "authorization_revoked" });
+                    ok: false, found: false, error: halted(a, op) ? "paused_by_user" : "authorization_revoked" });
           return;
         }
         var latest = transactionReply(a);
@@ -1090,9 +1106,9 @@
           return;
         }
         sha256Hex(latest.text).then(function (hash) {
-          if (!stillActive(a)) {
+          if (!stillActive(a) || halted(a, op)) {
             resolve({ type: "read_result", origin: window.location.origin, nonce: nonce || null,
-                      ok: false, found: false, error: "authorization_revoked" });
+                      ok: false, found: false, error: halted(a, op) ? "paused_by_user" : "authorization_revoked" });
             return;
           }
           resolve({
@@ -1644,7 +1660,7 @@
   // samples (every ~500ms plus a final sample at timeout) into
   // the timeline passed in, and resolves {button, timeline}.
   // A hidden tab gets the longer HIDDEN_BUTTON_TIMEOUT_MS bound.
-  function waitForSendButton(comp, text, timeline, t0, a) {
+  function waitForSendButton(comp, text, timeline, t0, a, op) {
     return new Promise(function (resolve) {
       var timeout = visibilityState() === "hidden"
         ? HIDDEN_BUTTON_TIMEOUT_MS : SEND_BUTTON_TIMEOUT_MS;
@@ -1652,6 +1668,7 @@
       var lastSampleAt = Date.now();
       (function poll() {
         if (a && !stillActive(a)) { resolve({ button: null, revoked: true, timeline: timeline }); return; }
+        if (halted(a, op)) { resolve({ button: null, paused: true, timeline: timeline }); return; }
         var btn = sendButton();
         if (btn && composerHasText(comp, text) && !btn.disabled) {
           timeline.push(buttonSample(comp, text, "button_found", t0));
@@ -1673,7 +1690,7 @@
     });
   }
 
-  function doSend(text, nonce, a) {
+  function doSend(text, nonce, a, op) {
     // NEVER activate the tab, never focus anything, never use system input.
     // Order is the HOTFIX 4 (P2-A) fix, per ChatGPT ROUND 22: the
     // send button does NOT exist while the composer is empty — it
@@ -1703,6 +1720,7 @@
     var timeline = [];
     var t0 = Date.now();
     if (!stillActive(a)) return fail("authorization_revoked");
+    if (halted(a, op)) return fail("paused_by_user");
     var comp = composer();
     if (!comp) {
       return fail("composer_or_send_button_missing");
@@ -1766,8 +1784,9 @@
       if (!richTextPending) return fail("composer_input_not_accepted");
     }
     timeline.push(buttonSample(comp, text, "after_input", t0));
-    return waitForSendButton(comp, text, timeline, t0, a).then(function (res) {
+    return waitForSendButton(comp, text, timeline, t0, a, op).then(function (res) {
       if (res.revoked) return fail("authorization_revoked");
+      if (res.paused) return fail("paused_by_user");
       var send = res.button;
       if (!send) {
         // No ENABLED button ever appeared after the input, and we
@@ -1789,6 +1808,7 @@
       }
       // Last check before the one irreversible step.
       if (!stillActive(a)) return fail("authorization_revoked");
+      if (halted(a, op)) return fail("paused_by_user");
       try {
         send.click(); // DOM-level click only; does not activate the window.
       } catch (e) {
@@ -1922,6 +1942,8 @@
       }
       deactivate();
       var armed = { grant_id: msg.grant_id, generation: msg.generation, chat_key: msg.chat_key,
+                    pauseEpoch: typeof msg.pause_epoch === "number" ? msg.pause_epoch : 0,
+                    paused: msg.paused === true,
                     expires_at: msg.expires_at, committed: false, commitTimer: null };
       armed.commitTimer = setTimeout(function () {
         if (activation === armed && !armed.committed) deactivate();
@@ -1951,6 +1973,17 @@
       sendResponse({ type: "commit_result", ok: true, grant_id: c.grant_id });
       return true;
     }
+    if (msg.type === "pause") {
+      // Review E: the user paused. The activation stays (resume needs no new
+      // grant), but nothing is clicked, read or reported while it is paused.
+      var pa = activation;
+      if (pa && msg.grant_id === pa.grant_id && msg.generation === pa.generation) {
+        var pe = typeof msg.pause_epoch === "number" ? msg.pause_epoch : pa.pauseEpoch + 1;
+        if (pe > pa.pauseEpoch) { pa.pauseEpoch = pe; pa.paused = msg.paused === true; }
+      }
+      sendResponse({ type: "pause_result", ok: true, pause_epoch: pa ? pa.pauseEpoch : null });
+      return true;
+    }
     if (msg.type === "deactivate") {
       if (typeof msg.grant_id === "string" && msg.grant_id) deadGrants[msg.grant_id] = true;
       if (!activation || !msg.grant_id || msg.grant_id === activation.grant_id) deactivate();
@@ -1965,7 +1998,7 @@
     if (msg.type === "read_latest") {
       var ar = grantOf(msg);
       if (!ar) { sendResponse(refused(msg, "read_result")); return true; }
-      doReadLatest(msg.nonce || null, ar).then(sendResponse);
+      doReadLatest(msg.nonce || null, ar, opFor(ar, msg)).then(sendResponse);
       return true; // async response
     }
     if (msg.type === "collect_dom") {
@@ -2007,7 +2040,7 @@
       // Return true to keep the message response channel open until
       // the confirmation resolves — do NOT close it early, or the
       // ACK (and the nonce) is lost.
-      doSend(msg.text, msg.nonce || null, as).then(sendResponse);
+      doSend(msg.text, msg.nonce || null, as, opFor(as, msg)).then(sendResponse);
       return true;
     }
     sendResponse({ type: "error", error: "unknown_type:" + msg.type });

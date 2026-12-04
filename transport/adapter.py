@@ -364,12 +364,19 @@ class Adapter:
         # extension names the send it answers; anything else is refused here
         # and its content is not recorded.
         reply_to = env.get("reply_to_nonce")
-        if not reply_to or reply_to not in self._confirmed_send_nonces(project_id):
+        # RC15 candidate 6 (D): the reply must belong to the CURRENT send
+        # transaction of this project on THIS site (its latest send there), that
+        # send must be confirmed, the page origin must be this site, and the
+        # final reply of a transaction is consumed only once. A reply to an
+        # earlier transaction never becomes a new round.
+        refusal = self._reply_refusal(project_id, site, reply_to, env)
+        if refusal == "reply_already_consumed":
+            self._record_op(project_id, "read_latest", nonce, "not_found", detail=refusal)
+            return {"ok": True, "found": False, "reason": refusal, "nonce": nonce}
+        if refusal:
             self._record_op(project_id, "read_latest", nonce,
-                            "refused_unlinked_reply",
-                            detail="reply_not_linked_to_transaction")
-            return {"ok": False, "error": "reply_not_linked_to_transaction",
-                    "nonce": nonce}
+                            "refused_unlinked_reply", detail=refusal)
+            return {"ok": False, "error": refusal, "nonce": nonce}
         content = env.get("content") or ""
         claimed = env.get("content_sha256")
         actual = _sha256(content)
@@ -381,7 +388,9 @@ class Adapter:
         origin = env.get("origin") or SITE_ORIGINS.get(site, "")
         sender = "chatgpt" if "chatgpt.com" in origin else \
             "muse" if "muse.ai" in origin else env.get("sender", "unknown")
+        # A final (not streaming) reply consumes its transaction.
         self._record_op(project_id, "read_latest", nonce, "ok",
+                        detail=None if env.get("streaming") else "final:" + reply_to,
                         content=content, origin=origin)
         return {"ok": True, "found": True, "sender": sender,
                 "origin": origin, "content": content,
@@ -390,6 +399,36 @@ class Adapter:
                 "streaming": bool(env.get("streaming")),
                 "strategy": env.get("strategy"),
                 "nonce": nonce}
+
+    def _reply_refusal(self, project_id, site, reply_to, env):
+        """None if this reply answers the current, confirmed transaction of the
+        project on this site and was not consumed yet; else the reason."""
+        if not reply_to:
+            return "reply_not_linked_to_transaction"
+        origin = env.get("origin")
+        if origin and SITE_ORIGINS.get(site) and origin != SITE_ORIGINS[site]:
+            return "reply_site_mismatch"
+        try:
+            records = file_log.read_records(self.log_path)
+        except Exception:
+            return "reply_not_linked_to_transaction"
+        latest, consumed = None, False
+        for rec in records:
+            if (rec.get("project_id") or "") != (project_id or "") and project_id:
+                continue
+            if rec.get("kind") == "send_intent" and rec.get("site") == site:
+                latest = rec.get("nonce")
+            elif rec.get("kind") == "adapter_op" and rec.get("op") == "read_latest" and \
+                    rec.get("status") == "ok" and rec.get("detail") == "final:" + reply_to:
+                consumed = True
+        if latest is None or reply_to != latest:
+            return "reply_not_current_transaction" if reply_to in self._confirmed_send_nonces(project_id) \
+                else "reply_not_linked_to_transaction"
+        if reply_to not in self._confirmed_send_nonces(project_id):
+            return "reply_not_linked_to_transaction"
+        if consumed:
+            return "reply_already_consumed"
+        return None
 
     def _confirmed_send_nonces(self, project_id=""):
         """Nonces of sends recorded as delivered (send_success or a reconciled
@@ -497,7 +536,7 @@ class Adapter:
         message_id = "m-" + nonce
         content_hash = _sha256(text)
         file_log.send_intent(self.log_path, project_id, message_id, nonce,
-                             content_hash, len(text))
+                             content_hash, len(text), extra={"site": site})
         if self.mode == "browser_task" or not self.native_host_connected():
             self._record_op(project_id, "send", nonce, "handoff",
                             detail="native_host_not_connected")

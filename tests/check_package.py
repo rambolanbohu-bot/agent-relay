@@ -201,6 +201,17 @@ CANDIDATE_5_ADDED_FILES = (
     "tests/test_live_identity.py",              # B00..B12, AP1..AP4 for ChatGPT and Muse
 )
 REQUIRED_FILES = REQUIRED_FILES + CANDIDATE_5_ADDED_FILES
+# Candidate 5 was built with exactly this list.
+REQUIRED_FILES_CANDIDATE_5 = REQUIRED_FILES
+# RC15 candidate 6: first-async grant boundary, host exclusivity, dispatch-history
+# quarantine, current-transaction binding, pause epochs.
+CANDIDATE_6_ADDED_FILES = (
+    "tests/grant_pause_harness.js",             # A19, E (background, both sites)
+    "tests/pause_content_harness.js",           # P1..P8 (content, both sites)
+    "tests/test_grant_pause.py",
+    "tests/test_host_integrity.py",             # B, C, D, E5 with real host processes
+)
+REQUIRED_FILES = REQUIRED_FILES + CANDIDATE_6_ADDED_FILES
 
 # Manifest exclusion list (also recorded inside MANIFEST.json).
 MANIFEST_EXCLUDED_NOTE = (

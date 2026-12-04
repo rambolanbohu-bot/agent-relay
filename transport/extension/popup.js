@@ -1,5 +1,5 @@
 /**
- * Agent Relay popup (RC15 candidate 5): the ONLY place a chat is authorized.
+ * Agent Relay popup (RC15 candidate 6): the ONLY place a chat is authorized.
  *
  * The user opens a ChatGPT or Muse chat, clicks the extension icon and
  * presses "Authorize this chat". Authorizing never sends anything; the
@@ -29,7 +29,8 @@ var TEXT = {
            new_chat_not_authorizable: "新聊天页不能授权：请先在这个聊天里自己发一条消息，等地址栏出现聊天编号后再授权",
            stopped_by_user: "你停止了协作", revoked_by_user: "你撤销了授权", superseded: "有更新的授权请求",
            grant_request_timeout: "页面响应超时", tab_closed: "标签页已关闭", tab_replaced: "标签页已替换",
-           no_longer_valid: "授权条件已变化", browser_startup: "浏览器已重启" }
+           no_longer_valid: "授权条件已变化", browser_startup: "浏览器已重启",
+           target_chat_missing: "没有确认要授权的聊天,请重新打开弹窗" }
   },
   en: {
     title: "Agent Relay chat authorization", run: "Collaboration", grant: "Authorize this chat",
@@ -52,11 +53,12 @@ var TEXT = {
            new_chat_not_authorizable: "a new-chat page cannot be authorized: send one message in it yourself, wait until the address shows a chat id, then authorize",
            stopped_by_user: "you stopped the collaboration", revoked_by_user: "you revoked it", superseded: "a newer request was made",
            grant_request_timeout: "the page took too long", tab_closed: "the tab was closed", tab_replaced: "the tab was replaced",
-           no_longer_valid: "the conditions changed", browser_startup: "the browser restarted" }
+           no_longer_valid: "the conditions changed", browser_startup: "the browser restarted",
+           target_chat_missing: "the chat to authorize was not confirmed; reopen the popup" }
   }
 };
 var lang = (chrome.i18n && chrome.i18n.getUILanguage && /^zh/i.test(chrome.i18n.getUILanguage())) ? "zh" : "en";
-var current = { tabId: null, status: null, message: null };
+var current = { tabId: null, tabUrl: null, status: null, message: null };
 
 function t(key, vars) {
   var s = TEXT[lang][key] || key;
@@ -112,6 +114,7 @@ function activeTab(cb) {
   chrome.windows.getLastFocused({ windowTypes: ["normal"] }, function (win) {
     if (chrome.runtime.lastError || !win) { cb(null); return; }
     chrome.tabs.query({ active: true, windowId: win.id }, function (tabs) {
+      current.tabUrl = tabs && tabs[0] ? tabs[0].url || null : null;   // review A: the chat the user sees
       cb(tabs && tabs[0] ? tabs[0].id : null);
     });
   });
@@ -126,16 +129,29 @@ function refresh() {
 
 $("grant").addEventListener("click", function () {
   $("grant").disabled = true;
-  current.message = t("pending");
-  render();
-  ask({ type: "ui_grant", tab_id: current.tabId }, function (r) {
+  // Candidate 6 (A): at the click, the tab must still show the chat this popup
+  // displayed; otherwise nothing is requested and the popup refreshes.
+  var shownTab = current.tabId, shownUrl = current.tabUrl;
+  activeTab(function (tabId) {
+    if (tabId !== shownTab || current.tabUrl !== shownUrl || !shownUrl) {
+      current.message = t("failed", { why: why("chat_changed") });
+      refresh();
+      return;
+    }
+    current.message = t("pending");
+    render();
+    requestGrant(shownTab, shownUrl);
+  });
+});
+function requestGrant(tabId, url) {
+  ask({ type: "ui_grant", tab_id: tabId, expected_url: url }, function (r) {
     // Candidate 5: success is shown only for ok:true; a cancelled request says so.
     current.message = r.ok === true ? t("granted") :
       r.error === "authorization_cancelled" ? t("cancelled", { why: why(r.reason) }) :
       t("failed", { why: why(r.error) });
     refresh();
   });
-});
+}
 $("revoke").addEventListener("click", function () {
   ask({ type: "ui_revoke", tab_id: current.tabId }, function () { current.message = t("revoked"); refresh(); });
 });

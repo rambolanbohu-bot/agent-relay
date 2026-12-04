@@ -150,7 +150,10 @@ class TestAdapterNonce(unittest.TestCase):
                         "content_len": len(REPLY_TEXT),
                         "streaming": False,
                         # candidate 4: the reply names the relay send it answers
-                        "reply_to_nonce": getattr(self, "last_send_nonce", None)})
+                        "reply_to_nonce": getattr(self, "last_send_nonce", None),
+                        # candidate 6: like the real background, page data carries
+                        # the command's session (the host refuses it otherwise)
+                        **({"session_id": msg["session_id"]} if msg.get("session_id") else {})})
                 elif mtype == "send":
                     self.last_send_nonce = nonce
                     if self.send_mode == "uncertain":

@@ -20,6 +20,10 @@ RC15 candidate 5 adds:
   removed, acceptance from the historical inbox restored, the stale-command
   check removed, the dispatch persistence guard removed.
 
+RC15 candidate 6 adds positive control 3 (candidate 5's background.js, content.js,
+native_host.py and adapter.py from candidate/rc15/rc15-candidate-5-bf0f63d.zip must fail
+the candidate-6 checks) and mutations M16-M22.
+
 Synthetic data only. Skipped when node or (for the positive controls) the
 candidate ZIPs are absent (e.g. inside a built release directory).
 """
@@ -239,7 +243,7 @@ class MutationTests(unittest.TestCase):
     def test_m4c_async_recheck_after_revoke_removed(self):
         # Every re-check on the async path after a revoke is removed (timer callback,
         # transaction check, hash callback, clearing the timer and the transaction).
-        self.ct("m4c.js", [("        if (watch !== w || !stillActive(a)) return;\n        if (isStreaming()) return;",
+        self.ct("m4c.js", [("        if (watch !== w || !stillActive(a)) return;\n        if (a.paused) return;      // review E: nothing is read while paused; keep watching\n        if (isStreaming()) return;",
                             "        if (isStreaming()) return;"),
                            ("    if (w.timer) clearTimeout(w.timer);\n    try { w.observer.disconnect(); }",
                             "    try { w.observer.disconnect(); }"),
@@ -289,13 +293,15 @@ class Candidate5MutationTests(unittest.TestCase):
         self.assertEqual(run("background_js_harness.js", "BG_SOURCE", BG)[0], 0)
 
     def test_m8_cancel_check_removed(self):
-        self.bg("m8.js", [("function requestLive(req) {\n  return ", "function requestLive(req) {\n  return true || ")],
-                # A02/A03 stay closed even then: the page disarms on "deactivate" and
-                # refuses the commit (defense in depth). A06/A09 isolate the background check.
-                ["A06_chatgpt_newer_request_supersedes_old_late_callback_harmless",
-                 "A06_muse_newer_request_supersedes_old_late_callback_harmless",
-                 "A09_chatgpt_old_callback_does_not_affect_newer_grant",
-                 "A09_muse_old_callback_does_not_affect_newer_grant"])
+        # candidate 6: with requestLive gone, the old late callbacks (A06/A09) are still
+        # stopped by the registration order check and the page side; the request
+        # deadline shared by every stage (A19-07) depends on requestLive alone.
+        code, checks = harness_checks("grant_pause_harness.js", {"BG_SOURCE": mutant(
+            "m8.js", BG, [("function requestLive(req) {\n  return ", "function requestLive(req) {\n  return true || ")])})
+        self.assertEqual(code, 1)
+        for n in ("A19-07_chatgpt", "A19-07_muse"):
+            key = [k for k in checks if k.startswith(n)]
+            self.assertTrue(key and checks[key[0]]["pass"] is False, n)
 
     def test_m9_late_grant_writing_restored(self):
         late = ('        if (!requestLive(req)) { g.state = "active"; grants[siteKey] = g; saveGrants(); '
@@ -354,10 +360,173 @@ class Candidate5MutationTests(unittest.TestCase):
         # the batch, as in candidate 4) and the send journal check is gone.
         self.host("m15.py", [("        self._offset = index + 1\n        self._write_offset(self._offset)\n        self._register(cmd)",
                               "        self._offset = index + 1\n        self._register(cmd)"),
-                             ("            if nonce in self._journal_nonces:", "            if False:"),
+                             ('        if ctype == "send" and nonce in self._journal_nonces:', "        if False:"),
+                             # candidate 6: and the offset-behind-journal cross-check
+                             ("        if journal_max_line is not None and journal_max_line >= self._offset:",
+                              "        if False:"),
                              ("            self._handle_command(cmd, index, in_backlog)",
                               "            self._handle_command(cmd, index, in_backlog)\n        self._write_offset(self._offset)")],
                   ["test_C09_crash_while_forwarding_never_redispatches"])
+
+
+# --- RC15 candidate 6 ---------------------------------------------------------------------
+C5_ZIP = os.path.join(PKG, "candidate", "rc15", "rc15-candidate-5-bf0f63d.zip")
+ADAPTER = os.path.join(PKG, "transport", "adapter.py")
+
+
+def integrity_tests(names, host=None, adapter=None):
+    """Named tests of tests/test_host_integrity.py against other host/adapter copies. {name: passed}."""
+    env = dict(os.environ)
+    if host:
+        env["HOST_SOURCE"] = host
+    if adapter:
+        env["ADAPTER_SOURCE"] = adapter
+    out = {}
+    for name in names:
+        proc = subprocess.run([sys.executable, os.path.join(HERE, "test_host_integrity.py"), name],
+                              capture_output=True, text=True, timeout=300, env=env)
+        out[name] = proc.returncode == 0
+    return out
+
+
+def harness_checks(script, env):
+    sys.path.insert(0, HERE)
+    import test_grant_pause
+    return test_grant_pause.run_harness(script, env)
+
+
+class PositiveControlCandidate5(unittest.TestCase):
+    """Candidate 5's code must FAIL the candidate-6 checks (the five review defects are detectable)."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not os.path.isfile(C5_ZIP):
+            raise unittest.SkipTest("candidate 5 ZIP not present (release directory)")
+        if not shutil.which("node"):
+            raise unittest.SkipTest("node not available")
+        cls.tmp = tempfile.mkdtemp(prefix="rc15-c5-")
+        with zipfile.ZipFile(C5_ZIP) as zf:
+            for name in ("transport/extension/background.js", "transport/extension/content.js",
+                         "transport/native_host.py", "transport/adapter.py"):
+                with open(os.path.join(cls.tmp, os.path.basename(name)), "wb") as handle:
+                    handle.write(zf.read(name))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_candidate_5_background_first_async_boundary_and_pause(self):
+        code, checks = harness_checks("grant_pause_harness.js", {"BG_SOURCE": os.path.join(self.tmp, "background.js")})
+        self.assertEqual(code, 1)
+        for site in ("chatgpt", "muse"):
+            for n in ("A19-01_%s", "A19-02_%s", "A19-03_%s", "A19-04a_%s", "E1_%s", "E2_%s", "E3_%s", "E5_%s"):
+                key = [k for k in checks if k.startswith(n % site)]
+                self.assertTrue(key and checks[key[0]]["pass"] is False, n % site)
+
+    def test_candidate_5_content_ignores_pause(self):
+        for site in ("chatgpt", "muse"):
+            code, checks = harness_checks("pause_content_harness.js", {
+                "CONTENT_SOURCE": os.path.join(self.tmp, "content.js"), "HARNESS_ONLY": "identity", "HARNESS_SITE": site})
+            self.assertEqual(code, 1)
+            for n in ("P1_", "P2_", "P4_", "P6_", "P8_"):
+                key = [k for k in checks if k.startswith(n + site)]
+                self.assertTrue(key and checks[key[0]]["pass"] is False, n + site)
+
+    def test_candidate_5_host_and_adapter(self):
+        res = integrity_tests(["B_MultipleHosts.test_B1_two_live_hosts_never_both_dispatch_a_send",
+                               "B_MultipleHosts.test_B2_two_live_hosts_offset_and_journal_stay_consistent",
+                               "C_DispatchHistory.test_C1_corrupt_middle_record_plus_offset_rollback",
+                               "C_DispatchHistory.test_C3_journal_lost_plus_offset_rollback",
+                               "C_DispatchHistory.test_C6_historical_nonce_reappended_never_reports_a_delivered_send_as_not_sent",
+                               "D_SessionIdentity.test_D1_page_data_without_session_id_is_refused",
+                               "D_SessionIdentity.test_D3_reply_complete_without_session_id_is_refused",
+                               "D2_CurrentTransaction.test_D7_reply_to_the_other_site_or_an_older_transaction_is_refused"],
+                              host=os.path.join(self.tmp, "native_host.py"), adapter=os.path.join(self.tmp, "adapter.py"))
+        self.assertEqual({k for k, v in res.items() if v}, set(), res)
+
+
+class Candidate6MutationTests(unittest.TestCase):
+    """Re-introduce one candidate-6 defect at a time; the named checks must fail."""
+
+    def setUp(self):
+        if not shutil.which("node"):
+            self.skipTest("node not available")
+
+    def js(self, script, env_key, original, name, replacements, must_fail, extra=None):
+        env = dict(extra or {}, **{env_key: mutant(name, original, replacements)})
+        code, checks = harness_checks(script, env)
+        self.assertEqual(code, 1, name)
+        for n in must_fail:
+            key = [k for k in checks if k.startswith(n)]
+            self.assertTrue(key and checks[key[0]]["pass"] is False, (name, n))
+
+    def host(self, name, replacements, must_fail, target="host"):
+        path = mutant(name, HOST if target == "host" else ADAPTER, replacements)
+        res = integrity_tests(must_fail, **{target: path})
+        self.assertEqual({k for k, v in res.items() if v}, set(), (name, res))
+
+    def test_unmodified_candidate_6_passes(self):
+        self.assertEqual(harness_checks("grant_pause_harness.js", {})[0], 0)
+        for site in ("chatgpt", "muse"):
+            self.assertEqual(harness_checks("pause_content_harness.js", {"HARNESS_ONLY": "identity", "HARNESS_SITE": site})[0], 0)
+
+    def test_m16_first_async_boundary_cancel_check_removed(self):
+        self.js("grant_pause_harness.js", "BG_SOURCE", BG, "m16.js",
+                [("    if (early.done) return;                       // cancelled (and answered) meanwhile\n", ""),
+                 ("    if (early.authEpoch !== authEpoch || early.siteEpochs[siteKey] !== siteEpoch[siteKey] ||\n"
+                  "        Date.now() >= early.deadline) {", "    if (false) {"),
+                 # and the epochs are read again in the callback (candidate 5 behaviour)
+                 ("                authEpoch: early.authEpoch, siteEpoch: early.siteEpochs[siteKey], state: \"pending\",",
+                  "                authEpoch: authEpoch, siteEpoch: siteEpoch[siteKey], state: \"pending\",")],
+                ["A19-01_chatgpt", "A19-02_chatgpt", "A19-01_muse", "A19-02_muse"])
+
+    def test_m17_host_process_lock_removed(self):
+        self.host("m17.py", [("        lock.__enter__()\n    except TimeoutError:", "        pass\n    except TimeoutError:")],
+                  ["B_MultipleHosts.test_B1_two_live_hosts_never_both_dispatch_a_send",
+                   "B_MultipleHosts.test_B2_two_live_hosts_offset_and_journal_stay_consistent"])
+
+    def test_m18_corrupt_journal_silently_accepted(self):
+        self.host("m18.py", [('                problems.append("journal_corrupt_record")\n', "")],
+                  # C1/C7/C9 stay closed even then: the offset-behind-journal cross-check
+                  # quarantines on its own (defense in depth). C10 isolates the record check.
+                  ["C2_PersistentQuarantine.test_C10_valid_json_with_missing_fields_is_corruption"])
+
+    def test_m19_expiry_checked_before_history(self):
+        self.host("m19.py", [('        if ctype == "send" and nonce in self._journal_nonces:\n', '        if False:\n'),
+                             ("        with self._lock:\n            if nonce in self._requests:",
+                              '        if ctype == "send" and nonce in self._journal_nonces:\n'
+                              '            return "duplicate_send_nonce", False\n'
+                              "        with self._lock:\n            if nonce in self._requests:")],
+                  ["C_DispatchHistory.test_C5_offset_rollback_after_expiry_never_reports_a_delivered_send_as_not_sent",
+                   "C_DispatchHistory.test_C6_historical_nonce_reappended_never_reports_a_delivered_send_as_not_sent"])
+
+    def test_m20_strict_session_check_removed(self):
+        self.host("m20.py", [("            if req[\"session_id\"] and (sid != req[\"session_id\"] if carries_page_data\n"
+                              "                                      else (sid is not None and sid != req[\"session_id\"])):",
+                              "            if req[\"session_id\"] and sid is not None and sid != req[\"session_id\"]:")],
+                  ["D_SessionIdentity.test_D1_page_data_without_session_id_is_refused",
+                   "D_SessionIdentity.test_D3_reply_complete_without_session_id_is_refused"])
+
+    def test_m21_stale_reply_transaction_accepted(self):
+        self.host("m21.py", [("        if latest is None or reply_to != latest:", "        if False:")],
+                  ["D2_CurrentTransaction.test_D7_reply_to_the_other_site_or_an_older_transaction_is_refused",
+                   "D_SessionIdentity.test_D5_adapter_accepts_only_the_reply_to_the_latest_relay_send"],
+                  target="adapter")
+
+    def test_m22a_pre_pause_task_revived_in_the_background(self):
+        self.js("grant_pause_harness.js", "BG_SOURCE", BG, "m22a.js",
+                [("    if ((paused || msg.pause_epoch !== pauseEpoch) && msg.type === \"read_latest\") {",
+                  "    if (paused && msg.type === \"read_latest\") {"),
+                 ("    if ((paused || msg.pause_epoch !== pauseEpoch) && (msg.type === \"send\" || msg.type === \"read_latest\")) {",
+                  "    if (paused && (msg.type === \"send\" || msg.type === \"read_latest\")) {")],
+                ["E5_chatgpt", "E6_chatgpt", "E5_muse", "E6_muse"])
+
+    def test_m22b_pre_pause_task_revived_in_the_page(self):
+        for site in ("chatgpt", "muse"):
+            self.js("pause_content_harness.js", "CONTENT_SOURCE", CT, "m22b.js",
+                    [("    return !!a && (a.paused === true || (!!op && a.pauseEpoch !== op.epoch));",
+                      "    return !!a && a.paused === true;")],
+                    ["P4_" + site, "P8_" + site], extra={"HARNESS_ONLY": "identity", "HARNESS_SITE": site})
 
 
 if __name__ == "__main__":

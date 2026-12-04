@@ -1,6 +1,6 @@
 # Agent Relay RC14 v6 — Windows Quick Start
 
-> **From RC15 Candidate 4 (extension 1.0.4; Candidate 5 is extension 1.0.5):** authorize the ChatGPT chat and the Muse chat that take part in the extension popup first; without that every read and send is refused (`not_authorized`). Full steps: [USER-GUIDE-en.md](USER-GUIDE-en.md); design: [AUTHORIZATION-MODEL.md](AUTHORIZATION-MODEL.md). The rest of this page describes RC14 v6.
+> **From RC15 Candidate 4 (extension 1.0.4; Candidate 5 is 1.0.5, Candidate 6 is 1.0.6):** authorize the ChatGPT chat and the Muse chat that take part in the extension popup first; without that every read and send is refused (`not_authorized`). Full steps: [USER-GUIDE-en.md](USER-GUIDE-en.md); design: [AUTHORIZATION-MODEL.md](AUTHORIZATION-MODEL.md). The rest of this page describes RC14 v6.
 
 
 **Public pre-release.** This tool is a Chrome extension + Windows Native Messaging Host + Python coordinator for exchanging and validating real messages between Muse and ChatGPT.

@@ -1,4 +1,4 @@
-# 用户授权与聊天隐私模型(RC15 Candidate 5,扩展 1.0.5)
+# 用户授权与聊天隐私模型(RC15 Candidate 6,扩展 1.0.6)
 
 本文说明 Agent Relay 何时可以读取或操作一个聊天页面。适用于 `transport/extension/background.js`、`content.js`、`popup.html/js`、`transport/native_host.py`、`transport/adapter.py`。
 
@@ -158,3 +158,15 @@ Candidate 4 的问题:转发记录从 `inbox.jsonl` 重建,Host 重启后历史�
 6. **真实 Chrome 中的覆盖(Candidate 5)**:真实 Service Worker 停止已测试(从弹窗页面用 CDP `ServiceWorker.stopAllWorkers`,不附加调试器到 worker;Host 进程随之重启,核实过的授权被恢复)。真实 Native Host 进程被杀死并由扩展重启已测试。**扩展重新加载在真实 Chrome 中仍无法验证**:Puppeteer 通过管道安装的测试扩展在 `chrome.runtime.reload()` 后页面被阻止(`ERR_BLOCKED_BY_CLIENT`),Host 不再启动;观察到的行为是之后的 send 从未派发、页面没有收到任何文字,但"重新加载后授权被清空"只在模拟环境中验证。
 7. **Host 重启时正在进行的 send 一律 UNCERTAIN。** 旧进程派发的 send,其迟到的 `send_result` 到达新进程时被拒绝(`no_forwarded_command`),适配器记 UNCERTAIN,需要人工核对,不自动重发。这是有意的取舍:无法证明的结果不接受。
 8. **时钟。** `issued_at` 依赖本机时钟;时钟跳变超过 30 秒会让命令被拒绝(安全方向),不会导致重放。
+
+## 8. Candidate 6 补充(Candidate 5 定向复核的五类缺陷)
+
+**A 授权请求从点击开始就存在。** 弹窗点击时先确认当前标签页仍是它显示的聊天,再把这个聊天的 URL(Chrome 报告的,`expected_url`)随请求发出;没有目标身份的请求被拒绝(`target_chat_missing`)。后台在第一次异步调用(`chrome.tabs.get`)**之前**登记请求:序号、当时的 `authEpoch` 与各站点 `siteEpoch`、唯一的期限(10 秒,所有阶段共用,不会因进入下一阶段而延长)。停止、撤销、标签页关闭/替换/任何导航(包括切走再切回同一聊天)都会取消它;回调只用登记时的纪元判断,不重新读取;同站更新的点击使旧请求作废;提交时如果当前授权来自更新的请求就放弃。
+
+**B 一个 state 目录只有一个 Native Host。** `native_host.py` 在读取 offset、日志和恢复状态之前取得 `state_dir/host.lock` 的操作系统锁(`orchestrator/locking.py` 的 `FileLock`:POSIX `flock`,Windows `msvcrt.locking`;进程退出或崩溃时由系统释放;锁文件从不删除),持有到进程结束。第二个 Host 最多等待 10 秒(覆盖浏览器重连时旧进程正在退出的情况),仍拿不到就写一条不含内容的 `host_busy` 并退出,不派发任何消息。因此**一个 Agent Relay 安装同一时间只支持一个 Chrome 配置**连接(客户仍使用自己平常的 Chrome 配置,不需要新建专用 Chrome)。
+
+**C 派发历史一旦不可信就永久隔离。** 日志每条记录必须完整(`journal_created`;`dispatch_intent` 含 `nonce`、`type`、`line`)。以下任一情况视为失去可信度:无法解析或缺字段的记录、截断的尾行、日志丢失(日志在每次启动时创建,inbox 非空而日志不存在即为丢失)、偏移落后于日志记录的行号、隔离文件本身不可读。发现后**先**原子写入 `dispatch.quarantine.json`(记录当时的行数与时间,与已有隔离合并,只增不减),**再**修复(截断尾行、创建日志)。隔离永不自动解除:之前的 inbox 行、之前签发的 send 一律 `dispatch_state_unknown`(UNCERTAIN),不派发、不自动重发。对 send **先查历史再查过期**:日志里已有的 nonce 一律 `duplicate_send_nonce`,不带 nonce 字段,不会覆盖该次发送的真实结果。
+
+**D 正文只属于当前事务。** Host:带正文的结果(`content`、`found:true`、`reply_complete`)必须带与命令完全相同的 `session_id`;不含正文的错误回执可以不带。适配器:`reply_to_nonce` 必须是本项目**本站点**最近一次发送(send_intent 记录站点),且已确认送达;页面来源必须是该站点;同一事务的最终(非流式)回复只消费一次,再次读到返回 `found:false`(`reply_already_consumed`)。正常的 ChatGPT ↔ Muse 交替不受影响。Native Host 不是授权来源。
+
+**E 暂停按纪元生效。** 每次暂停、继续都开始一个新的暂停纪元(持久化,只增不减);命令带派发时的纪元。后台在等待页面就绪时和转交读取结果前,纪元不同或已暂停就以 `paused_by_user` 结束、不带正文;页面收到带纪元的暂停通知(只接受更高的纪元,迟到的旧通知被忽略),按钮等待、点击前、读取轮询、哈希回调都检查"已暂停或纪元已变"。暂停前开始的任务在继续后也永久无效;继续只允许新任务。已点击的发送照实报告结果(不明则 UNCERTAIN),不自动重发。暂停期间重新授权的页面以暂停状态开始。弹窗的暂停回复带 `pages_confirmed`:页面未在 2 秒内确认时如实显示。

@@ -82,7 +82,14 @@ function chatHtml(site, chatId) {
   function BOT(id, t) { return ${JSON.stringify(botTurn("__ID__", "__T__"))}.replace("__ID__", id).replace("__T__", t); }
   window.__synthBot = function (text) { turn("assistant", text); };
   box.addEventListener("input", function () {
-    if (box.value && !btn) {
+    if (box.value && !btn && !window.__btnPending) {
+      // "slowbtn" chats show the send button 1.5 s after the first input (candidate 6 pause tests).
+      if (location.pathname.indexOf("slowbtn") !== -1 && !window.__btnReady) {
+        window.__btnPending = true;
+        setTimeout(function () { window.__btnPending = false; window.__btnReady = true;
+                                 box.dispatchEvent(new Event("input")); }, 1500);
+        return;
+      }
       btn = document.createElement("button");
       btn.type = "button";
       if (chatgpt) btn.setAttribute("data-testid", "send-button"); else btn.setAttribute("aria-label", "Send");
@@ -120,6 +127,18 @@ function makeExtension(dir, opts = {}) {
   const decl = 'var HOST_NAME = "com.agentrelay.host";';
   if (src.split(decl).length !== 2) throw new Error("HOST_NAME declaration not found once");
   src = src.replace(decl, 'var HOST_NAME = "' + HOST + '";');
+  if (opts.delayGrantGet) {
+    // Test copy only: when the worker sets self.__delayGrantGet = <ms>, the FIRST
+    // chrome.tabs.get of a popup grant answers that much later (candidate 6, A19).
+    // The first tabs.get inside uiGrant (works for candidate 5's uiGrant too: positive control).
+    const at = src.indexOf("function uiGrant(");
+    const call = "chrome.tabs.get(tabId, function (tab) {";
+    const k = at < 0 ? -1 : src.indexOf(call, at);
+    if (k < 0) throw new Error("delayGrantGet: uiGrant tabs.get not found");
+    src = src.slice(0, k) + "(self.__delayGrantGet ? function (id, cb) { var d = self.__delayGrantGet; self.__delayGrantGet = 0; " +
+      "setTimeout(function () { chrome.tabs.get(id, cb); }, d); } : chrome.tabs.get.bind(chrome.tabs))(tabId, function (tab) {" +
+      src.slice(k + call.length);
+  }
   if (opts.noNavigationEvents) {
     // Test copy only: the background never hears about tab navigation, so the
     // live identity checks (content layer 1, background layer 2) stand alone.
@@ -307,7 +326,8 @@ async function grant(env, w, page, url) {
   } else {
     pathUsed = "popup_api";
     const id = await tabIdOf(w, url);
-    resp = await popup.evaluate((tabId) => new Promise((r) => chrome.runtime.sendMessage({ type: "ui_grant", tab_id: tabId }, r)), id);
+    // candidate 6: the popup API names the chat it shows (the tab URL Chrome reports)
+    resp = await popup.evaluate((tabId, u) => new Promise((r) => chrome.runtime.sendMessage({ type: "ui_grant", tab_id: tabId, expected_url: u }, r)), id, url);
   }
   return { popup, pathUsed, resp, tabHere };
 }
@@ -536,7 +556,7 @@ async function c5LifecycleScenario() {
       step("c5 " + key);
       const pg = await openChat(env, url);
       const tabId = await tabIdFromPopup(popup, url);
-      const pending = ui(popup, { type: "ui_grant", tab_id: tabId });
+      const pending = ui(popup, { type: "ui_grant", tab_id: tabId, expected_url: url });
       await sleep(300);
       const stop = await ui(popup, { type: "ui_stop" });
       const grantResp = await pending;
@@ -551,7 +571,7 @@ async function c5LifecycleScenario() {
       step("c5 spa " + site);
       const pg = await openChat(env, url);
       const tabId = await tabIdFromPopup(popup, url);
-      const g = await ui(popup, { type: "ui_grant", tab_id: tabId });
+      const g = await ui(popup, { type: "ui_grant", tab_id: tabId, expected_url: url });
       const send = await host(w, { type: "send", site, text: "RC15-C5-SPA-" + site, session_id: "P-SPA-" + site }, 20000);
       await sleep(1500);
       const control = await host(w, { type: "read_latest", site, session_id: "P-SPA-" + site });
@@ -605,7 +625,7 @@ async function c5HostScenario() {
     const pa = await openChat(env, A);
     await sleep(3000);
     const popup = await popupTab(env);
-    R.grant = await ui(popup, { type: "ui_grant", tab_id: await tabIdFromPopup(popup, A) });
+    R.grant = await ui(popup, { type: "ui_grant", tab_id: await tabIdFromPopup(popup, A), expected_url: A });
     R.pid1 = pid();
     fs.writeFileSync(text, "RC15-C5-NH-SEND-1");
     R.send1 = adapter("send", "--site", "chatgpt", "--project-id", "P-C5", "--text-file", text);
@@ -682,6 +702,121 @@ async function c5HostScenario() {
   }
   return R;
 }
+// --- candidate 6: first-async grant race, pause + quick resume (real Chrome, simulated host) ---
+async function c6LifecycleScenario() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "rc15-c6-"));
+  const env = await launch(root, { ext: { delayGrantGet: true } });
+  const R = partial.c6_lifecycle = {};
+  try {
+    const w = await worker(env);
+    const popup = await popupTab(env);
+    for (const [site, url, other] of [["chatgpt", "https://chatgpt.com/c/firstget-0001", "/c/firstget-0002"],
+                                      ["muse", "https://muse.ai/chat/firstget-01", "/chat/firstget-02"]]) {
+      step("c6 first tabs.get " + site);
+      const pg = await openChat(env, url);
+      const tabId = await tabIdFromPopup(popup, url);
+      // A19-01: stop while the first tabs.get of the grant is still pending
+      await w.evaluate(() => { self.__delayGrantGet = 1500; });
+      let pending = ui(popup, { type: "ui_grant", tab_id: tabId, expected_url: url });
+      await sleep(300);
+      await ui(popup, { type: "ui_stop" });
+      const stopRes = await pending;
+      await sleep(2000);
+      const afterStop = { grant: stopRes, status: (await ui(popup, { type: "ui_status" })).sites[site], diag: await diag(pg),
+                          read: await host(w, { type: "read_latest", site }) };
+      // A19-04a: SPA switch while the first tabs.get is pending
+      await w.evaluate(() => { self.__delayGrantGet = 1500; });
+      pending = ui(popup, { type: "ui_grant", tab_id: tabId, expected_url: url });
+      await sleep(300);
+      await pg.evaluate((p) => history.pushState({}, "", p), other);
+      const switchRes = await pending;
+      await sleep(1500);
+      const afterSwitch = { grant: switchRes, status: (await ui(popup, { type: "ui_status" })).sites[site], diag: await diag(pg),
+                            read: await host(w, { type: "read_latest", site }), sends: await synth(pg) };
+      R["first_get_" + site] = { afterStop, afterSwitch };
+      await pg.close();
+    }
+    // Pause + immediate resume while a send waits for its (late) button
+    for (const [site, url] of [["chatgpt", "https://chatgpt.com/c/slowbtn0-0001"], ["muse", "https://muse.ai/chat/slowbtn-01"]]) {
+      step("c6 pause " + site);
+      const pg = await openChat(env, url);
+      const tabId = await tabIdFromPopup(popup, url);
+      const g = await ui(popup, { type: "ui_grant", tab_id: tabId, expected_url: url });
+      const nonce = ("p6" + site).padEnd(14, "0");
+      const before = (await posts(w)).length;
+      await w.evaluate((m) => onHostMessage(m), { type: "send", site, text: "RC15-C6-PAUSED-" + site, nonce, session_id: "P-C6-" + site });
+      await sleep(400);
+      const paused = await ui(popup, { type: "ui_pause", paused: true });
+      const resumed = await ui(popup, { type: "ui_pause", paused: false });
+      await sleep(3000);
+      const old = (await posts(w)).slice(before).find((x) => x.nonce === nonce) || null;
+      const sendsAfterPause = await synth(pg);
+      const fresh = await host(w, { type: "send", site, text: "RC15-C6-AFTER-" + site, session_id: "P-C6-" + site }, 20000);
+      R["pause_" + site] = { grant: g, paused, resumed, old, sendsAfterPause, fresh, sendsFinal: await synth(pg) };
+      await pg.close();
+    }
+    await popup.close();
+  } finally {
+    await env.browser.close().catch(() => {});
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+  return R;
+}
+
+// --- candidate 6: second host process, normal two-way relay (Linux, real host + adapter) ------
+async function c6HostScenario() {
+  process.env.AUTH_NATIVE_HOST_ACTIVE = "1";
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "rc15-c6-nh-"));
+  const env = await launch(root, { nativeHost: true });
+  const state = path.join(env.skill, "orchestrator", "state", "native_host");
+  const parse = (out) => { try { return JSON.parse(out.trim().split("\n").pop()); } catch { return { raw: out }; } };
+  const adapter = (...args) => parse(spawnSync(PY, [path.join(REPO, "transport", "adapter.py"), "--skill-root", env.skill, ...args],
+                                               { encoding: "utf-8", timeout: 120000 }).stdout || "");
+  const R = partial.c6_host = {};
+  const text = path.join(root, "msg.txt");
+  try {
+    const C = "https://chatgpt.com/c/relay000-0001", M = "https://muse.ai/chat/relay-000001";
+    const pc = await openChat(env, C), pm = await openChat(env, M);
+    await sleep(3000);
+    const popup = await popupTab(env);
+    R.grants = [await ui(popup, { type: "ui_grant", tab_id: await tabIdFromPopup(popup, C), expected_url: C }),
+                await ui(popup, { type: "ui_grant", tab_id: await tabIdFromPopup(popup, M), expected_url: M })];
+    // A second host process on the same state directory (e.g. another Chrome profile)
+    step("c6 second host");
+    const second = spawnSync(PY, [path.join(REPO, "transport", "native_host.py"), "--state-dir", state],
+                             { input: "", encoding: "utf-8", timeout: 60000 });
+    R.second_host = { status: second.status, busy: fs.readFileSync(path.join(state, "outbox.jsonl"), "utf-8").includes('"host_busy"') };
+    // Normal relay: ChatGPT -> Muse -> ChatGPT
+    R.relay = [];
+    for (const [i, site] of [[1, "chatgpt"], [2, "muse"], [3, "chatgpt"]]) {
+      fs.writeFileSync(text, "RC15-C6-RELAY-" + i);
+      const send = adapter("send", "--site", site, "--project-id", "P-C6", "--text-file", text);
+      await sleep(4000);
+      const read = adapter("read_latest", "--site", site, "--project-id", "P-C6");
+      R.relay.push({ site, send_ok: send.ok === true, read_found: read.found === true, content: read.content || null });
+    }
+    R.read_again = adapter("read_latest", "--site", "chatgpt", "--project-id", "P-C6");   // the same final reply again
+    R.sends = { chatgpt: await synth(pc), muse: await synth(pm) };
+    const ob = fs.readFileSync(path.join(state, "outbox.jsonl"), "utf-8");
+    const seen = {}, dup = [];
+    for (const line of ob.split("\n").filter(Boolean)) {
+      const r = JSON.parse(line);
+      if (r.direction === "extension_to_coordinator" && r.envelope && r.envelope.nonce) {
+        const k = r.envelope.type + ":" + r.envelope.nonce;
+        if (seen[k]) dup.push(k);
+        seen[k] = true;
+      }
+    }
+    R.duplicate_accepted = dup;
+    await popup.close();
+  } finally {
+    await env.browser.close().catch(() => {});
+    fs.rmSync(root, { recursive: true, force: true });
+    delete process.env.AUTH_NATIVE_HOST_ACTIVE;
+  }
+  return R;
+}
+
 async function loadChild() { return await import("node:child_process"); }
 let childMod = null;
 function require_child() { return childMod; }
@@ -692,11 +827,15 @@ try {
   // AUTH_ONLY=c5_host|c5_lifecycle: run one candidate-5 scenario (development aid).
   if (process.env.AUTH_ONLY === "c5_host") results.c5_host = await c5HostScenario();
   else if (process.env.AUTH_ONLY === "c5_lifecycle") results.c5_lifecycle = await c5LifecycleScenario();
+  else if (process.env.AUTH_ONLY === "c6_lifecycle") results.c6_lifecycle = await c6LifecycleScenario();
+  else if (process.env.AUTH_ONLY === "c6_host") results.c6_host = await c6HostScenario();
   else results.main = await mainScenario();
   if (!process.env.AUTH_ONLY && process.env.AUTH_NATIVE_HOST === "1") results.native_host = await nativeHostScenario();
   if (!process.env.AUTH_ONLY && !process.env.AUTH_STOP_AFTER && process.env.AUTH_C5 !== "0") {
     results.c5_lifecycle = await c5LifecycleScenario();
     if (process.env.AUTH_NATIVE_HOST === "1") results.c5_host = await c5HostScenario();
+    results.c6_lifecycle = await c6LifecycleScenario();
+    if (process.env.AUTH_NATIVE_HOST === "1") results.c6_host = await c6HostScenario();
   }
 } catch (e) {
   results.error = String(e && e.stack || e).slice(0, 2000);

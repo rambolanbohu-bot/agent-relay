@@ -71,7 +71,9 @@ BATCHES = {
           # RC15 candidate 4: authorization positive control + mutations, real Chrome (opt-in).
           "test_authorization_controls", "test_authorization_real",
           # RC15 candidate 5: transaction replay (real host processes), live chat identity.
-          "test_host_replay", "test_live_identity"],
+          "test_host_replay", "test_live_identity",
+          # RC15 candidate 6: grant lifecycle/pause epochs, host exclusivity and history integrity.
+          "test_grant_pause", "test_host_integrity"],
 }
 TEST_MODULES = [name for batch in BATCHES.values() for name in batch]
 

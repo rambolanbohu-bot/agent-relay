@@ -119,6 +119,11 @@ function makeBrowser() {
     };
     w.ui = (msg, url = POPUP) => new Promise((resolve) => {
       let done = false;
+      // candidate 6: like popup.js, a grant names the chat the popup showed (the
+      // URL Chrome reports for that tab at the moment of the click).
+      if (msg.type === "ui_grant" && !("expected_url" in msg) && b.tabs.get(msg.tab_id)) {
+        msg = Object.assign({ expected_url: b.tabs.get(msg.tab_id).url }, msg);
+      }
       const keep = w.onMessage(msg, { id: EXT, url, origin: "chrome-extension://" + EXT }, (r) => { done = true; resolve(r); });
       if (keep !== true) resolve({ refused: true });
       setTimeout(() => { if (!done) resolve({ timeout: true }); }, 4000);

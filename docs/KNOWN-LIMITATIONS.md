@@ -109,3 +109,10 @@ Hotfix7 修了：命令与参数分开存（`PY=py` + `PYARGS=-3`，兜底 `PY=p
 - Commands older than 30 s are refused by the host (`command_expired`); a large clock jump can therefore refuse commands (safe direction).
 - Real Chrome: service-worker stop and native-host kill/restart are covered with synthetic pages; extension reload could not be verified in real Chrome (the pipe-installed test extension does not come back after `chrome.runtime.reload()`), only in simulation. Everything still needs the real-site UAT (UAT-00 to UAT-09) by the user and Codex.
 
+## RC15 Candidate 6: review fixes (extension 1.0.6)
+
+- One Chrome profile per Agent Relay installation at a time. The Native Messaging host is registered per Windows user, so every Chrome profile with the extension would start its own host on the same state directory; candidate 6 lets only one host dispatch (an OS lock). A second profile's extension gets no host while the first one is connected (its reconnects are bounded and then stop). Customers keep using their normal Chrome profile.
+- Once the dispatch history is untrusted (corrupt or incomplete record, lost journal, offset behind the journal, truncated tail), the quarantine is permanent: sends written before it stay UNCERTAIN and are never dispatched. A send the adapter wrote while the host was restarting after such an event is also refused as UNCERTAIN (once).
+- A final reply is consumed once per send transaction; reading it again returns `found:false` (`reply_already_consumed`).
+- Pause takes effect in the background at once; the page confirms within 2 s or the popup says it did not. A send already clicked when the user pauses is reported as it ends (UNCERTAIN if unknown) and never resent.
+- Muse chat identity remains unverified on the real site (UAT-06); if Muse can switch chats without changing the URL, Muse stays disabled.

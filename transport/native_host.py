@@ -54,6 +54,9 @@ RC15 Candidate 5（P0-C，事务防重放）：
   不会把同一条命令派发两次。偏移不可读时，积压中的 send 一律拒绝为
   dispatch_state_unknown。命令带 issued_at，超过 30 秒的拒绝为 command_expired。
 - 拒绝记录只有原因码，不含内容；扩展结果的拒绝记录不带 nonce 字段。
+RC15 Candidate 6:同一个 state 目录只允许一个 Host 派发(操作系统锁,在读取任何状态之前取得);
+派发历史一旦不可信即写入 dispatch.quarantine.json 永久隔离(先隔离、后修复);
+send 先查历史再查过期;带正文的结果必须带与命令相同的 session_id。
 """
 
 import argparse
@@ -117,6 +120,10 @@ RESULT_TTL_SECONDS = {"send": 30 * 60, "read_latest": 120, "health": 120,
                       "collect_dom": 120, "last_sent": 120, "ping": 120}
 COMPLETION_TTL_SECONDS = 30 * 60
 MAX_REQUESTS = 2000
+# Candidate 6 proposal (review B): one host per state directory. A second host
+# (another Chrome profile, or a reconnect while the old process is still exiting)
+# waits this long for the OS lock, then exits without dispatching anything.
+HOST_LOCK_WAIT_SECONDS = 10
 
 
 def _utcnow():
@@ -190,6 +197,7 @@ class NativeHost:
         self.outbox = os.path.join(state_dir, "outbox.jsonl")
         self.offset_file = os.path.join(state_dir, "inbox.offset")
         self.journal = os.path.join(state_dir, "dispatch.jsonl")
+        self.quarantine_file = os.path.join(state_dir, "dispatch.quarantine.json")
         self.heartbeat_file = os.path.join(state_dir, "heartbeat.json")
         self.secret = _load_secret(state_dir)
         self.stdin = stdin or sys.stdin.buffer
@@ -203,7 +211,31 @@ class NativeHost:
         self._requests = {}
         self._lock = threading.Lock()
         self._offset, self._backlog_end = self._load_offset()
-        self._journal_nonces, self._journal_ok = self._load_journal()
+        self._started_at = time.time()
+        (self._journal_nonces, self._journal_ok, problems, journal_max_line,
+         repair) = self._load_journal()
+        if journal_max_line is not None and journal_max_line >= self._offset:
+            problems.append("offset_behind_journal")
+        # Candidate 6 (C): once the dispatch history cannot be trusted (corrupt
+        # or incomplete record, lost journal, offset behind a journalled
+        # dispatch, truncated tail), that loss of trust is PERSISTED in
+        # dispatch.quarantine.json BEFORE anything is repaired, and it is never
+        # lifted automatically: every inbox line before the recorded line and
+        # every send issued before the recorded time stays "may have been
+        # dispatched" for ever (dispatch_state_unknown, UNCERTAIN, never sent).
+        # A restart, a new journal or a repaired tail does not make the old
+        # history trustworthy again.
+        q = self._load_quarantine()
+        lines_now = len(self._complete_inbox_lines())
+        if problems:
+            q = {"untrusted_before_line": max(q["untrusted_before_line"] if q else 0, lines_now),
+                 "untrusted_issued_before": max(q["untrusted_issued_before"] if q else 0, self._started_at),
+                 "reasons": sorted(set((q["reasons"] if q else []) + problems))}
+            self._write_quarantine(q)
+            self._append_outbox({"direction": "host_error", "error": "dispatch_state_suspect",
+                                 "reasons": q["reasons"]})
+        repair()
+        self._quarantine = q
 
     # -- durable dispatch state ------------------------------------------------
 
@@ -239,22 +271,88 @@ class NativeHost:
         return 0, lines
 
     def _load_journal(self):
-        """Send nonces ever dispatched (content-free journal). (set, readable)."""
-        out = set()
+        """(send nonces ever dispatched, readable, problems, max journalled line, repair).
+
+        Nothing is changed on disk here; `repair` (run only after a loss of trust
+        has been persisted) cuts off a partial last line or creates the journal.
+        The journal is created at every start, so a missing journal next to a
+        non-empty inbox means it was lost. Every record must be complete:
+        journal_created {event, ts}; dispatch_intent {event, nonce, type, line}.
+        A record that is not valid JSON or lacks a field is never skipped
+        silently: the history is then untrusted."""
+        out, problems, max_line = set(), [], None
+        noop = (lambda: None)
         try:
-            with open(self.journal, "r", encoding="utf-8") as f:
-                for line in f:
-                    try:
-                        rec = json.loads(line)
-                    except ValueError:
-                        continue  # incomplete/corrupt line: skipped, never trusted
-                    if isinstance(rec, dict) and isinstance(rec.get("nonce"), str):
-                        out.add(rec["nonce"])
+            with open(self.journal, "rb") as f:
+                raw = f.read()
         except FileNotFoundError:
-            return out, True
+            if self._complete_inbox_lines():
+                problems.append("journal_missing")
+            return out, True, problems, None, self._create_journal
         except OSError:
-            return out, False
-        return out, True
+            return out, False, ["journal_unreadable"], None, noop
+        repair = noop
+        if raw and not raw.endswith(b"\n"):
+            keep = raw.rfind(b"\n") + 1
+            problems.append("journal_tail_truncated")
+            raw = raw[:keep]
+
+            def repair():
+                with open(self.journal, "r+b") as f:
+                    f.truncate(keep)
+                    f.flush()
+                    os.fsync(f.fileno())
+        for line in raw.split(b"\n")[:-1]:
+            try:
+                rec = json.loads(line.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                rec = None
+            if isinstance(rec, dict) and rec.get("event") == "journal_created" and rec.get("ts"):
+                continue
+            if not (isinstance(rec, dict) and rec.get("event") == "dispatch_intent" and
+                    isinstance(rec.get("nonce"), str) and rec.get("nonce") and
+                    isinstance(rec.get("type"), str) and isinstance(rec.get("line"), int) and
+                    not isinstance(rec.get("line"), bool)):
+                problems.append("journal_corrupt_record")
+                if isinstance(rec, dict) and isinstance(rec.get("nonce"), str):
+                    out.add(rec["nonce"])      # still history, even if incomplete
+                continue
+            out.add(rec["nonce"])
+            max_line = rec["line"] if max_line is None else max(max_line, rec["line"])
+        return out, True, problems, max_line, repair
+
+    def _create_journal(self):
+        with open(self.journal, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": _utcnow(), "event": "journal_created",
+                                "host_generation": self.generation}) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+
+    def _load_quarantine(self):
+        try:
+            with open(self.quarantine_file, "r", encoding="utf-8") as f:
+                q = json.load(f)
+            if not (isinstance(q, dict) and isinstance(q.get("untrusted_before_line"), int) and
+                    isinstance(q.get("untrusted_issued_before"), (int, float)) and
+                    isinstance(q.get("reasons"), list)):
+                raise ValueError("bad quarantine record")
+            return q
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError):
+            # An unreadable quarantine is itself a loss of trust: everything now
+            # present stays untrusted (rewritten by the caller).
+            return {"untrusted_before_line": len(self._complete_inbox_lines()),
+                    "untrusted_issued_before": time.time(), "reasons": ["quarantine_unreadable"]}
+
+    def _write_quarantine(self, q):
+        tmp = self.quarantine_file + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(dict(q, ts=_utcnow()), f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.quarantine_file)
+        _fsync_dir(self.state_dir)
 
     def _write_offset(self, value):
         tmp = self.offset_file + ".tmp"
@@ -265,9 +363,9 @@ class NativeHost:
         os.replace(tmp, self.offset_file)
         _fsync_dir(self.state_dir)
 
-    def _journal_dispatch(self, nonce, ctype):
+    def _journal_dispatch(self, nonce, ctype, index):
         rec = {"ts": _utcnow(), "event": "dispatch_intent", "nonce": nonce,
-               "type": ctype, "host_generation": self.generation}
+               "type": ctype, "line": index, "host_generation": self.generation}
         with open(self.journal, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec) + "\n")
             f.flush()
@@ -339,7 +437,12 @@ class NativeHost:
             if age > ttl:
                 return False, "request_expired"
             sid = msg.get("session_id")
-            if req["session_id"] and sid is not None and sid != req["session_id"]:
+            carries_page_data = "content" in msg or msg.get("found") is True or \
+                slot == "completion"
+            # Review D: page data must carry exactly the command's session; a
+            # missing session_id is a mismatch. Content-free errors may omit it.
+            if req["session_id"] and (sid != req["session_id"] if carries_page_data
+                                      else (sid is not None and sid != req["session_id"])):
                 return False, "session_mismatch"
             if slot in req["cancelled"]:
                 carries_page_data = "content" in msg or msg.get("found") is True or \
@@ -476,18 +579,31 @@ class NativeHost:
             rec["nonce"] = cmd.get("nonce")
         self._append_outbox(rec)
 
-    def _dispatch_check(self, cmd, in_backlog):
+    def _untrusted(self, index, issued):
+        q = self._quarantine
+        if not q:
+            return False
+        if index < q["untrusted_before_line"]:
+            return True
+        return not isinstance(issued, (int, float)) or issued < q["untrusted_issued_before"]
+
+    def _dispatch_check(self, cmd, in_backlog, index=0):
         """None if the command may be dispatched now, else (error, with_nonce)."""
         ctype = cmd.get("type")
         nonce = cmd.get("nonce")
         if ctype not in PAGE_COMMANDS and ctype != "ping":
             return None
-        if in_backlog and ctype == "send":
-            # The offset was lost: this send may have been dispatched by an
-            # earlier process. It is never dispatched again; UNCERTAIN.
-            return "dispatch_state_unknown", True
         if not isinstance(nonce, str) or not nonce:
             return "missing_nonce", False
+        if ctype == "send" and nonce in self._journal_nonces:
+            # Review C: history first. A send already dispatched (by any process)
+            # is refused WITHOUT a nonce field, so no later "definitely not sent"
+            # record (command_expired) can be mistaken for its outcome.
+            return "duplicate_send_nonce", False
+        if ctype == "send" and (in_backlog or self._untrusted(index, cmd.get("issued_at"))):
+            # The offset or the dispatch history was lost: this send may have been
+            # dispatched by an earlier process. Never dispatched again; UNCERTAIN.
+            return "dispatch_state_unknown", True
         issued = cmd.get("issued_at")
         if ctype != "ping" or issued is not None:
             if not isinstance(issued, (int, float)) or isinstance(issued, bool):
@@ -502,10 +618,7 @@ class NativeHost:
         if ctype == "send":
             if not self._journal_ok:
                 return "dispatch_state_unknown", True
-            if nonce in self._journal_nonces:
-                # Duplicate of a send already dispatched (by any process).
-                # No nonce field: it must not be mistaken for that send's result.
-                return "duplicate_send_nonce", False
+
         with self._lock:
             if nonce in self._requests:
                 return "duplicate_nonce", False
@@ -521,7 +634,7 @@ class NativeHost:
                                  "command_id": cmd_id})
             return
         ctype = cmd.get("type")
-        refused = self._dispatch_check(cmd, in_backlog)
+        refused = self._dispatch_check(cmd, in_backlog, index)
         if refused is not None:
             self._offset = index + 1
             self._write_offset(self._offset)
@@ -542,7 +655,7 @@ class NativeHost:
         # never dispatch it twice.
         if ctype == "send":
             try:
-                self._journal_dispatch(nonce, ctype)
+                self._journal_dispatch(nonce, ctype, index)
             except OSError:
                 self._offset = index + 1
                 self._write_offset(self._offset)
@@ -587,8 +700,24 @@ def main(argv=None):
                         help="directory holding inbox.jsonl / outbox.jsonl")
     args = parser.parse_args(argv)
     os.makedirs(args.state_dir, exist_ok=True)
-    host = NativeHost(args.state_dir)
-    return host.run()
+    # Review B: the OS lock is held for the life of the process and released by
+    # the OS when it exits or dies; state is loaded only after it is held.
+    lock = FileLock(os.path.join(args.state_dir, "host.lock"), timeout=HOST_LOCK_WAIT_SECONDS)
+    try:
+        lock.__enter__()
+    except TimeoutError:
+        with FileLock(os.path.join(args.state_dir, "outbox.jsonl.lock"), timeout=10):
+            with open(os.path.join(args.state_dir, "outbox.jsonl"), "a", encoding="utf-8") as f:
+                f.write(json.dumps({"direction": "host_error", "error": "host_busy",
+                                    "ts": _utcnow()}) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+        return 3
+    try:
+        host = NativeHost(args.state_dir)
+        return host.run()
+    finally:
+        lock.__exit__(None, None, None)
 
 
 if __name__ == "__main__":

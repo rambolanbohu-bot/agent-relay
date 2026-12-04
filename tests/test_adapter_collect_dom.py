@@ -159,7 +159,8 @@ class TestDiagnosticsPassthrough(AdapterCollectDomTestBase):
         content = "assistant reply here"
         digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
         # candidate 4: only the reply to a confirmed relay send is accepted.
-        file_log.send_intent(self.adapter.log_path, "", "m-tx", "tx-nonce")
+        # candidate 6: and only the reply to the current transaction on this site.
+        file_log.send_intent(self.adapter.log_path, "", "m-tx", "tx-nonce", extra={"site": "chatgpt"})
         file_log.send_confirm(self.adapter.log_path, "m-tx", "sent")
         self._answer(_record(
             "n-read-2", type="read_result", found=True,
