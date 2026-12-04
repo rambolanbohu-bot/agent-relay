@@ -73,7 +73,9 @@ BATCHES = {
           # RC15 candidate 5: transaction replay (real host processes), live chat identity.
           "test_host_replay", "test_live_identity",
           # RC15 candidate 6: grant lifecycle/pause epochs, host exclusivity and history integrity.
-          "test_grant_pause", "test_host_integrity"],
+          "test_grant_pause", "test_host_integrity",
+          # RC15 candidate 7: one consumption of a final reply under concurrency.
+          "test_consumption_race"],
 }
 TEST_MODULES = [name for batch in BATCHES.values() for name in batch]
 

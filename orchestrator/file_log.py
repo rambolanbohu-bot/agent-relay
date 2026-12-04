@@ -340,6 +340,9 @@ def verify_log(log_path):
     prev_seq = 0
     seen_message_ids = set()
     seen_nonces = set()
+    # RC15 candidate 7: the final reply of a send transaction is consumed once
+    # (adapter read_latest records detail "final:<send nonce>").
+    seen_finals = set()
     for rec in records:
         if rec.get("seq") != prev_seq + 1:
             problems.append(
@@ -363,6 +366,14 @@ def verify_log(log_path):
                 problems.append({"seq": rec.get("seq"),
                                  "problem": "duplicate_nonce"})
             seen_nonces.add(rec["nonce"])
+        detail = rec.get("detail")
+        if rec.get("kind") == "adapter_op" and rec.get("op") == "read_latest" and \
+                rec.get("status") == "ok" and isinstance(detail, str) and detail.startswith("final:"):
+            key = (rec.get("project_id") or "", detail)
+            if key in seen_finals:
+                problems.append({"seq": rec.get("seq"),
+                                 "problem": "duplicate_final_consumption"})
+            seen_finals.add(key)
     return {"records": len(records), "problems": problems,
             "ok": len(problems) == 0}
 

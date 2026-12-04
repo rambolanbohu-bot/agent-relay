@@ -212,6 +212,13 @@ CANDIDATE_6_ADDED_FILES = (
     "tests/test_host_integrity.py",             # B, C, D, E5 with real host processes
 )
 REQUIRED_FILES = REQUIRED_FILES + CANDIDATE_6_ADDED_FILES
+# Candidate 6 was built with exactly this list.
+REQUIRED_FILES_CANDIDATE_6 = REQUIRED_FILES
+# RC15 candidate 7: a final reply is consumed once, also under concurrency.
+CANDIDATE_7_ADDED_FILES = (
+    "tests/test_consumption_race.py",           # K01..K07 with spawned processes, C6 control, mutation
+)
+REQUIRED_FILES = REQUIRED_FILES + CANDIDATE_7_ADDED_FILES
 
 # Manifest exclusion list (also recorded inside MANIFEST.json).
 MANIFEST_EXCLUDED_NOTE = (

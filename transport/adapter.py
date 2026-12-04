@@ -128,6 +128,7 @@ DEFINITELY_NOT_SENT = {
 NOT_SENT_PREFIXES = ("no_tab_for_site", "authorization_invalid:")
 
 DEFAULT_SEND_TIMEOUT = 60
+TX_LOCK_TIMEOUT = 10
 DEFAULT_READ_TIMEOUT = 15
 
 
@@ -369,29 +370,51 @@ class Adapter:
         # send must be confirmed, the page origin must be this site, and the
         # final reply of a transaction is consumed only once. A reply to an
         # earlier transaction never becomes a new round.
-        refusal = self._reply_refusal(project_id, site, reply_to, env)
-        if refusal == "reply_already_consumed":
-            self._record_op(project_id, "read_latest", nonce, "not_found", detail=refusal)
-            return {"ok": True, "found": False, "reason": refusal, "nonce": nonce}
-        if refusal:
-            self._record_op(project_id, "read_latest", nonce,
-                            "refused_unlinked_reply", detail=refusal)
-            return {"ok": False, "error": refusal, "nonce": nonce}
-        content = env.get("content") or ""
-        claimed = env.get("content_sha256")
-        actual = _sha256(content)
-        if claimed and claimed != actual:
-            self._record_op(project_id, "read_latest", nonce, "corrupt",
-                            origin=env.get("origin"))
-            return {"ok": False, "error": "hash_mismatch", "nonce": nonce}
-        # Provenance is bound to the page origin, not just the sender field.
-        origin = env.get("origin") or SITE_ORIGINS.get(site, "")
-        sender = "chatgpt" if "chatgpt.com" in origin else \
-            "muse" if "muse.ai" in origin else env.get("sender", "unknown")
-        # A final (not streaming) reply consumes its transaction.
-        self._record_op(project_id, "read_latest", nonce, "ok",
-                        detail=None if env.get("streaming") else "final:" + reply_to,
-                        content=content, origin=origin)
+        # RC15 candidate 7: the consumption check and the consumption record are
+        # ONE step under the transaction lock (cross-process, separate from the
+        # ledger's own write lock). The same lock is held while a new send_intent
+        # is written (send()), so a reply can never be consumed for a transaction
+        # that stopped being the latest between the check and the record, and two
+        # readers can never both take the same final reply. The record is written
+        # durably BEFORE the content is returned; a lock timeout or a failed write
+        # returns no content.
+        try:
+            lock = self._tx_lock()
+            lock.__enter__()
+        except TimeoutError:
+            return {"ok": False, "error": "transaction_lock_timeout", "nonce": nonce}
+        try:
+            refusal = self._reply_refusal(project_id, site, reply_to, env)
+            if refusal == "reply_already_consumed":
+                self._record_op(project_id, "read_latest", nonce, "not_found", detail=refusal)
+                return {"ok": True, "found": False, "reason": refusal, "nonce": nonce}
+            if refusal:
+                self._record_op(project_id, "read_latest", nonce,
+                                "refused_unlinked_reply", detail=refusal)
+                return {"ok": False, "error": refusal, "nonce": nonce}
+            content = env.get("content") or ""
+            claimed = env.get("content_sha256")
+            actual = _sha256(content)
+            if claimed and claimed != actual:
+                self._record_op(project_id, "read_latest", nonce, "corrupt",
+                                origin=env.get("origin"))
+                return {"ok": False, "error": "hash_mismatch", "nonce": nonce}
+            # Provenance is bound to the page origin, not just the sender field.
+            origin = env.get("origin") or SITE_ORIGINS.get(site, "")
+            sender = "chatgpt" if "chatgpt.com" in origin else \
+                "muse" if "muse.ai" in origin else env.get("sender", "unknown")
+            # A final (not streaming) reply consumes its transaction.
+            record = {"kind": "adapter_op", "project_id": project_id or "", "op": "read_latest",
+                      "nonce": nonce, "status": "ok", "mode": self.mode, "origin": origin,
+                      "content": content}
+            if not env.get("streaming"):
+                record["detail"] = "final:" + reply_to
+            try:
+                file_log.append_record(self.log_path, record)
+            except Exception:
+                return {"ok": False, "error": "consumption_record_failed", "nonce": nonce}
+        finally:
+            lock.__exit__(None, None, None)
         return {"ok": True, "found": True, "sender": sender,
                 "origin": origin, "content": content,
                 "content_sha256": actual,
@@ -399,6 +422,11 @@ class Adapter:
                 "streaming": bool(env.get("streaming")),
                 "strategy": env.get("strategy"),
                 "nonce": nonce}
+
+    def _tx_lock(self):
+        """The ledger's transaction lock: held while a final reply is consumed and
+        while a new send_intent is written. Test hook: TX_LOCK_TIMEOUT."""
+        return FileLock(self.log_path + ".tx.lock", timeout=TX_LOCK_TIMEOUT)
 
     def _reply_refusal(self, project_id, site, reply_to, env):
         """None if this reply answers the current, confirmed transaction of the
@@ -535,8 +563,15 @@ class Adapter:
         nonce = nonce or secrets.token_hex(8)
         message_id = "m-" + nonce
         content_hash = _sha256(text)
-        file_log.send_intent(self.log_path, project_id, message_id, nonce,
-                             content_hash, len(text), extra={"site": site})
+        # RC15 candidate 7: a new transaction begins under the transaction lock
+        # (see read_latest). Timeout -> nothing recorded, nothing dispatched.
+        try:
+            with self._tx_lock():
+                file_log.send_intent(self.log_path, project_id, message_id, nonce,
+                                     content_hash, len(text), extra={"site": site})
+        except TimeoutError:
+            return {"ok": False, "error": "transaction_lock_timeout", "delivery": "not_sent",
+                    "message_id": message_id, "nonce": nonce}
         if self.mode == "browser_task" or not self.native_host_connected():
             self._record_op(project_id, "send", nonce, "handoff",
                             detail="native_host_not_connected")

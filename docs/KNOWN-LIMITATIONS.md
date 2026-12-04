@@ -116,3 +116,8 @@ Hotfix7 修了：命令与参数分开存（`PY=py` + `PYARGS=-3`，兜底 `PY=p
 - A final reply is consumed once per send transaction; reading it again returns `found:false` (`reply_already_consumed`).
 - Pause takes effect in the background at once; the page confirms within 2 s or the popup says it did not. A send already clicked when the user pauses is reported as it ends (UNCERTAIN if unknown) and never resent.
 - Muse chat identity remains unverified on the real site (UAT-06); if Muse can switch chats without changing the URL, Muse stays disabled.
+
+## RC15 Candidate 7 (in progress): one consumption of a final reply
+
+- A final reply whose consumption record was written just before a crash is not returned again (`reply_already_consumed`); the operator records it by hand (`advance --record-reply`). This is the fail-closed side of "consumed once".
+- Reads and new sends of one installation serialise on one ledger lock; a reader or sender that cannot get it within 10 s returns an error without content and without sending.
