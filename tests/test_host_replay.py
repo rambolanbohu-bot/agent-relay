@@ -358,6 +358,7 @@ class ReplayTests(unittest.TestCase):
         batch was fully forwarded), restart it, and check nothing is
         dispatched again."""
         h1 = self.start(stop_over=100000)
+        self.sync(h1, "c09")   # normal running state: the offset file exists before the batch
         big = "B" * 300000
         self.append(self.cmd("send", "s-c09a"), self.cmd("send", "s-c09b", text=big))
         first = h1.forwarded(5)
