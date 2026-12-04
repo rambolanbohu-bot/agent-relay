@@ -249,3 +249,11 @@ Codex 报告 W3 FAIL(`not_listed`)。查明两个 Agent Relay 自身缺陷:诊�
 - 首个构建 `b9a9aa2`(ZIP `4ebe2786…6d6f`)在 Windows 发行目录作业中,变异 M15 因测试 C09 的时序(尚无偏移文件)未被发现;只改测试后在 `5cd8cf5` 重建;`b9a9aa2` 的 ZIP 从未提交、从未交付。
 - 验收工具:当前候选 6(连接名 `.rc15f`,批次 `evidence\c6\c6-<UTC>`,工作目录 `$Root\c6\`);W15 增加 U19–U24;W16 原样保留;`TASKBOOK-5.md` 冻结。交接:`CODEX-HANDOFF-6.md`。
 - 残余风险:Muse 身份(UAT-06);一个安装只支持一个 Chrome 配置;隔离永久,之后需要人工处理旧的 UNCERTAIN;真实 Chrome 中的扩展重新加载只在模拟中验证。
+
+## 16. Candidate 7(分支 `kiro/rc15-candidate-7`,HOLD)
+
+- 起因:Candidate 6 独立审计:并发 `read_latest` 让同一条最终回复被消费两次(复现 20/20);Windows W1 FAIL(`test_run.TestTwoModes`,`KeyError: 'status'`),根因未确定,GitHub Windows 运行器上 600 次单独、8,090 次负载、12 次完整套件未复现;诊断分支 `diag/rc15-c7-w1`、`diag/rc15-c7-w1-2` 保留。用户批准 Candidate 7 方向、R01–R14,之后批准 `run.py` 修正与构建。
+- 修复(构建提交 `29e7e78`):账本事务锁(检查 + 持久消费记录一步完成,`send()` 写新事务也持锁);不可读账本 `ledger_integrity_unknown`,`verify` 报 `unreadable_record`;`run.py advance` 消息记录用 `send_nonce`/`read_nonce`(Candidate 6 及更早在 Native Host 模式下两侧都抛重复 nonce);流式回复不推进;按事务(`reply_to_nonce`)判断已记录;消费后崩溃 → PAUSED + `manual_recovery_required`,不重放、不重发。设计:`docs/AUTHORIZATION-MODEL.md` 第 9 节。证据:`RC15-CANDIDATE-7-EVIDENCE.md`、`RC15-CANDIDATE-7-TRACEABILITY.md`。
+- ZIP `rc15-candidate-7-29e7e78.zip`,SHA-256 `c2c73a5b…0690`,两次构建一致;构建目录核心测试 544 项 0 失败。扩展 1.0.7,权限不变,exe 与 `native_host.py` 不变。
+- 验收工具:当前候选 7(连接名 `.rc15g`,批次 `evidence\c7\c7-<UTC>`,工作目录 `$Root\c7\`);W15 增加 U25–U26;W16 原样保留;`TASKBOOK-6.md` 冻结。交接:`CODEX-HANDOFF-7.md`。CI:核心分批作业的挂起看门狗 900 s → 1500 s(Windows 批次 4 约 15 分钟,一直在推进;只改 CI 配置)。
+- 残余风险:Candidate 6 的 W1 根因未知;真实 Chrome 的 Native Host 场景只在 Linux 上运行;Muse 身份(UAT-06);真实 ChatGPT/Muse 未验证;重复负载作业中执行器测试偶发 FileLock 超时(重跑通过,执行器未改)。

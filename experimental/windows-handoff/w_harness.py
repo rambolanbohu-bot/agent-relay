@@ -60,9 +60,12 @@ CANDIDATES = {
     "6": {"zip": "rc15-candidate-6-5cd8cf5.zip",
           "sha256": "bdf622835be450123b0d1b3cf8c2fe8751190ab8192a032fc0b6aac6597fa46f",
           "build_commit": "5cd8cf54d96aef7ac9a61f2ae4628fd54d082488", "host_name": "com.agentrelay.host.rc15f"},
+    "7": {"zip": "rc15-candidate-7-29e7e78.zip",
+          "sha256": "c2c73a5b6ff5932e157e79303d62abed32508aa432e14c8d95c6f59a51380690",
+          "build_commit": "29e7e78ffdd38fb163f8df69062c1269491c4707", "host_name": "com.agentrelay.host.rc15g"},
 }
-CURRENT_CANDIDATE = "6"            # the only candidate this harness writes evidence for
-BATCHED = ("2", "3", "4", "5", "6")  # candidates whose evidence lives in acceptance batches
+CURRENT_CANDIDATE = "7"            # the only candidate this harness writes evidence for
+BATCHED = ("2", "3", "4", "5", "6", "7")  # candidates whose evidence lives in acceptance batches
 CANDIDATE_ZIP = CANDIDATES["1"]["zip"]          # candidate 1 (historical) names kept for older callers
 CANDIDATE_SHA256 = CANDIDATES["1"]["sha256"]
 # Paths whose content is the package; must be unchanged since the candidate's build commit.
@@ -352,7 +355,7 @@ def load_results(root, date=None):
 
 
 def verdict(results, identity=None, leaks=(), tasks=None):
-    """ACCEPTED only when W0 and every required task (W1-W16 for candidates 5 and 6, W1-W15 for
+    """ACCEPTED only when W0 and every required task (W1-W16 for candidates 5 to 7, W1-W15 for
     candidate 4, W1-W14 before)
     is a PASS recorded on Windows, every result carries the expected candidate identity (and
     batch), and the evidence scan is clean."""
@@ -1034,8 +1037,9 @@ def check_installed_identity(install_dir, zip_path, host_name="com.agentrelay.ho
 # Extension identity for candidates 2 and 3 (P0-A: bounded reconnects need chrome.storage.session).
 # Extension version per candidate (candidate 4: user authorization popup, 1.0.4;
 # candidate 5: grant lifecycle and live chat identity, 1.0.5).
-# candidate 6: review fixes A-E, 1.0.6
-EXTENSION_VERSION_BY_CANDIDATE = {"2": "1.0.3", "3": "1.0.3", "4": "1.0.4", "5": "1.0.5", "6": "1.0.6"}
+# candidate 6: review fixes A-E, 1.0.6; candidate 7: one consumption of a final reply, run.py advance, 1.0.7
+EXTENSION_VERSION_BY_CANDIDATE = {"2": "1.0.3", "3": "1.0.3", "4": "1.0.4", "5": "1.0.5", "6": "1.0.6",
+                                  "7": "1.0.7"}
 EXPECTED_EXTENSION_VERSION = EXTENSION_VERSION_BY_CANDIDATE[CURRENT_CANDIDATE]
 EXPECTED_EXTENSION_PERMISSIONS = ("nativeMessaging", "storage", "tabs")
 EXPECTED_HOST_PERMISSIONS = ("https://chatgpt.com/*", "https://muse.ai/*")
@@ -1696,8 +1700,8 @@ def build_parser():
     parser.add_argument("--root", required=True)
     parser.add_argument("--simulate", action="store_true", help="unit tests only; labels results 'simulated'")
     parser.add_argument("--candidate", choices=sorted(CANDIDATES), default=CURRENT_CANDIDATE,
-                        help="6 = current acceptance (default); 1-5 = read their historical evidence only")
-    parser.add_argument("--batch", default=None, help="batch id, e.g. c6-<UTC> (default: evidence/c<N>/CURRENT)")
+                        help="7 = current acceptance (default); 1-6 = read their historical evidence only")
+    parser.add_argument("--batch", default=None, help="batch id, e.g. c7-<UTC> (default: evidence/c<N>/CURRENT)")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("env", help="W0; starts a new candidate-2 batch unless --batch is given").set_defaults(fn=cmd_env)
     sub.add_parser("batch", help="print the current batch id and directory").set_defaults(fn=cmd_batch)
@@ -1773,8 +1777,8 @@ def build_parser():
     p.add_argument("--install-dir", required=True)
     p.add_argument("--zip", required=True)
     p.add_argument("--host-name", default=None,
-                   help="connection name; default: the candidate's own (6: com.agentrelay.host.rc15f, "
-                        "5: .rc15e, 4: .rc15d, "
+                   help="connection name; default: the candidate's own (7: com.agentrelay.host.rc15g, "
+                        "6: .rc15f, 5: .rc15e, 4: .rc15d, "
                         "3: .rc15c, 2: .rc15b, 1: .rc15)")
     p.add_argument("--ext-dir", default=None, help="the extension directory Chrome loads ($Ext)")
     p.set_defaults(fn=cmd_ident)

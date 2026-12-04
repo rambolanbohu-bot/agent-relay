@@ -28,7 +28,11 @@ jobs:
     timeout-minutes: 60
     env:
       AGENT_RELAY_TEST_LIVE: "1"
-      AGENT_RELAY_TEST_HANG_SECONDS: "900"
+      # candidate 7: 900 s -> 1500 s (the value the single-process and release-directory
+      # jobs use). Windows batch 4 now runs about 15 min while making progress throughout
+      # (run 47360449650: test_authorization_controls alone 10 min); the 900 s watchdog
+      # stopped it mid-test in runs 47352018338 and 47360449650, not a hang.
+      AGENT_RELAY_TEST_HANG_SECONDS: "1500"
       PYTHONUNBUFFERED: "1"
     strategy:
       fail-fast: false

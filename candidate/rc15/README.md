@@ -50,3 +50,12 @@
 - Fixes the five release blockers of the candidate-5 review: first async grant boundary, Native Host process exclusivity, dispatch-history quarantine, current-transaction binding of page data, pause epochs. Extension 1.0.6, same id, no new permission; Native Host exe unchanged. Connection name `com.agentrelay.host.rc15f`.
 - The first candidate-6 build `b9a9aa2` (ZIP `4ebe2786…6d6f`) failed one Windows CI job (test timing in C09), was never committed here and never handed over.
 - Still HOLD: not a release, not Windows-accepted. Executors disabled, `poc_verified=false`. Acceptance task book: `experimental/windows-handoff/CODEX-HANDOFF-6.md`.
+
+## Candidate 7 (supersedes candidate 6 for acceptance; candidates 1-6 are kept unchanged)
+
+- `rc15-candidate-7-29e7e78.zip`: built twice from the fixed commit `29e7e78ffdd38fb163f8df69062c1269491c4707` (branch `kiro/rc15-candidate-7`); both builds were byte-identical.
+- `rc15-candidate-7-29e7e78.zip.sha256`: `c2c73a5b6ff5932e157e79303d62abed32508aa432e14c8d95c6f59a51380690`.
+- `MANIFEST-7.json` (copy of the ZIP's), `FILE-LIST-7.txt`, `DIFF-6-TO-7.txt` (2 added, 17 changed, 0 removed), `BUILD-INFO-7.json`.
+- Fixes the candidate-6 audit finding (a final reply consumed twice by concurrent reads: one transaction lock for the check and the durable consumption record, also taken by sends) and `run.py advance` in native-host mode (duplicate nonce on both sides since RC14 v6; streaming replies, identical reply text, crash after consumption). Extension 1.0.7, same id, no new permission; Native Host exe and `native_host.py` unchanged. Connection name `com.agentrelay.host.rc15g`.
+- Candidate 6's Windows W1 failure stays recorded (root cause unknown, not reproduced on GitHub Windows runners).
+- Still HOLD: not a release, not Windows-accepted. Executors disabled, `poc_verified=false`. Acceptance task book: `experimental/windows-handoff/CODEX-HANDOFF-7.md`.
