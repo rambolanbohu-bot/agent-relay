@@ -117,7 +117,9 @@ Hotfix7 修了：命令与参数分开存（`PY=py` + `PYARGS=-3`，兜底 `PY=p
 - Pause takes effect in the background at once; the page confirms within 2 s or the popup says it did not. A send already clicked when the user pauses is reported as it ends (UNCERTAIN if unknown) and never resent.
 - Muse chat identity remains unverified on the real site (UAT-06); if Muse can switch chats without changing the URL, Muse stays disabled.
 
-## RC15 Candidate 7 (in progress): one consumption of a final reply
+## RC15 Candidate 7: one consumption of a final reply (extension 1.0.7)
 
-- A final reply whose consumption record was written just before a crash is not returned again (`reply_already_consumed`); the operator records it by hand (`advance --record-reply`). This is the fail-closed side of "consumed once".
+- A final reply whose consumption record was written just before a crash is not returned again (`reply_already_consumed`). `run.py advance` then pauses the project and reports `manual_recovery_required` with the send nonce, read nonce and ledger sequence number; nothing is replayed or resent. The operator reviews that ledger record, records the reply with `file_log.py append` (a `message` with `status: received`, `reply_to_nonce`, `read_nonce`) and runs `resume`. This is the fail-closed side of "consumed once".
+- `run.py advance` does not advance on a streaming (incomplete) reply; it polls until the final reply. Two sends whose replies have identical text are two rounds.
+- Two orchestrator processes advancing the same project at the same moment can make one of them stop with `manual_recovery_required` while the other is still recording the reply (safe direction; `resume` continues). This follows from the code and is not covered by a test.
 - Reads and new sends of one installation serialise on one ledger lock; a reader or sender that cannot get it within 10 s returns an error without content and without sending.

@@ -74,8 +74,9 @@ BATCHES = {
           "test_host_replay", "test_live_identity",
           # RC15 candidate 6: grant lifecycle/pause epochs, host exclusivity and history integrity.
           "test_grant_pause", "test_host_integrity",
-          # RC15 candidate 7: one consumption of a final reply under concurrency.
-          "test_consumption_race"],
+          # RC15 candidate 7: one consumption of a final reply under concurrency;
+          # run.py advance end to end in native-host mode.
+          "test_consumption_race", "test_advance_native"],
 }
 TEST_MODULES = [name for batch in BATCHES.values() for name in batch]
 

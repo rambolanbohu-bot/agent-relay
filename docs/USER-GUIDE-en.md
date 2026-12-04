@@ -1,4 +1,4 @@
-# Agent Relay user guide (RC15 Candidate 6)
+# Agent Relay user guide (RC15 Candidate 7)
 
 Agent Relay passes messages between Muse and ChatGPT in **your own Chrome**. You use your browser and log in as usual; Agent Relay only reads from or sends to the two chats you explicitly authorize.
 
@@ -13,7 +13,7 @@ You do **not** need a separate "clean Chrome", MCP, tab ids, ports, the Native H
    ```
    Stop if it differs from the release notes.
 2. Unzip and double-click `install.bat`. The default location is `%USERPROFILE%\agent-relay-skill`. The installer shows a one-time approval PIN: keep it to yourself and never paste it into an AI chat.
-3. Open `chrome://extensions`, turn on Developer mode, click "Load unpacked" and choose the `transport\extension` folder of the installation. Check that **Agent Relay Browser Adapter 1.0.6** is enabled.
+3. Open `chrome://extensions`, turn on Developer mode, click "Load unpacked" and choose the `transport\extension` folder of the installation. Check that **Agent Relay Browser Adapter 1.0.7** is enabled.
 4. Pin the extension icon to the toolbar (puzzle icon → pin).
 5. Use **one Chrome profile** with Agent Relay at a time (your normal profile is fine). If the extension is loaded in a second profile, only the first one that connects can relay.
 

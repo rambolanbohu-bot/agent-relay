@@ -216,7 +216,8 @@ REQUIRED_FILES = REQUIRED_FILES + CANDIDATE_6_ADDED_FILES
 REQUIRED_FILES_CANDIDATE_6 = REQUIRED_FILES
 # RC15 candidate 7: a final reply is consumed once, also under concurrency.
 CANDIDATE_7_ADDED_FILES = (
-    "tests/test_consumption_race.py",           # K01..K07 with spawned processes, C6 control, mutation
+    "tests/test_consumption_race.py",           # K01..K11 with spawned processes, C6 control, mutations
+    "tests/test_advance_native.py",             # A01..A04 run.py advance (native host), C6 control, mutations
 )
 REQUIRED_FILES = REQUIRED_FILES + CANDIDATE_7_ADDED_FILES
 

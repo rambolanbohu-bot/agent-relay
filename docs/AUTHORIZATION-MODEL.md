@@ -1,4 +1,4 @@
-# 用户授权与聊天隐私模型(RC15 Candidate 6,扩展 1.0.6)
+# 用户授权与聊天隐私模型(RC15 Candidate 7,扩展 1.0.7)
 
 本文说明 Agent Relay 何时可以读取或操作一个聊天页面。适用于 `transport/extension/background.js`、`content.js`、`popup.html/js`、`transport/native_host.py`、`transport/adapter.py`。
 
@@ -174,3 +174,5 @@ Candidate 4 的问题:转发记录从 `inbox.jsonl` 重建,Host 重启后历史�
 ## 9. Candidate 7 补充(Candidate 6 独立审计)
 
 **最终回复只消费一次,并发时也一样。** Candidate 6 在读取账本判断"是否已消费"时没有加锁,之后才另行写入消费记录,并发的多个 `read_latest` 会同时拿到同一条最终回复(审计复现;本仓库测试中 4 个进程 4 个都拿到)。Candidate 7 用账本的事务锁(`discussion.jsonl.tx.lock`,跨进程,与账本自身的写锁分开)把"检查 → 写入消费记录"变成一步;`send()` 写入新的 `send_intent` 时也持有同一把锁,所以回复不会在它所属的发送已经不是最新事务之后才被消费。消费记录在返回正文**之前**持久写入;写入失败(`consumption_record_failed`)或拿不到锁(`transaction_lock_timeout`)都不返回正文;发送拿不到锁时什么都不记录、不派发(`not_sent`)。在消费之后、下一次发送之前崩溃:重启后读取返回 `reply_already_consumed`,不推进、不重发(这条回复只能由操作员按协调器提示手工记录)。`file_log.py verify` 报告同一项目同一发送的重复最终消费(`duplicate_final_consumption`)。流式读取不算消费;项目、站点相互隔离;ChatGPT ↔ Muse 交替不受影响。
+
+**协调器(`orchestrator/run.py advance`)。** 消息记录里的事务编号写作 `send_nonce`(发送)和 `read_nonce`(读取),账本 nonce 唯一的规则不变(Candidate 6 及更早版本在 Native Host 模式下 `advance` 会因重复 nonce 抛出异常)。流式(未完成)回复不推进协作,只返回 `waiting_for_reply`(`reply_streaming`)。"已记录"按事务判断(收到的消息记录 `reply_to_nonce`,即它回答的那次发送),不按内容哈希:两次不同的发送得到相同文字的回复是两轮。最终回复已被持久消费但没有对应的收到消息(两步之间崩溃)时,`advance` 把项目设为 PAUSED、输出 `manual_recovery_required`(含发送 nonce、读取 nonce、账本序号)并以 1 退出,不重放回复、不重发;操作员核对后用 `file_log.py append` 记录这条回复,再 `resume`。

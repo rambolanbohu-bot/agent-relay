@@ -408,7 +408,8 @@ class Runner:
                 "kind": "message",
                 "project_id": project_id,
                 "message_id": res["message_id"],
-                "nonce": res["nonce"],
+                # the send nonce is already the send_intent's (ledger nonces are unique)
+                "send_nonce": res["nonce"],
                 "sender": "muse",
                 "turn_number": turn,
                 "content": text,
@@ -425,6 +426,13 @@ class Runner:
             }, ensure_ascii=False))
             return 0
         # 3. No reply file: poll for a new reply from ChatGPT.
+        # RC15 candidate 7: a final reply the adapter consumed durably but that
+        # was never recorded as a message (crash in between) cannot be read
+        # again. Stop for manual recovery instead of waiting silently; nothing
+        # is replayed or resent.
+        unrecorded = self._unrecorded_consumption(project_id, site)
+        if unrecorded:
+            return self._manual_recovery(project_id, site, unrecorded)
         res = self.adapter.read_latest(site, project_id)
         if not res.get("ok"):
             if res.get("handoff"):
@@ -451,8 +459,23 @@ class Runner:
                                              "again later (poll)."},
                              ensure_ascii=False))
             return 0
-        last = self._last_message(project_id, sender="chatgpt")
-        if last and last.get("content_sha256") == res.get("content_sha256"):
+        # RC15 candidate 7: a streaming (still incomplete) reply never advances
+        # the collaboration; only the final reply of the transaction does.
+        if res.get("streaming"):
+            self._write_heartbeat(project_id, "DISCUSSING")
+            print(json.dumps({"status": "waiting_for_reply",
+                              "project_id": project_id,
+                              "detail": "reply_streaming",
+                              "instruction": "The reply is still being "
+                                             "generated. Run advance again "
+                                             "later (poll)."},
+                             ensure_ascii=False))
+            return 0
+        # RC15 candidate 7: "already recorded" is decided by the transaction
+        # (the send this final reply answers), not by the content hash: two
+        # transactions may legitimately get identical reply text.
+        reply_to = self._consumed_transaction(res.get("nonce"))
+        if self._reply_recorded(project_id, reply_to, res):
             print(json.dumps({"status": "waiting_for_reply",
                               "project_id": project_id,
                               "detail": "latest reply already recorded"},
@@ -463,7 +486,9 @@ class Runner:
             "kind": "message",
             "project_id": project_id,
             "message_id": "m-" + (res.get("nonce") or secrets.token_hex(8)),
-            "nonce": res.get("nonce"),
+            # the read nonce is already the adapter_op's (ledger nonces are unique)
+            "read_nonce": res.get("nonce"),
+            "reply_to_nonce": reply_to,
             "sender": res.get("sender", "chatgpt"),
             "origin": res.get("origin"),
             "turn_number": turn,
@@ -487,6 +512,73 @@ class Runner:
             "honesty": HONESTY_BLOCK["muse_handoff_auto_wake"],
         }, ensure_ascii=False))
         return 0
+
+    # -- RC15 candidate 7: reply transaction helpers --------------------------
+
+    def _consumed_transaction(self, read_nonce):
+        """The send nonce whose final reply the read `read_nonce` consumed
+        (the adapter's record detail "final:<send nonce>"), else None."""
+        if not read_nonce:
+            return None
+        for rec in reversed(self._records()):
+            if rec.get("kind") == "adapter_op" and rec.get("nonce") == read_nonce:
+                detail = str(rec.get("detail") or "")
+                return detail[len("final:"):] if detail.startswith("final:") else None
+        return None
+
+    def _reply_recorded(self, project_id, reply_to, res):
+        """True if the reply to transaction `reply_to` is already a received
+        message. Without a transaction reference: the content hash, as before."""
+        if reply_to is None:
+            last = self._last_message(project_id, sender="chatgpt")
+            return bool(last and last.get("content_sha256") == res.get("content_sha256"))
+        return any(rec.get("kind") == "message" and rec.get("project_id") == project_id
+                   and rec.get("status") == "received" and rec.get("reply_to_nonce") == reply_to
+                   for rec in self._records())
+
+    def _unrecorded_consumption(self, project_id, site):
+        """The final consumption of the project's latest send on `site` when no
+        received message references it (a crash between the adapter's durable
+        consumption record and the message record), else None."""
+        latest, final, reads, txs = None, None, set(), set()
+        for rec in self._records():
+            if rec.get("project_id") != project_id:
+                continue
+            kind = rec.get("kind")
+            if kind == "send_intent" and rec.get("site") == site:
+                latest, final = rec.get("nonce"), None
+            elif kind == "adapter_op" and rec.get("op") == "read_latest" and latest \
+                    and rec.get("status") == "ok" and rec.get("detail") == "final:" + latest:
+                final = rec
+            elif kind == "message" and rec.get("status") == "received":
+                reads.add(rec.get("read_nonce"))
+                txs.add(rec.get("reply_to_nonce"))
+        if final is None or latest in txs or final.get("nonce") in reads:
+            return None
+        return {"reply_to_nonce": latest, "read_nonce": final.get("nonce"),
+                "ledger_seq": final.get("seq")}
+
+    def _manual_recovery(self, project_id, site, unrecorded):
+        self._set_status(project_id, "PAUSED",
+                         detail="manual_recovery_required: final reply to send "
+                                "%s consumed (ledger seq %s), not recorded"
+                                % (unrecorded["reply_to_nonce"], unrecorded["ledger_seq"]))
+        self._write_heartbeat(project_id, "PAUSED")
+        print(json.dumps(dict(unrecorded, **{
+            "status": "manual_recovery_required",
+            "project_id": project_id,
+            "site": site,
+            "instruction": "The final reply to the latest send was consumed "
+                           "(the adapter_op record at the ledger seq above "
+                           "holds its content) but was never recorded as a "
+                           "message, so it cannot be read again. It is NOT "
+                           "replayed and nothing is resent automatically. Ask "
+                           "the user to review that record. To continue, "
+                           "record it as a received message (file_log append "
+                           "with reply_to_nonce and read_nonce above), then: "
+                           "resume --project-id %s" % project_id,
+        }), ensure_ascii=False))
+        return 1
 
     def record_send(self, project_id, message_id, outcome, content_file=None):
         """Record the outcome of a browser-task send (handoff completion).

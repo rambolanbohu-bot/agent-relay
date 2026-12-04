@@ -28,7 +28,8 @@ returns the reply); the ledger, locks and adapter code are real.
     K10 a consumption record torn by a crash mid-write: no content, ledger reported
         unreadable, nothing advanced
     K11 orchestrator (run.py Runner.advance) after a crash between consumption and
-        the next send: no duplicate round, no automatic resend
+        the next send: no duplicate round, no automatic resend; advance stops for
+        manual recovery instead of waiting silently
 
 ADAPTER_SOURCE=<adapter.py> runs the tests against another adapter. The
 PositiveControl class (candidate 6 from its ZIP) and the Mutation class (lock
@@ -433,10 +434,12 @@ class ConsumptionRaceTests2(unittest.TestCase):
             if n.endswith(".py") and not os.path.exists(os.path.join(self.root, "orchestrator", n)):
                 shutil.copyfile(os.path.join(PKG, "orchestrator", n), os.path.join(self.root, "orchestrator", n))
         run, r = _runner(self.root)
-        # Round 1 is sent through the adapter the orchestrator uses. (`advance --reply-file`
-        # itself raises after a confirmed native-host send: a separate, pre-existing defect,
-        # experimental/c7-review/advance_send_defect.py. This test covers the resume path.)
-        self.assertTrue(r.adapter.send("chatgpt", "RC15-K11-ROUND-1", "P-K11").get("ok"))
+        # Round 1 is sent through the orchestrator (advance --reply-file).
+        reply = os.path.join(self.root, "round-1.txt")
+        with open(reply, "w", encoding="utf-8") as handle:
+            handle.write("RC15-K11-ROUND-1")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(r.advance("P-K11", reply_file=reply), 0, out.getvalue())
         p = CTX.Process(target=orchestrator_crash_worker, args=(self.root,))
         run_procs([p])
         self.assertEqual(p.exitcode, 9)                        # consumed, then crashed before recording the round
@@ -445,9 +448,12 @@ class ConsumptionRaceTests2(unittest.TestCase):
         for _ in range(2):                                     # resume twice
             run2, r2 = _runner(self.root)
             with contextlib.redirect_stdout(io.StringIO()) as out:
+                r2.resume("P-K11")
                 code = r2.advance("P-K11")
             res = json.loads(out.getvalue().strip().splitlines()[-1])
-            self.assertEqual((code, res.get("status")), (0, "waiting_for_reply"), res)
+            # candidate 7 run.py: stops for manual recovery (not a silent wait), content not replayed
+            self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), res)
+            self.assertNotIn("content", res)
         led = run.file_log.read_records(r.log_path)
         self.assertEqual([x["nonce"] for x in led if x.get("kind") == "send_intent"], intents_before)   # no resend
         self.assertFalse([x for x in led if x.get("kind") == "message" and x.get("status") == "received"])

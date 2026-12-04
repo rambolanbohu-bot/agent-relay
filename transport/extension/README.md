@@ -1,4 +1,4 @@
-# Agent Relay Browser Adapter — Chrome 扩展（RC15 Candidate 6，扩展版本 1.0.6）
+# Agent Relay Browser Adapter — Chrome 扩展（RC15 Candidate 7，扩展版本 1.0.7）
 
 > **用户授权(Candidate 4)**:只有用户在扩展弹窗(`popup.html`)里点"授权当前聊天"的那个聊天才会被读取或发送;唯一标签页、Host 给的 `tab_id`、内容脚本主动发来的消息都不再是授权。内容脚本在未授权页面完全休眠。设计见 `docs/AUTHORIZATION-MODEL.md`,用户步骤见 `docs/USER-GUIDE-zh.md` / `USER-GUIDE-en.md`。
 >

@@ -1,4 +1,4 @@
-# Agent Relay 使用指南(普通用户,RC15 Candidate 6)
+# Agent Relay 使用指南(普通用户,RC15 Candidate 7)
 
 Agent Relay 让 Muse 和 ChatGPT 在**你自己的 Chrome** 里互相传递消息。你照常使用浏览器、照常登录;只有你明确授权的那两个聊天会被 Agent Relay 读取或发送。
 
@@ -13,7 +13,7 @@ Agent Relay 让 Muse 和 ChatGPT 在**你自己的 Chrome** 里互相传递消�
    ```
    和发布说明里的值不一致就停止。
 2. 解压,双击 `install.bat`,按提示完成。默认安装在 `%USERPROFILE%\agent-relay-skill`。安装器会显示一次性审批 PIN,请自己保存,不要发给任何 AI。
-3. 在 Chrome 打开 `chrome://extensions`,打开"开发者模式",点"加载已解压的扩展程序",选择安装目录里的 `transport\extension` 文件夹。确认 **Agent Relay Browser Adapter 1.0.6** 已启用。
+3. 在 Chrome 打开 `chrome://extensions`,打开"开发者模式",点"加载已解压的扩展程序",选择安装目录里的 `transport\extension` 文件夹。确认 **Agent Relay Browser Adapter 1.0.7** 已启用。
 4. 把扩展图标固定到工具栏(拼图图标 → 图钉),方便下一步使用。
 5. 同一时间只在**一个 Chrome 配置(个人资料)**里使用 Agent Relay(用你平常的配置即可)。如果在第二个配置里也加载了扩展,只有先连上的那个能协作。
 
