@@ -335,7 +335,12 @@ def reconcile(log_path, verify_fn=None):
 
 def verify_log(log_path):
     """Recompute hashes; report corrupt / out-of-order / duplicate records."""
-    records = read_records(log_path)
+    try:
+        records = read_records(log_path)
+    except ValueError:
+        # RC15 candidate 7: a record that is not JSON (a torn write) is reported,
+        # not raised: the ledger's integrity cannot be established.
+        return {"records": None, "problems": [{"seq": None, "problem": "unreadable_record"}], "ok": False}
     problems = []
     prev_seq = 0
     seen_message_ids = set()

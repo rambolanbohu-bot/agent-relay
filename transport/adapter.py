@@ -439,7 +439,9 @@ class Adapter:
         try:
             records = file_log.read_records(self.log_path)
         except Exception:
-            return "reply_not_linked_to_transaction"
+            # RC15 candidate 7: an unreadable ledger (e.g. a torn record left by a
+            # crash during a write) cannot prove the reply was not consumed: no content.
+            return "ledger_integrity_unknown"
         latest, consumed = None, False
         for rec in records:
             if (rec.get("project_id") or "") != (project_id or "") and project_id:

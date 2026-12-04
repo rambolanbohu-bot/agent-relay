@@ -1,0 +1,24 @@
+diff --git a/orchestrator/run.py b/orchestrator/run.py
+index 37dcd70..41f7b0d 100644
+--- a/orchestrator/run.py
++++ b/orchestrator/run.py
+@@ -408,7 +408,8 @@ class Runner:
+                 "kind": "message",
+                 "project_id": project_id,
+                 "message_id": res["message_id"],
+-                "nonce": res["nonce"],
++                # the send nonce is already the send_intent's (ledger nonces are unique)
++                "send_nonce": res["nonce"],
+                 "sender": "muse",
+                 "turn_number": turn,
+                 "content": text,
+@@ -463,7 +464,8 @@ class Runner:
+             "kind": "message",
+             "project_id": project_id,
+             "message_id": "m-" + (res.get("nonce") or secrets.token_hex(8)),
+-            "nonce": res.get("nonce"),
++            # the read nonce is already the adapter_op's (ledger nonces are unique)
++            "read_nonce": res.get("nonce"),
+             "sender": res.get("sender", "chatgpt"),
+             "origin": res.get("origin"),
+             "turn_number": turn,

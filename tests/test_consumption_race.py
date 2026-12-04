@@ -22,6 +22,13 @@ returns the reply); the ledger, locks and adapter code are real.
         sent or advanced on restart
     K06 file_log.verify detects a duplicate final consumption
     K07 streaming reads, project/site isolation, ChatGPT <-> Muse alternation
+    K08 a reply with a wrong content hash is refused, consumes nothing; the valid
+        reply afterwards is consumed exactly once
+    K09 the REAL Adapter.send() racing a consumption takes the same lock
+    K10 a consumption record torn by a crash mid-write: no content, ledger reported
+        unreadable, nothing advanced
+    K11 orchestrator (run.py Runner.advance) after a crash between consumption and
+        the next send: no duplicate round, no automatic resend
 
 ADAPTER_SOURCE=<adapter.py> runs the tests against another adapter. The
 PositiveControl class (candidate 6 from its ZIP) and the Mutation class (lock
@@ -154,6 +161,75 @@ def crash_after_consume_worker(root):
         return out
     mod.file_log.append_record = append_then_die
     ad.read_latest("chatgpt", "P-K")
+
+
+def real_send_worker(root, reader_checked, intent_written, q):
+    mod, ad = adapter(root, "s-k1")
+    ad._wait_outbox = lambda nonce, timeout: {"direction": "extension_to_coordinator", "envelope": {
+        "type": "send_result", "nonce": nonce, "ok": True, "delivery": "message_sent", "message_id": "dom-k9",
+        "origin": "https://chatgpt.com"}}
+    reader_checked.wait(WAIT)
+    r = ad.send("chatgpt", "RC15-K09", "P-K", nonce="s-k2")    # production path, no test lock
+    intent_written.set()
+    q.put(("sender", bool(r.get("ok"))))
+
+
+def torn_write_worker(root):
+    mod, ad = adapter(root, "s-k")
+    real = mod.file_log.append_record
+
+    def torn(path, record):
+        if str(record.get("detail", "")).startswith("final:"):
+            line = json.dumps(dict(record, seq=99, ts="x"))
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(line[: len(line) // 2])        # half a record, no newline
+                f.flush()
+                os.fsync(f.fileno())
+            os._exit(9)
+        return real(path, record)
+    mod.file_log.append_record = torn
+    ad.read_latest("chatgpt", "P-K")
+
+
+def _runner(root):
+    """run.py Runner in native_host mode with the host round trip stubbed: a send is
+    confirmed; a read returns the final reply to the project's latest send."""
+    sys.path.insert(0, os.path.join(root, "orchestrator"))
+    spec = importlib.util.spec_from_file_location("run_c7_%d" % os.getpid(), os.path.join(root, "orchestrator", "run.py"))
+    run = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(run)
+    r = run.Runner(root, mode="native_host")
+    ad = r.adapter
+    ad.native_host_connected = lambda: True
+    ad._write_command = lambda cmd: None
+
+    def wait(nonce, timeout):
+        intents = [x for x in run.file_log.read_records(ad.log_path) if x.get("kind") == "send_intent"]
+        if intents and intents[-1]["nonce"] == nonce:
+            return {"direction": "extension_to_coordinator", "envelope": {
+                "type": "send_result", "nonce": nonce, "ok": True, "delivery": "message_sent",
+                "message_id": "dom-" + nonce, "origin": "https://chatgpt.com"}}
+        return {"direction": "extension_to_coordinator", "envelope": {
+            "type": "read_result", "nonce": nonce, "found": True, "content": "SYNTH-ROUND-REPLY",
+            "reply_to_nonce": intents[-1]["nonce"], "streaming": False, "origin": "https://chatgpt.com"}}
+    ad._wait_outbox = wait
+    return run, r
+
+
+def orchestrator_crash_worker(root):
+    import io
+    import contextlib
+    run, r = _runner(root)
+    real = run.file_log.append_record
+
+    def die_after_final(path, record):
+        out = real(path, record)
+        if str(record.get("detail", "")).startswith("final:"):
+            os._exit(9)
+        return out
+    run.file_log.append_record = die_after_final
+    with contextlib.redirect_stdout(io.StringIO()):
+        r.advance("P-K11")
 
 
 class _Null:
@@ -295,6 +371,90 @@ class ConsumptionRaceTests(unittest.TestCase):
         self.assertTrue(self.mod.file_log.verify_log(self.ad.log_path)["ok"])
 
 
+class ConsumptionRaceTests2(unittest.TestCase):
+    """K08-K11 (added for R09, R10, R11, R12); same setup as ConsumptionRaceTests."""
+    setUp = ConsumptionRaceTests.setUp
+    tearDown = ConsumptionRaceTests.tearDown
+
+    def test_K08_hash_mismatch_consumes_nothing(self):
+        sent(self.mod, self.ad, "s-k")
+        rec = {"direction": "extension_to_coordinator",
+               "envelope": {"type": "read_result", "found": True, "content": "SYNTH-TAMPERED",
+                            "content_sha256": "0" * 64, "reply_to_nonce": "s-k", "streaming": False,
+                            "origin": "https://chatgpt.com"}}
+        self.ad._wait_outbox = lambda nonce, timeout: rec
+        r = self.ad.read_latest("chatgpt", "P-K")
+        self.assertEqual((r.get("ok"), r.get("error")), (False, "hash_mismatch"), r)
+        self.assertNotIn("content", r)
+        self.assertEqual(finals(self.mod, self.ad, "s-k"), [])
+        _, ad = adapter(self.root, "s-k", content="SYNTH-VALID")
+        self.assertEqual(ad.read_latest("chatgpt", "P-K").get("content"), "SYNTH-VALID")
+        self.assertEqual(ad.read_latest("chatgpt", "P-K").get("reason"), "reply_already_consumed")
+        self.assertEqual(len(finals(self.mod, self.ad, "s-k")), 1)
+
+    def test_K09_real_send_path_takes_the_transaction_lock(self):
+        sent(self.mod, self.ad, "s-k1")
+        reader_checked, intent_written, q = CTX.Event(), CTX.Event(), CTX.Queue()
+        run_procs([CTX.Process(target=checking_reader_worker, args=(self.root, reader_checked, intent_written, q)),
+                   CTX.Process(target=real_send_worker, args=(self.root, reader_checked, intent_written, q))])
+        res = dict(drain(q, 2))
+        self.assertTrue(res["sender"])
+        recs = self.mod.file_log.read_records(self.ad.log_path)
+        intent = next(r["seq"] for r in recs if r.get("kind") == "send_intent" and r.get("nonce") == "s-k2")
+        for f in finals(self.mod, self.ad, "s-k1"):
+            self.assertLess(f["seq"], intent, "Adapter.send wrote its send_intent inside a consumption")
+
+    def test_K10_torn_consumption_record_fails_closed(self):
+        sent(self.mod, self.ad, "s-k")
+        p = CTX.Process(target=torn_write_worker, args=(self.root,))
+        run_procs([p])
+        self.assertEqual(p.exitcode, 9)
+        _, ad = adapter(self.root, "s-k")                      # restart
+        r = ad.read_latest("chatgpt", "P-K")
+        self.assertEqual((r.get("ok"), r.get("error")), (False, "ledger_integrity_unknown"), r)
+        self.assertNotIn("content", r)
+        v = self.mod.file_log.verify_log(self.ad.log_path)
+        self.assertFalse(v["ok"])
+        self.assertIn("unreadable_record", [x["problem"] for x in v["problems"]])
+        with self.assertRaises(ValueError):                    # nothing can be appended (no glued record)
+            self.mod.file_log.append_record(self.ad.log_path, {"kind": "message", "project_id": "P-K",
+                                                               "message_id": "m-x", "content": "x"})
+
+    def test_K11_orchestrator_resume_after_crash_between_consumption_and_next_send(self):
+        import io
+        import contextlib
+        subprocess.run([sys.executable, os.path.join(PKG, "orchestrator", "run.py"), "--skill-root", self.root,
+                        "--mode", "browser_task", "create", "--topic", "t", "--project-id", "P-K11"],
+                       capture_output=True, check=True, timeout=60, env=dict(os.environ, PYTHONPATH=""))
+        shutil.copyfile(os.path.join(PKG, "orchestrator", "run.py"), os.path.join(self.root, "orchestrator", "run.py"))
+        for extra in ("approvals",):
+            shutil.copytree(os.path.join(PKG, extra), os.path.join(self.root, extra), dirs_exist_ok=True)
+        for n in os.listdir(os.path.join(PKG, "orchestrator")):
+            if n.endswith(".py") and not os.path.exists(os.path.join(self.root, "orchestrator", n)):
+                shutil.copyfile(os.path.join(PKG, "orchestrator", n), os.path.join(self.root, "orchestrator", n))
+        run, r = _runner(self.root)
+        # Round 1 is sent through the adapter the orchestrator uses. (`advance --reply-file`
+        # itself raises after a confirmed native-host send: a separate, pre-existing defect,
+        # experimental/c7-review/advance_send_defect.py. This test covers the resume path.)
+        self.assertTrue(r.adapter.send("chatgpt", "RC15-K11-ROUND-1", "P-K11").get("ok"))
+        p = CTX.Process(target=orchestrator_crash_worker, args=(self.root,))
+        run_procs([p])
+        self.assertEqual(p.exitcode, 9)                        # consumed, then crashed before recording the round
+        led = run.file_log.read_records(r.log_path)
+        intents_before = [x["nonce"] for x in led if x.get("kind") == "send_intent"]
+        for _ in range(2):                                     # resume twice
+            run2, r2 = _runner(self.root)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                code = r2.advance("P-K11")
+            res = json.loads(out.getvalue().strip().splitlines()[-1])
+            self.assertEqual((code, res.get("status")), (0, "waiting_for_reply"), res)
+        led = run.file_log.read_records(r.log_path)
+        self.assertEqual([x["nonce"] for x in led if x.get("kind") == "send_intent"], intents_before)   # no resend
+        self.assertFalse([x for x in led if x.get("kind") == "message" and x.get("status") == "received"])
+        self.assertEqual(len([x for x in led if x.get("kind") == "adapter_op" and str(x.get("detail", "")).startswith("final:")]), 1)
+        self.assertTrue(run.file_log.verify_log(r.log_path)["ok"])
+
+
 def run_named(source, names):
     """Run named ConsumptionRaceTests against another adapter. {name: passed}."""
     out = {}
@@ -346,6 +506,35 @@ class MutationLockRemoved(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
         self.assertEqual({k for k, v in res.items() if v}, set(), res)
+
+
+@unittest.skipIf(os.environ.get("ADAPTER_SOURCE"), "controls run against the repository adapter only")
+class MutationSendPathLockRemoved(unittest.TestCase):
+    """Only Adapter.send() stops taking the transaction lock: K09 (the real send path)
+    must FAIL, while K02 (whose test sender takes the lock itself) still passes."""
+
+    def test_send_path_lock_removed_is_detected(self):
+        with open(os.path.join(PKG, "transport", "adapter.py"), encoding="utf-8") as handle:
+            src = handle.read()
+        old = "            with self._tx_lock():\n                file_log.send_intent("
+        self.assertEqual(src.count(old), 1, "mutation anchor")
+        src = src.replace(old, "            with _Null() if False else __import__('contextlib').nullcontext():\n"
+                               "                file_log.send_intent(")
+        tmp = tempfile.mkdtemp(prefix="c7-mut2-")
+        try:
+            path = os.path.join(tmp, "adapter.py")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(src)
+            out = {}
+            for cls, name in (("ConsumptionRaceTests2", "test_K09_real_send_path_takes_the_transaction_lock"),
+                              ("ConsumptionRaceTests", "test_K02_consumption_never_follows_a_newer_send_intent")):
+                proc = subprocess.run([sys.executable, os.path.abspath(__file__), cls + "." + name], capture_output=True,
+                                      text=True, timeout=300, env=dict(os.environ, ADAPTER_SOURCE=path))
+                out[name] = proc.returncode == 0
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertEqual(out, {"test_K09_real_send_path_takes_the_transaction_lock": False,
+                               "test_K02_consumption_never_follows_a_newer_send_intent": True}, out)
 
 
 if __name__ == "__main__":
