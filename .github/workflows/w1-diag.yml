@@ -1,0 +1,54 @@
+name: w1-diag
+# Diagnostic only (branch diag/rc15-c7-w1, never merged): reproduce the W1 release-directory
+# error in test_run.TestTwoModes.test_execute_allowed_with_approval_writes_file on Windows.
+# GitHub-hosted runner, not the user's machine.
+on:
+  push:
+    branches: ["diag/**"]
+permissions:
+  contents: read
+jobs:
+  repro:
+    name: W1 repro (windows-latest, ${{ matrix.part }})
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      AGENT_RELAY_TEST_LIVE: "1"
+      AGENT_RELAY_TEST_HANG_SECONDS: "1500"
+      PYTHONUNBUFFERED: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [a, b, c]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Defender state (context only)
+        continue-on-error: true
+        shell: pwsh
+        run: Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled, AMServiceEnabled | Format-List
+      - name: build the release directory
+        run: python tests/build_dist.py --out build/dist
+      - name: the test, isolated and under load, inside the release directory
+        continue-on-error: true
+        run: python experimental/c7-w1-diag/repro_w1.py --root build/dist --out w1-diag-out --isolated 100 --loaded 150 --parallel 4 --loaded-seconds 900
+      - name: full core suite inside the release directory (the W1 condition), twice
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Set-Location build/dist
+          foreach ($i in 1, 2) {
+            python tests/run_tests.py --suite core *> "../../w1-diag-out/core-$i.txt"
+            "core run $i exit=$LASTEXITCODE" | Tee-Object -Append ../../w1-diag-out/core-exit.txt
+            Select-String -Path "../../w1-diag-out/core-$i.txt" -Pattern '^(FAIL|ERROR):|^Tests run' | ForEach-Object { $_.Line }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: w1-diag-${{ matrix.part }}
+          path: w1-diag-out
