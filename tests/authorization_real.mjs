@@ -104,8 +104,13 @@ function chatHtml(site, chatId) {
 }
 
 function patchOnce(src, old, neu, what) {
+  // A checkout may hold the file with CRLF line endings (.gitattributes eol=crlf).
+  if (src.split(old).length !== 2 && old.includes("\n")) {
+    old = old.replace(/\n/g, "\r\n");
+    neu = neu.replace(/\n/g, "\r\n");
+  }
   if (src.split(old).length !== 2) throw new Error(what + ": anchor not found once");
-  return src.replace(old, neu);
+  return src.split(old).join(neu);
 }
 
 function makeExtension(dir, opts = {}) {
