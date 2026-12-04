@@ -5,6 +5,8 @@
 
 ## 0. 安全边界(违反任一条立即停止并报告)
 
+**适用范围(用户决定,Candidate 5 复核后明确):** 本节的测试账号、专用配置目录、受控浏览器与 MCP 规则**只适用于受控 MCP 专项诊断与实验室测试(W2–W14)**,不适用于普通客户模式的 W15 与真实客户 UAT W16。W15、W16 按普通客户的方式进行:用户使用**自己现有的 Chrome 和已有登录状态**,本人登录 ChatGPT、Muse,本人点击授权;不要求注册专门测试账号;不使用 Clean Chrome、受控浏览器或 MCP;只在**专门新建的非敏感测试聊天**里收发(不用真实私人聊天);Agent/Codex 不读取、不复制、不连接日常 Chrome 的配置目录,只运行 `adapter.py`/`w_harness.py` 等命令并检查 `$Cand` 下的状态文件。
+
 1. 只用一次性 **测试账号** 和一次性 **专用测试配置目录**。不得连接、复制或读取日常 Chrome/Edge 配置(`%LOCALAPPDATA%\Google\Chrome\User Data`、`%LOCALAPPDATA%\Microsoft\Edge\User Data`),不得读取任何私人标签页。代码层面拒绝手写的 `--autoConnect`、`--browserUrl`、`--wsEndpoint`、`--userDataDir`、`--remote-debugging-*`、`--user-data-dir` 等参数,以及位于真实浏览器配置位置内、经过符号链接或联接点的"专用配置"。唯一的连接方式是受控测试浏览器(`browser-start`)+ 会话 `--connect`:连接参数由代码内部生成,连接前逐项核实浏览器身份(见 `experimental/rc15-devtools/W9-ISOLATION.md`)。
 2. 只发预先写好的非敏感消息,格式 `RC15-ACCEPT-<任务编号>-<8位随机十六进制>`。证据里不得出现聊天文本、URL 路径、标题、Cookie、令牌、截图、HAR。
 3. MCP 诊断证据永远是 `authority:"none"`:不得据此发送、重发、执行、批准或判定消息成功。判定只看 Native Host 回执和 RC14 账本。
@@ -377,7 +379,7 @@ FAIL/恢复:出现 `UNCERTAIN` 就停下该轮并按 RC14 对账处理,**不得�
 
 ### W15 客户模式:用户授权与聊天隐私(Gate A,真实客户浏览器,Candidate 4 新增,Candidate 5 增加安全预检 U13–U18)
 目的:按普通用户的方式(`docs/USER-GUIDE-zh.md`)在**用户自己的日常 Chrome** 里使用 Agent Relay,证明 Candidate 3 Gate A 发现的两个 P0 缺陷已经关闭:没有用户授权不会自动绑定任何标签页;未授权聊天的内容不会被观察、读取或转交。不使用 MCP,不使用受控浏览器。
-前提:W1、W10 PASS;已按 CODEX-HANDOFF-5 第 2 节安装 `$Cand`(连接名 `com.agentrelay.host.rc15e`)并在日常 Chrome 加载 `$Ext`(1.0.5)。**顺序:U1–U4 → 安全预检 U13–U18 → U5–U12。** 安全预检任何一步 FAIL:立即停止 Gate A(W15 记 `FAIL`,W16 记 `BLOCKED`),不要继续后面的步骤。**只登录测试账号**;每个站点除测试聊天外,再开一个**测试账号里的另一个聊天**作为"其他私人聊天"(不要用真实私人聊天)。Cloudflare 等真人验证由用户本人完成;无法完成就记 `BLOCKED`。
+前提:W1、W10 PASS;已按 CODEX-HANDOFF-5 第 2 节安装 `$Cand`(连接名 `com.agentrelay.host.rc15e`)并在用户日常 Chrome 加载 `$Ext`(1.0.5)。**普通客户模式**:用户自己的 Chrome 与已有登录(不要求测试账号,不用 Clean Chrome/受控浏览器/MCP),用户本人登录与点击授权;"测试聊天"与"其他聊天"都是用户**专门新建的非敏感聊天**。**顺序:U1–U4 → 安全预检 U13–U18 → U5–U12。** 安全预检任何一步 FAIL:立即停止 Gate A(W15 记 `FAIL`,W16 记 `BLOCKED`),不要继续后面的步骤。每个站点除测试聊天外,再新建一个非敏感聊天作为"其他聊天"(代表其他私人聊天;不要使用真实私人聊天)。Cloudflare 等真人验证由用户本人完成;无法完成就记 `BLOCKED`。
 
 | 步骤 | 操作 | 预期 |
 |---|---|---|
@@ -425,7 +427,7 @@ PASS:U1–U18 全部符合预期。FAIL:任何一步未授权时发生了发送�
 记录:`record --task W15 --status PASS|FAIL|BLOCKED --note "<80 字符内,不含聊天内容>"`,并在报告里逐步写出 U1–U18 的结果。
 
 ### W16 真实客户 UAT-00 至 UAT-09(Candidate 5 新增;用户本人 + Codex,真实站点)
-目的:云端只用合成页面验证过(见 CODEX-HANDOFF-5 第 0.3 节),真实 ChatGPT 与 Muse 页面的行为必须由用户在**自己的日常 Chrome** 里确认。Codex 负责命令与记录,用户负责登录、真人验证和页面上的点击。只用测试账号和测试聊天。
+目的:云端只用合成页面验证过(见 CODEX-HANDOFF-5 第 0.3 节),真实 ChatGPT 与 Muse 页面的行为必须由用户在**自己的日常 Chrome** 里确认。Codex 负责命令与记录,用户负责登录、真人验证和页面上的点击。用户使用自己现有的 Chrome 与已有登录状态(无需专门测试账号;不用 Clean Chrome 与 MCP),只在专门新建的非敏感测试聊天里进行。
 前提:W15 PASS(含安全预检)。任一 UAT FAIL:W16 记 `FAIL`;因外部原因无法完成:记 `BLOCKED` 并写明原因。
 
 | 编号 | 内容 | 通过标准 |
