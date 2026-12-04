@@ -18,7 +18,7 @@
  * RC15 candidate 5 adds the grant-lifecycle matrix A01..A10 (run for BOTH
  * ChatGPT and Muse) and the background half of the live-identity matrix
  * (L2_*): results and dispatches after an unannounced SPA chat switch.
- * The grant-request deadline is shortened in the loaded copy (10 s -> 400 ms)
+ * The grant-request deadline is shortened in the loaded copy (10 s -> 2 s)
  * so the deadline cases run fast; nothing else in the source is changed.
  */
 "use strict";
@@ -30,7 +30,10 @@ const { webcrypto } = require("crypto");
 
 const SRC = fs.readFileSync(process.env.BG_SOURCE ||
   path.join(__dirname, "..", "transport", "extension", "background.js"), "utf-8")
-  .replace("var GRANT_REQUEST_TIMEOUT_MS = 10000;", "var GRANT_REQUEST_TIMEOUT_MS = 400;");
+  // 2 s (not 400 ms): candidate 6 made it ONE deadline for every grant stage, and a
+  // normal grant exceeded 400 ms on a loaded Windows runner (CI run 47332486839, T09
+  // no_longer_valid). Still below the 4 s popup-reply timeout used by A05.
+  .replace("var GRANT_REQUEST_TIMEOUT_MS = 10000;", "var GRANT_REQUEST_TIMEOUT_MS = 2000;");
 const EXT = "jeelmedmciafjnfdpnjgbgipplcddhka";
 const POPUP = "chrome-extension://" + EXT + "/popup.html";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
