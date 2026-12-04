@@ -1,0 +1,101 @@
+{
+  "branch": "kiro/rc15-candidate-6",
+  "ci_for_build_commit": {
+    "core_release_real_chrome_repeat_jobs": "15/15 success on windows-latest and ubuntu-latest (core batches, single-process Windows, clean release directory, real Chrome incl. candidate-6 first-async/pause scenarios with synthetic pages, Linux second host process and two-way relay, candidate-3/4/5 positive controls, repeat-under-load)",
+    "experimental_jobs": "failed by design at this commit: the acceptance tools still pinned candidate 5; the acceptance-tools commit re-pins them",
+    "first_attempt": true,
+    "note": "GitHub Actions; not a user-machine acceptance",
+    "run": 47272076636,
+    "superseded_build_run": {
+      "commit": "b9a9aa24d1a3690b6960d693ad54d3bac8b5e54f",
+      "result": "Windows release-directory job: mutation M15 not detected (C09 depended on whether an offset file existed); all other non-experimental jobs passed",
+      "run": 47269906873
+    }
+  },
+  "core_tests_inside_built_directory": {
+    "errors": 0,
+    "failures": 0,
+    "run": 524,
+    "skip_reason": "8 need a Git checkout; 21 opt-in real-Chrome tests; 6 positive-control tests need the candidate-3/4/5 ZIPs (not in a release directory)",
+    "skipped": 35,
+    "tracebacks_in_output": 0
+  },
+  "deterministic_rebuild_identical": true,
+  "diff_from_candidate_5": {
+    "added": 4,
+    "changed": 23,
+    "file": "DIFF-5-TO-6.txt",
+    "removed": 0
+  },
+  "executors_default": "disabled",
+  "extension": {
+    "action_popup": "popup.html",
+    "host_permissions": [
+      "https://chatgpt.com/*",
+      "https://muse.ai/*"
+    ],
+    "id": "jeelmedmciafjnfdpnjgbgipplcddhka",
+    "permissions": [
+      "nativeMessaging",
+      "storage",
+      "tabs"
+    ],
+    "version": "1.0.6"
+  },
+  "fixes": [
+    "A: grant request registered before the first async call (epochs, order, one deadline for every stage); target chat (expected_url) required and re-checked at the click; any navigation cancels; an older request never replaces a newer grant",
+    "B: OS lock on state_dir/host.lock (FileLock flock/msvcrt.locking, never removed) taken before any state is read; a second host waits 10 s, writes host_busy and exits without dispatching; one Chrome profile per installation",
+    "C: complete journal records only; loss of trust persisted in dispatch.quarantine.json before any repair, never lifted automatically; history checked before expiry",
+    "D: page data must carry the command's session_id; only the reply to the latest confirmed send of the project on that site, from that site's origin, consumed once",
+    "E: persisted pause epochs; tasks of an older epoch end for good in the background and in the page; out-of-order notices ignored; popup reports page confirmation; re-grant while paused starts paused",
+    "test-only: C09 starts from the normal running state (superseded build b9a9aa2)"
+  ],
+  "freeze_commit": "5cd8cf54d96aef7ac9a61f2ae4628fd54d082488",
+  "host_exe_sha256": "0e6a9748685d48e435a7f07775bdb9ba020f1348661a154b9276e3bc37bf36de",
+  "host_exe_unchanged_from_candidate_5": true,
+  "manifest_copy": "MANIFEST-6.json",
+  "manifest_file_count": 144,
+  "manifest_total_bytes": 2315507,
+  "mcp_evidence_authority": "none",
+  "mcp_required_for_customers": false,
+  "native_host_name_for_acceptance": "com.agentrelay.host.rc15f",
+  "new_permissions": [],
+  "not_in_package": [
+    "experimental/",
+    "candidate/",
+    ".git",
+    ".github",
+    ".gitattributes",
+    ".gitignore"
+  ],
+  "parent_review_commit": "84091dce80b1645f35098eb3914b6463478e9c2a",
+  "poc_verified": false,
+  "real_chrome_not_verified": [
+    "real ChatGPT / Muse pages (W15, W16)",
+    "whether Muse can show another chat under the same URL (UAT-06)",
+    "extension reload in real Chrome (UAT-08)"
+  ],
+  "software": {
+    "chrome_devtools_mcp": "1.15.0 (diagnostics only; not needed by customers)",
+    "node": "^20.19.0 || ^22.12.0 || >=23 (JS tests, diagnostics)",
+    "python": "3.11+",
+    "third_party_python_packages": "none"
+  },
+  "source_commit": "5cd8cf54d96aef7ac9a61f2ae4628fd54d082488",
+  "source_tree": "0a92e1e66de20ea15ffce4ab7d00218b5cbbc669",
+  "status": "RC15 CANDIDATE 6 - HOLD - NOT A RELEASE - NOT WINDOWS-ACCEPTED",
+  "superseded_unreleased_build": {
+    "commit": "b9a9aa24d1a3690b6960d693ad54d3bac8b5e54f",
+    "reason": "Windows release-directory CI: test C09 timing (offset file absent) let mutation M15 pass; test-only fix; never committed to candidate/, never handed over",
+    "zip_sha256": "4ebe2786bdef4a07c7c0949477383d522a37f88896641f195692695299065d6f"
+  },
+  "supersedes": {
+    "kept": true,
+    "zip_name": "rc15-candidate-5-bf0f63d.zip",
+    "zip_sha256": "2bc51a1e10b488509f2736e5dd5925e9bc3ec2415d9a31be8e53363ff9b2b53e"
+  },
+  "zip_bytes": 748916,
+  "zip_entries": 145,
+  "zip_name": "rc15-candidate-6-5cd8cf5.zip",
+  "zip_sha256": "bdf622835be450123b0d1b3cf8c2fe8751190ab8192a032fc0b6aac6597fa46f"
+}

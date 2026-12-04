@@ -57,9 +57,12 @@ CANDIDATES = {
     "5": {"zip": "rc15-candidate-5-bf0f63d.zip",
           "sha256": "2bc51a1e10b488509f2736e5dd5925e9bc3ec2415d9a31be8e53363ff9b2b53e",
           "build_commit": "bf0f63d7f7bf2c721f5cd01f79a7be6e6e2acc79", "host_name": "com.agentrelay.host.rc15e"},
+    "6": {"zip": "rc15-candidate-6-5cd8cf5.zip",
+          "sha256": "bdf622835be450123b0d1b3cf8c2fe8751190ab8192a032fc0b6aac6597fa46f",
+          "build_commit": "5cd8cf54d96aef7ac9a61f2ae4628fd54d082488", "host_name": "com.agentrelay.host.rc15f"},
 }
-CURRENT_CANDIDATE = "5"            # the only candidate this harness writes evidence for
-BATCHED = ("2", "3", "4", "5")     # candidates whose evidence lives in acceptance batches
+CURRENT_CANDIDATE = "6"            # the only candidate this harness writes evidence for
+BATCHED = ("2", "3", "4", "5", "6")  # candidates whose evidence lives in acceptance batches
 CANDIDATE_ZIP = CANDIDATES["1"]["zip"]          # candidate 1 (historical) names kept for older callers
 CANDIDATE_SHA256 = CANDIDATES["1"]["sha256"]
 # Paths whose content is the package; must be unchanged since the candidate's build commit.
@@ -349,7 +352,7 @@ def load_results(root, date=None):
 
 
 def verdict(results, identity=None, leaks=(), tasks=None):
-    """ACCEPTED only when W0 and every required task (W1-W16 for candidate 5, W1-W15 for
+    """ACCEPTED only when W0 and every required task (W1-W16 for candidates 5 and 6, W1-W15 for
     candidate 4, W1-W14 before)
     is a PASS recorded on Windows, every result carries the expected candidate identity (and
     batch), and the evidence scan is clean."""
@@ -1031,7 +1034,8 @@ def check_installed_identity(install_dir, zip_path, host_name="com.agentrelay.ho
 # Extension identity for candidates 2 and 3 (P0-A: bounded reconnects need chrome.storage.session).
 # Extension version per candidate (candidate 4: user authorization popup, 1.0.4;
 # candidate 5: grant lifecycle and live chat identity, 1.0.5).
-EXTENSION_VERSION_BY_CANDIDATE = {"2": "1.0.3", "3": "1.0.3", "4": "1.0.4", "5": "1.0.5"}
+# candidate 6: review fixes A-E, 1.0.6
+EXTENSION_VERSION_BY_CANDIDATE = {"2": "1.0.3", "3": "1.0.3", "4": "1.0.4", "5": "1.0.5", "6": "1.0.6"}
 EXPECTED_EXTENSION_VERSION = EXTENSION_VERSION_BY_CANDIDATE[CURRENT_CANDIDATE]
 EXPECTED_EXTENSION_PERMISSIONS = ("nativeMessaging", "storage", "tabs")
 EXPECTED_HOST_PERMISSIONS = ("https://chatgpt.com/*", "https://muse.ai/*")
@@ -1692,8 +1696,8 @@ def build_parser():
     parser.add_argument("--root", required=True)
     parser.add_argument("--simulate", action="store_true", help="unit tests only; labels results 'simulated'")
     parser.add_argument("--candidate", choices=sorted(CANDIDATES), default=CURRENT_CANDIDATE,
-                        help="5 = current acceptance (default); 1-4 = read their historical evidence only")
-    parser.add_argument("--batch", default=None, help="batch id, e.g. c5-<UTC> (default: evidence/c<N>/CURRENT)")
+                        help="6 = current acceptance (default); 1-5 = read their historical evidence only")
+    parser.add_argument("--batch", default=None, help="batch id, e.g. c6-<UTC> (default: evidence/c<N>/CURRENT)")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("env", help="W0; starts a new candidate-2 batch unless --batch is given").set_defaults(fn=cmd_env)
     sub.add_parser("batch", help="print the current batch id and directory").set_defaults(fn=cmd_batch)
@@ -1769,8 +1773,8 @@ def build_parser():
     p.add_argument("--install-dir", required=True)
     p.add_argument("--zip", required=True)
     p.add_argument("--host-name", default=None,
-                   help="connection name; default: the candidate's own (5: com.agentrelay.host.rc15e, "
-                        "4: .rc15d, "
+                   help="connection name; default: the candidate's own (6: com.agentrelay.host.rc15f, "
+                        "5: .rc15e, 4: .rc15d, "
                         "3: .rc15c, 2: .rc15b, 1: .rc15)")
     p.add_argument("--ext-dir", default=None, help="the extension directory Chrome loads ($Ext)")
     p.set_defaults(fn=cmd_ident)

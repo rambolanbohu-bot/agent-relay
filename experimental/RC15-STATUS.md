@@ -240,3 +240,12 @@ Codex 报告 W3 FAIL(`not_listed`)。查明两个 Agent Relay 自身缺陷:诊�
 - 首个构建 `bfdb822`(ZIP `686e1973…b429`)在 CI 真实 Chrome 作业失败(测试副本的补丁锚点不认 CRLF 检出),只改测试后在 `bf0f63d` 重建;`bfdb822` 的 ZIP 从未提交、从未交付。
 - 验收工具:当前候选 5(连接名 `.rc15e`,批次 `evidence\c5\c5-<UTC>`,工作目录 `$Root\c5\`);W15 增加安全预检 U13–U18;新增 W16 真实客户 UAT-00 至 UAT-09;Candidate 1–4 证据只读;`TASKBOOK-4.md` 冻结。交接:`CODEX-HANDOFF-5.md`。
 - 残余风险:Muse 身份是 URL 启发式(UAT-06 决定能否启用);Host 重启时进行中的 send 一律 UNCERTAIN;真实 Chrome 中扩展重新加载只在模拟中验证;`issued_at` 依赖本机时钟。
+
+## 15. Candidate 6(分支 `kiro/rc15-candidate-6`,HOLD)
+
+- 起因:Candidate 5 定向复核(`RC15-CANDIDATE-5-REVIEW.md`)确认五类发布阻塞缺陷;用户批准按复核提案修复,并补充安全检查。
+- 修复(构建提交 `5cd8cf5`):A 授权请求在第一次异步调用前登记、目标聊天必填、唯一期限;B Host 进程操作系统锁;C 派发历史永久隔离、先查历史后查过期;D 正文绑定当前事务(会话、站点、最近一次已确认发送、只消费一次);E 暂停纪元。设计:`docs/AUTHORIZATION-MODEL.md` 第 8 节。证据:`RC15-CANDIDATE-6-EVIDENCE.md`。
+- ZIP `rc15-candidate-6-5cd8cf5.zip`,SHA-256 `bdf62283…a46f`,两次构建一致;构建目录核心测试 524 项 0 失败。扩展 1.0.6,权限不变,exe 不变。
+- 首个构建 `b9a9aa2`(ZIP `4ebe2786…6d6f`)在 Windows 发行目录作业中,变异 M15 因测试 C09 的时序(尚无偏移文件)未被发现;只改测试后在 `5cd8cf5` 重建;`b9a9aa2` 的 ZIP 从未提交、从未交付。
+- 验收工具:当前候选 6(连接名 `.rc15f`,批次 `evidence\c6\c6-<UTC>`,工作目录 `$Root\c6\`);W15 增加 U19–U24;W16 原样保留;`TASKBOOK-5.md` 冻结。交接:`CODEX-HANDOFF-6.md`。
+- 残余风险:Muse 身份(UAT-06);一个安装只支持一个 Chrome 配置;隔离永久,之后需要人工处理旧的 UNCERTAIN;真实 Chrome 中的扩展重新加载只在模拟中验证。

@@ -41,3 +41,12 @@
 - Fixes the three P0 defects of the candidate-4 Windows safety pre-check: late grant after stop/revoke (grant request lifecycle, two-phase activate/commit), reads racing an SPA chat switch (live chat identity in the content script and the background), native host replay (per-process request table, consumption per protocol slot, durable dispatch before forwarding, command expiry). Extension 1.0.5, same id, no new permission; Native Host exe unchanged. Connection name `com.agentrelay.host.rc15e`.
 - The first candidate-5 build `bfdb822` (ZIP `686e1973…b429`) failed the real-Chrome CI job (CRLF test anchors), was never committed here and never handed over.
 - Still HOLD: not a release, not Windows-accepted. Executors disabled, `poc_verified=false`. Acceptance task book: `experimental/windows-handoff/CODEX-HANDOFF-5.md`.
+
+## Candidate 6 (supersedes candidate 5 for acceptance; candidates 1-5 are kept unchanged)
+
+- `rc15-candidate-6-5cd8cf5.zip`: built twice from the fixed commit `5cd8cf54d96aef7ac9a61f2ae4628fd54d082488` (branch `kiro/rc15-candidate-6`); both builds were byte-identical.
+- `rc15-candidate-6-5cd8cf5.zip.sha256`: `bdf622835be450123b0d1b3cf8c2fe8751190ab8192a032fc0b6aac6597fa46f`.
+- `MANIFEST-6.json` (copy of the ZIP's), `FILE-LIST-6.txt`, `DIFF-5-TO-6.txt` (4 added, 23 changed, 0 removed), `BUILD-INFO-6.json`.
+- Fixes the five release blockers of the candidate-5 review: first async grant boundary, Native Host process exclusivity, dispatch-history quarantine, current-transaction binding of page data, pause epochs. Extension 1.0.6, same id, no new permission; Native Host exe unchanged. Connection name `com.agentrelay.host.rc15f`.
+- The first candidate-6 build `b9a9aa2` (ZIP `4ebe2786…6d6f`) failed one Windows CI job (test timing in C09), was never committed here and never handed over.
+- Still HOLD: not a release, not Windows-accepted. Executors disabled, `poc_verified=false`. Acceptance task book: `experimental/windows-handoff/CODEX-HANDOFF-6.md`.
