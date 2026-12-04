@@ -1,0 +1,2 @@
+{"rounds": 20, "procs": 4, "double_consumed_rounds": 20}
+{"rounds": 20, "procs": 4, "double_consumed_rounds": 0}
