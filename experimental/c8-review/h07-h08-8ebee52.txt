@@ -1,0 +1,48 @@
+test_V09_send_without_content_hash_cannot_be_closed (__main__.RecoveryReferenceTests.test_V09_send_without_content_hash_cannot_be_closed) ... FAIL
+test_V10_conflicting_send_nonce_and_message_id (__main__.RecoveryReferenceTests.test_V10_conflicting_send_nonce_and_message_id) ... FAIL
+
+======================================================================
+FAIL: test_V09_send_without_content_hash_cannot_be_closed (__main__.RecoveryReferenceTests.test_V09_send_without_content_hash_cannot_be_closed)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/projects/sandbox/agent-relay/tests/test_recovery_gate.py", line 749, in test_V09_send_without_content_hash_cannot_be_closed
+    self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), res)
+AssertionError: Tuples differ: (0, 'resumed') != (1, 'manual_recovery_required')
+
+First differing element 0:
+0
+1
+
+- (0, 'resumed')
++ (1, 'manual_recovery_required') : {'status': 'resumed', 'project_id': 'P-ADV', 'turn_number': 1, 'next': 'advance --project-id P-ADV'}
+
+======================================================================
+FAIL: test_V10_conflicting_send_nonce_and_message_id (__main__.RecoveryReferenceTests.test_V10_conflicting_send_nonce_and_message_id)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/projects/sandbox/agent-relay/tests/test_recovery_gate.py", line 768, in test_V10_conflicting_send_nonce_and_message_id
+    self.assertEqual(view["effective"], [], view)
+AssertionError: Lists differ: [{'kind': 'message', 'project_id': 'P-ADV'[281 chars]00'}] != []
+
+First list contains 1 additional elements.
+First extra element 0:
+{'kind': 'message', 'project_id': 'P-ADV', 'message_id': 'm-s-b', 'send_nonce': 's-a', 'sender': 'muse', 'turn_number': 1, 'content': 'RC15-G-ROUND-1', 'status': 'sent', 'content_sha256': '7b9575556e87cfb921b7e1caf69179f1142e338b8d8ca13d829aa6d2eaaa43c6', 'content_len': 14, 'seq': 6, 'ts': '2026-12-05T02:05:05.305228+00:00'}
+
++ []
+- [{'content': 'RC15-G-ROUND-1',
+-   'content_len': 14,
+-   'content_sha256': '7b9575556e87cfb921b7e1caf69179f1142e338b8d8ca13d829aa6d2eaaa43c6',
+-   'kind': 'message',
+-   'message_id': 'm-s-b',
+-   'project_id': 'P-ADV',
+-   'send_nonce': 's-a',
+-   'sender': 'muse',
+-   'seq': 6,
+-   'status': 'sent',
+-   'ts': '2026-12-05T02:05:05.305228+00:00',
+-   'turn_number': 1}] : {'collaboration': True, 'effective': [{'kind': 'message', 'project_id': 'P-ADV', 'message_id': 'm-s-b', 'send_nonce': 's-a', 'sender': 'muse', 'turn_number': 1, 'content': 'RC15-G-ROUND-1', 'status': 'sent', 'content_sha256': '7b9575556e87cfb921b7e1caf69179f1142e338b8d8ca13d829aa6d2eaaa43c6', 'content_len': 14, 'seq': 6, 'ts': '2026-12-05T02:05:05.305228+00:00'}], 'rejected': [{'message_id': 'm-s-a', 'ledger_seq': 7, 'reason': 'wrong_turn'}], 'blockers': [{'kind': 'unrecorded_confirmed_send', 'site': 'chatgpt', 'message_id': 'm-s-b', 'send_nonce': 's-b', 'ledger_seq': 4}]}
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.082s
+
+FAILED (failures=2)

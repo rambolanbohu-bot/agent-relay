@@ -658,9 +658,11 @@ class Runner:
         if item["kind"] not in ("unrecorded_final_consumption", "unrecorded_confirmed_send"):
             return self._recover_refused(
                 project_id, ledger_seq, item["kind"],
-                "The source record itself fails its integrity check, so the "
-                "message cannot be recovered unambiguously. Do not edit the "
-                "ledger; keep the project paused and report it.")
+                "The source record cannot be verified (its stored integrity "
+                "metadata does not match, or an older send has no recorded "
+                "content hash), so the message cannot be recovered "
+                "unambiguously. Do not edit the ledger; keep the project "
+                "paused and report it.")
         source = next(x for x in records if x.get("seq") == ledger_seq)
         text = None
         if content_file:
@@ -683,11 +685,6 @@ class Runner:
                    "origin": source.get("origin"), "sender": file_log.sender_for_origin(source.get("origin")),
                    "content": content, "status": "received"}
         else:
-            if not source.get("content_sha256"):
-                return self._recover_refused(
-                    project_id, ledger_seq, "send_hash_missing",
-                    "This send has no recorded content hash (older ledger), so the "
-                    "sent text cannot be verified. Keep the project paused.")
             if text is None or hashlib.sha256(text.encode("utf-8")).hexdigest() != source["content_sha256"]:
                 return self._recover_refused(
                     project_id, ledger_seq, "content_does_not_match_send",

@@ -60,10 +60,10 @@ class TestLocalPage(unittest.TestCase):
             target=self.page.serve_forever, daemon=True)
         self.thread.start()
         # Wait for the server to bind (serve_forever sets .server first).
+        import time
         for _ in range(100):
             if self.page.server is not None:
                 break
-            import time
             time.sleep(0.01)
         self.assertIsNotNone(self.page.server)
         # Fail fast if the serving thread died (a stdout encoding error once

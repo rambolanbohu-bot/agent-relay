@@ -44,6 +44,10 @@ process exits (os._exit) right after the durable record.
         is rejected; the correct text closes it
     V08 several items recovered in sequence: turns stay consecutive, the round
         limit is reached exactly at turn 6
+    V09 a confirmed send without a recorded content hash can never be closed:
+        neither by a hand-written record nor by run.py recover
+    V10 a sent record whose send_nonce and message_id name different sends closes
+        neither of them
 
 Every blocked send asserts: no new send_intent, no command dispatched to the
 host, no new turn, no new consumption. RUN_SOURCE=<package root> runs the tests
@@ -710,6 +714,71 @@ class RecoveryCommandTests(RecoveryIntegrityTests):
         self.assert_clean()
 
 
+class RecoveryReferenceTests(RecoveryCommandTests):
+    """Review of 8ebee52: the H07/H08 boundaries."""
+    test_V05_wrong_sender_or_metadata_then_correct = None
+    test_V06_two_concurrent_recover_calls = None
+    test_V07_confirmed_send_recovery_references_and_direction = None
+    test_V08_several_items_in_sequence_and_round_limit = None
+
+    def confirmed_send(self, nonce, text, with_hash=True):
+        """A confirmed send of the project whose "sent" message was never written
+        (as S01 leaves it), optionally from an older ledger without a content hash."""
+        fl = self.run.file_log
+        fl.send_intent(self.r.log_path, PID, "m-" + nonce, nonce, _sha(text) if with_hash else None,
+                       len(text), extra={"site": "chatgpt"})
+        fl.send_confirm(self.r.log_path, "m-" + nonce, "sent")
+        self.restart()
+        return next(i for i in self.intents() if i["nonce"] == nonce)
+
+    def append_raw(self, rec):
+        path = os.path.join(self.tmp, rec["message_id"] + ".json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(rec, handle)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.run.file_log.main(["append", "--log", self.r.log_path, "--record-file", path]), 0)
+        self.restart()
+
+    def test_V09_send_without_content_hash_cannot_be_closed(self):
+        intent = self.confirmed_send("s-nohash", T1, with_hash=False)
+        self.assertNotIn("content_sha256", intent)
+        self.append_raw({"kind": "message", "project_id": PID, "message_id": "m-raw-nohash",
+                         "send_nonce": "s-nohash", "sender": "muse", "turn_number": 1,
+                         "content": "SYNTH-ANY-TEXT", "status": "sent"})
+        code, res = call(self.r.resume, PID)
+        self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), res)
+        self.assertEqual([b["kind"] for b in res["recovery"]], ["unverifiable_confirmed_send"], res)
+        self.assertEqual(self.r._turn_number(PID), 0)
+        code, res = self.recover_cmd(intent["seq"], T1)
+        self.assertEqual((code, res.get("status"), res.get("reason")),
+                         (1, "recovery_refused", "unverifiable_confirmed_send"), res)
+        self.assertEqual(self.r._messages(PID), [])
+        self.assertEqual(self.host().commands, [])
+
+    def test_V10_conflicting_send_nonce_and_message_id(self):
+        a = self.confirmed_send("s-a", T1)
+        b = self.confirmed_send("s-b", T2)
+        # each names one send by send_nonce and the OTHER by message_id, with the text of the
+        # send_nonce side: neither may close either transaction
+        self.append_raw({"kind": "message", "project_id": PID, "message_id": "m-s-b", "send_nonce": "s-a",
+                         "sender": "muse", "turn_number": 1, "content": T1, "status": "sent"})
+        self.append_raw({"kind": "message", "project_id": PID, "message_id": "m-s-a", "send_nonce": "s-b",
+                         "sender": "muse", "turn_number": 1, "content": T2, "status": "sent"})
+        view = self.run.file_log.project_view(self.ledger(), PID)
+        self.assertEqual(view["effective"], [], view)
+        self.assertEqual(sorted(b_["send_nonce"] for b_ in view["blockers"]), ["s-a", "s-b"])
+        self.assertEqual([x["reason"] for x in view["rejected"]], ["conflicting_references"] * 2, view["rejected"])
+        # recover then closes each with its own references, in ledger order
+        for intent, text, turn in ((a, T1, 1), (b, T2, 2)):
+            code, res = self.recover_cmd(intent["seq"], text)
+            self.assertEqual((code, res.get("status"), res.get("turn_number")), (0, "recovered", turn), res)
+        msgs = self.r._messages(PID)
+        self.assertEqual([(m["send_nonce"], m["content"], m["turn_number"]) for m in msgs],
+                         [("s-a", T1, 1), ("s-b", T2, 2)])
+        self.assertEqual(call(self.r.resume, PID)[0], 0)
+        self.assert_clean()
+
+
 class AdapterEntryTests(_Gate):
     def test_E01_direct_adapter_calls_on_a_blocked_project(self):
         self.send(T1, "chatgpt")
@@ -897,6 +966,17 @@ MUTATIONS = {
          "                elif _expected_sender(key, item) is None or rec.get(\"sender\") != _expected_sender(key, item):  # sender check\n",
          "                elif False:  # sender check\n"),
         "RecoveryCommandTests.test_V05_wrong_sender_or_metadata_then_correct", "resumed"],
+    "unverifiable_send_closable": [
+        ("orchestrator/file_log.py",
+         "                    \"kind\": \"unrecorded_confirmed_send\" if intent.get(\"content_sha256\")\n"
+         "                    else \"unverifiable_confirmed_send\", \"site\": intent.get(\"site\"),\n",
+         "                    \"kind\": \"unrecorded_confirmed_send\", \"site\": intent.get(\"site\"),\n"),
+        "RecoveryReferenceTests.test_V09_send_without_content_hash_cannot_be_closed", "resumed"],
+    "conflicting_reference_check_removed": [
+        ("orchestrator/file_log.py",
+         "                    conflict = by_mid is not None and by_mid.get(\"nonce\") != rec.get(\"send_nonce\")\n",
+         "                    conflict = False\n"),
+        "RecoveryReferenceTests.test_V10_conflicting_send_nonce_and_message_id", "!= []"],
     "resume_guard_removed": [
         ("orchestrator/run.py", "        blockers = self._recovery_blockers(project_id)  # gate: resume\n",
          "        blockers = []  # gate: resume\n"),

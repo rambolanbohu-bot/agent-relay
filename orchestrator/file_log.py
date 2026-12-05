@@ -404,26 +404,34 @@ def project_view(records, project_id):
         elif kind == "send_success" or (kind == "send_reconciled" and rec.get("status") == "sent"):
             intent = intents_by_mid.get(rec.get("message_id"))
             if intent is not None and ("send", intent.get("nonce")) not in closed:
+                # a send without a recorded content hash (older ledger) cannot be
+                # verified, so it can never be closed (like a failed consumption)
                 open_items.setdefault(("send", intent.get("nonce")), {
-                    "kind": "unrecorded_confirmed_send", "site": intent.get("site"),
+                    "kind": "unrecorded_confirmed_send" if intent.get("content_sha256")
+                    else "unverifiable_confirmed_send", "site": intent.get("site"),
                     "message_id": intent.get("message_id"), "send_nonce": intent.get("nonce"),
                     "ledger_seq": intent.get("seq"), "_hash": intent.get("content_sha256")})
         elif kind == "message" and rec.get("project_id") == project_id:
-            key = None
+            key, conflict = None, False
             if rec.get("status") == "received" and rec.get("read_nonce"):
                 key = ("consumption", rec.get("read_nonce"))
             elif rec.get("status") == "sent":
+                by_mid = intents_by_mid.get(rec.get("message_id"))
                 if rec.get("send_nonce"):
                     key = ("send", rec.get("send_nonce"))
-                elif rec.get("message_id") in intents_by_mid:
-                    key = ("send", intents_by_mid[rec["message_id"]].get("nonce"))
+                    # a message_id that is another send's names a different transaction
+                    conflict = by_mid is not None and by_mid.get("nonce") != rec.get("send_nonce")
+                elif by_mid is not None:
+                    key = ("send", by_mid.get("nonce"))
             item = open_items.get(key) if key else None
             reason = None
             if not _integrity_ok(rec):
                 reason = "message_integrity_failed"
+            elif conflict:
+                reason = "conflicting_references"
             elif item is not None:
-                if item["kind"] == "consumption_integrity_failed":
-                    reason = "consumption_integrity_failed"
+                if item["kind"] in ("consumption_integrity_failed", "unverifiable_confirmed_send"):
+                    reason = item["kind"]
                 elif key[0] == "consumption" and rec.get("reply_to_nonce") != item["reply_to_nonce"]:
                     reason = "wrong_transaction"
                 elif key[0] == "consumption" and rec.get("origin") != item["_origin"]:
