@@ -1,0 +1,7 @@
+== against a1de590 (git worktree, its own run.py / adapter.py / file_log.py)
+test_V08_several_items_in_sequence_and_round_limit             FAILED | AssertionError: Tuples differ: (1, 'recovery_refused', 'no_open_item_at_ledger_seq') != (1, 'recovery_refused', 'out_of_order')
+test_V11a_confirmed_send_then_consumed_reply                   FAILED | AssertionError: 1 != 0
+test_V11b_consumed_reply_then_confirmed_send                   FAILED | AssertionError: Tuples differ: (1, 'no_open_item_at_ledger_seq') != (1, 'out_of_order')
+test_V11c_event_order_not_send_intent_order                    FAILED | AssertionError: Tuples differ: (0, None) != (1, 'out_of_order')
+test_V12_order_cannot_be_established                           FAILED | AssertionError: 'recovery_order_unknown' not found in ['unrecorded_final_consumption'] : {'status': 'manual_recovery_required', 'project_id': 'P-ADV', 'recovery': [{'kind': 'unrecorded_final
+test_G07_older_consumption_not_hidden_by_newer_transaction     PASSED | 

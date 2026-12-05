@@ -611,7 +611,10 @@ class Runner:
                            "To recover each item: recover --project-id %s "
                            "--ledger-seq <ledger_seq> (a consumed reply is taken "
                            "from its ledger record; a confirmed send needs "
-                           "--content-file with the exact sent text). All "
+                           "--content-file with the exact sent text), one at a "
+                           "time in the order listed (the order they happened; "
+                           "a later item is refused while an earlier one is "
+                           "open). All "
                            "message fields and the turn are derived from the "
                            "ledger. A record that does not match stays in the "
                            "ledger as history and does not count. Then: "
@@ -655,7 +658,8 @@ class Runner:
                 "No unresolved record of this project has this ledger_seq (already "
                 "recovered, or not a final consumption / confirmed send). Run "
                 "resume to see what is still open.")
-        if item["kind"] not in ("unrecorded_final_consumption", "unrecorded_confirmed_send"):
+        if item["kind"] not in ("unrecorded_final_consumption", "unrecorded_confirmed_send") \
+                and item is view["blockers"][0]:
             return self._recover_refused(
                 project_id, ledger_seq, item["kind"],
                 "The source record cannot be verified (its stored integrity "
@@ -663,6 +667,21 @@ class Runner:
                 "content hash), so the message cannot be recovered "
                 "unambiguously. Do not edit the ledger; keep the project "
                 "paused and report it.")
+        # RC15 candidate 8: the same ordering rule as the replay: only the earliest
+        # unresolved item, in authoritative event order, may be recovered now.
+        if view["next_recoverable"] != ledger_seq:  # ordering guard (recover)
+            if view["next_recoverable"] is None:
+                return self._recover_refused(
+                    project_id, ledger_seq, "recovery_order_unknown",
+                    "The ledger's sequence numbers do not establish the order of "
+                    "the unresolved items, so none can be recovered "
+                    "unambiguously. Do not edit the ledger; keep the project "
+                    "paused and report it.")
+            return self._recover_refused(
+                project_id, ledger_seq, "out_of_order",
+                "Unresolved items are recovered in the order they happened "
+                "(final consumption or send confirmation). Recover ledger_seq "
+                "%s first." % view["next_recoverable"])
         source = next(x for x in records if x.get("seq") == ledger_seq)
         text = None
         if content_file:

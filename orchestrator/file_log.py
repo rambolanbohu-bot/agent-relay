@@ -376,16 +376,32 @@ def project_view(records, project_id):
       while nothing is open, is accepted as before (older ledgers).
     The items still open are the blockers. Everything returned is content-free
     except "effective" (the message records themselves). Records are never
-    modified. A project without a project record is returned unchanged."""
+    modified. Items must be closed in event order (the order of the final
+    consumption or of the send confirmation in the ledger): a message for any
+    item but the earliest open one is rejected (out_of_order); if the ledger's
+    sequence numbers do not establish that order, nothing can be closed
+    (recovery_order_unknown). A project without a project record is returned
+    unchanged."""
     msgs = [r for r in records if r.get("kind") == "message" and r.get("project_id") == project_id]
     if not project_id or not any(r.get("kind") == "project" and r.get("project_id") == project_id
                                  for r in records):
-        return {"collaboration": False, "effective": msgs, "rejected": [], "blockers": []}
+        return {"collaboration": False, "effective": msgs, "rejected": [], "blockers": [],
+                "next_recoverable": None}
     intents_by_mid, site_of, latest_on_site = {}, {}, {}
     open_items, closed = {}, set()
     effective, rejected = [], []
     turn = 0
+    # Recovery order is the authoritative event order: the ledger sequence of the
+    # event that opened each item (final consumption; send_success /
+    # send_reconciled), never the operator's order or the send_intent's. It is
+    # known only while every record carries a strictly increasing seq.
+    prev_seq, order_known = 0, True
     for rec in records:
+        seq = rec.get("seq")
+        if isinstance(seq, int) and not isinstance(seq, bool) and seq > prev_seq:
+            prev_seq = seq
+        else:
+            order_known = False
         kind = rec.get("kind")
         if kind == "send_intent" and rec.get("project_id") == project_id:
             intents_by_mid[rec.get("message_id")] = rec
@@ -399,7 +415,7 @@ def project_view(records, project_id):
             open_items[("consumption", rec.get("nonce"))] = {
                 "kind": "unrecorded_final_consumption" if ok else "consumption_integrity_failed",
                 "site": site_of.get(x), "read_nonce": rec.get("nonce"), "reply_to_nonce": x,
-                "ledger_seq": rec.get("seq"), "_origin": rec.get("origin"),
+                "ledger_seq": rec.get("seq"), "event_seq": rec.get("seq"), "_origin": rec.get("origin"),
                 "_hash": _content_hash(rec["content"]) if ok else None}
         elif kind == "send_success" or (kind == "send_reconciled" and rec.get("status") == "sent"):
             intent = intents_by_mid.get(rec.get("message_id"))
@@ -410,7 +426,8 @@ def project_view(records, project_id):
                     "kind": "unrecorded_confirmed_send" if intent.get("content_sha256")
                     else "unverifiable_confirmed_send", "site": intent.get("site"),
                     "message_id": intent.get("message_id"), "send_nonce": intent.get("nonce"),
-                    "ledger_seq": intent.get("seq"), "_hash": intent.get("content_sha256")})
+                    "ledger_seq": intent.get("seq"), "event_seq": rec.get("seq"),
+                    "_hash": intent.get("content_sha256")})
         elif kind == "message" and rec.get("project_id") == project_id:
             key, conflict = None, False
             if rec.get("status") == "received" and rec.get("read_nonce"):
@@ -432,6 +449,10 @@ def project_view(records, project_id):
             elif item is not None:
                 if item["kind"] in ("consumption_integrity_failed", "unverifiable_confirmed_send"):
                     reason = item["kind"]
+                elif not order_known:
+                    reason = "recovery_order_unknown"
+                elif key != next(iter(open_items)):  # ordering guard: only the earliest open item
+                    reason = "out_of_order"
                 elif key[0] == "consumption" and rec.get("reply_to_nonce") != item["reply_to_nonce"]:
                     reason = "wrong_transaction"
                 elif key[0] == "consumption" and rec.get("origin") != item["_origin"]:
@@ -463,7 +484,11 @@ def project_view(records, project_id):
         item["_latest_on_site"] = key[0] != "consumption" or latest_on_site.get(item["site"]) == item["reply_to_nonce"]
     scope = list(open_items.values())  # project-wide: every unresolved item of the project
     blockers = [{k: v for k, v in item.items() if not k.startswith("_")} for item in scope]
-    return {"collaboration": True, "effective": effective, "rejected": rejected, "blockers": blockers}
+    if blockers and not order_known:
+        blockers.append({"kind": "recovery_order_unknown"})
+    return {"collaboration": True, "effective": effective, "rejected": rejected, "blockers": blockers,
+            # the only item that may be recovered now (blockers are in event order)
+            "next_recoverable": blockers[0]["ledger_seq"] if blockers and order_known else None}
 
 
 def recovery_blockers(records, project_id):

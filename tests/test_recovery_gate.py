@@ -42,12 +42,18 @@ process exits (os._exit) right after the durable record.
     V06 two concurrent run.py recover calls for one item: exactly one message
     V07 confirmed-send recovery with wrong references, direction, sender or text
         is rejected; the correct text closes it
-    V08 several items recovered in sequence: turns stay consecutive, the round
+    V08 several items: the later one is refused first (raw and recover), then
+        chronological recovery, exactly once; turns stay consecutive, the round
         limit is reached exactly at turn 6
     V09 a confirmed send without a recorded content hash can never be closed:
         neither by a hand-written record nor by run.py recover
     V10 a sent record whose send_nonce and message_id name different sends closes
         neither of them
+    V11 items are recovered in authoritative event order (final consumption, send
+        confirmation), by both paths: send then reply (a), reply then send (b),
+        confirmation order rather than send_intent order (c); V08: two replies
+    V12 if the ledger's sequence numbers do not establish the order, nothing is
+        recovered
 
 Every blocked send asserts: no new send_intent, no command dispatched to the
 host, no new turn, no new consumption. RUN_SOURCE=<package root> runs the tests
@@ -302,20 +308,21 @@ class RecoveryGateTests(_Gate):
     def test_G07_older_consumption_not_hidden_by_newer_transaction(self):
         self.send(T1, "chatgpt")
         x = self.intents()[-1]["nonce"]
-        self.crash_consume()
-        # A newer confirmed chatgpt transaction, as candidate 7 allowed after the crash (G01):
-        # send_intent, send_success and its "sent" message.
+        # A newer, complete chatgpt transaction (send_intent, send_success, "sent" message),
+        # then a durable consumption of the reply to the OLDER send that was never recorded
+        # (as an earlier candidate could leave it). The older consumption must still block.
         fl = self.run.file_log
         fl.send_intent(self.r.log_path, PID, "m-newer", "newer", _sha(T2), len(T2), extra={"site": "chatgpt"})
         fl.send_confirm(self.r.log_path, "m-newer", "sent")
         fl.append_record(self.r.log_path, {"kind": "message", "project_id": PID, "message_id": "m-newer",
                                            "send_nonce": "newer", "sender": "muse", "turn_number": 2,
                                            "content": T2, "status": "sent"})
+        self.forge_consumption(x, "chatgpt", "SYNTH-REPLY-1")
         self.restart()
         before = self.snapshot()
         code, res = call(self.r.advance, PID, site="chatgpt")
         self.assert_refused((code, res), before)
-        self.assertIn(x, [b.get("reply_to_nonce") for b in res["recovery"]])
+        self.assertEqual([b.get("reply_to_nonce") for b in res["recovery"]], [x], res)
 
     def test_G08_multiple_unresolved_block_until_all_recovered(self):
         self.send(T1, "chatgpt")
@@ -690,18 +697,29 @@ class RecoveryCommandTests(RecoveryIntegrityTests):
         self.send(T1, "chatgpt")
         self.send(T2, "muse")
         x, y = [i["nonce"] for i in self.intents()]
-        self.crash_consume()
-        self.forge_consumption(y, "muse", "SYNTH-REPLY-2")
-        # rejected attempts first: they must not move the turn or the round limit
+        self.crash_consume()                                   # X consumed first ...
+        self.forge_consumption(y, "muse", "SYNTH-REPLY-2")     # ... then Y
+        fx, fy = self.final_for(x), self.final_for(y)
+        # rejected attempts: noise, then the LATER item (Y) first by both paths
         for n, turn in enumerate((3, 50, 99)):
-            self.assertEqual(self.recover(self.final_for(y), message_id="m-noise-%d" % n, turn_number=turn,
+            self.assertEqual(self.recover(fy, message_id="m-noise-%d" % n, turn_number=turn,
                                           content="SYNTH-NOISE"), 0)
+        self.assertEqual(self.recover(fy, message_id="m-raw-y-first"), 0)              # correct but out of order
+        code, res = self.recover_cmd(fy["seq"])
+        self.assertEqual((code, res.get("status"), res.get("reason")), (1, "recovery_refused", "out_of_order"), res)
         self.restart()
+        view = self.run.file_log.project_view(self.ledger(), PID)
+        self.assertEqual(view["effective"][-1]["turn_number"], 2)
         self.assertEqual(self.r._turn_number(PID), 2)
-        # recover the muse item first, then the chatgpt one (any order; turns stay consecutive)
-        for nonce, turn in ((y, 3), (x, 4)):
-            code, res = self.recover_cmd(self.final_for(nonce)["seq"])
+        self.assertEqual([b["reply_to_nonce"] for b in view["blockers"]], [x, y])     # recovery state unchanged
+        self.assertEqual(view["next_recoverable"], fx["seq"])
+        self.assertIn(("m-raw-y-first", "out_of_order"), [(z["message_id"], z["reason"]) for z in view["rejected"]])
+        # chronological recovery: X (turn 3), then Y (turn 4); each exactly once
+        for f, turn in ((fx, 3), (fy, 4)):
+            code, res = self.recover_cmd(f["seq"])
             self.assertEqual((code, res.get("status"), res.get("turn_number")), (0, "recovered", turn), res)
+        code, res = self.recover_cmd(fy["seq"])
+        self.assertEqual((code, res.get("reason")), (1, "no_open_item_at_ledger_seq"), res)
         self.restart()
         self.assertEqual(call(self.r.resume, PID)[0], 0)
         code, res = call(self.r.advance, PID, reply_file=self.reply_file(T3), site="chatgpt")
@@ -710,7 +728,8 @@ class RecoveryCommandTests(RecoveryIntegrityTests):
         self.assertEqual((code, res.get("status"), res.get("turn_number")), (0, "next_round_needed", 6), res)
         code, res = call(self.r.advance, PID, reply_file=self.reply_file("RC15-G-OTHER"), site="chatgpt")
         self.assertEqual((code, res.get("error")), (1, "round_cap_reached"), res)     # exactly at turn 6
-        self.assertEqual([m["turn_number"] for m in self.r._messages(PID)], [1, 2, 3, 4, 5, 6])
+        self.assertEqual([(m["turn_number"], m["content"]) for m in self.r._messages(PID)],
+                         [(1, T1), (2, T2), (3, "SYNTH-REPLY-1"), (4, "SYNTH-REPLY-2"), (5, T3), (6, "SYNTH-REPLY-3")])
         self.assert_clean()
 
 
@@ -777,6 +796,96 @@ class RecoveryReferenceTests(RecoveryCommandTests):
                          [("s-a", T1, 1), ("s-b", T2, 2)])
         self.assertEqual(call(self.r.resume, PID)[0], 0)
         self.assert_clean()
+
+
+class RecoveryOrderTests(RecoveryReferenceTests):
+    """Review of a1de590: unresolved items are recovered in authoritative event order."""
+    test_V09_send_without_content_hash_cannot_be_closed = None
+    test_V10_conflicting_send_nonce_and_message_id = None
+
+    def raw_sent(self, intent, text, mid):
+        self.append_raw({"kind": "message", "project_id": PID, "message_id": mid, "send_nonce": intent["nonce"],
+                         "sender": "muse", "turn_number": self.r._turn_number(PID) + 1, "content": text,
+                         "status": "sent"})
+
+    def test_V11a_confirmed_send_then_consumed_reply(self):
+        p = CTX.Process(target=crash_after_send_success_worker, args=(self.root, self.script, self.reply_file(T1)))
+        run_procs([p])
+        self.assertEqual(p.exitcode, 9)                        # A: delivered, its "sent" message missing
+        self.restart()
+        a = self.intents()[-1]
+        self.forge_consumption(a["nonce"], "chatgpt", "SYNTH-REPLY-1")    # C: then its reply consumed
+        self.restart()
+        c = self.final_for(a["nonce"])
+        self.assertEqual(self.recover(c, message_id="m-raw-c-first"), 0)
+        self.restart()
+        self.assertEqual(self.r._turn_number(PID), 0)
+        code, res = self.recover_cmd(c["seq"])
+        self.assertEqual((code, res.get("reason")), (1, "out_of_order"), res)
+        code, res = self.recover_cmd(a["seq"], T1)
+        self.assertEqual((code, res.get("status"), res.get("turn_number")), (0, "recovered", 1), res)
+        code, res = self.recover_cmd(c["seq"])
+        self.assertEqual((code, res.get("status"), res.get("turn_number")), (0, "recovered", 2), res)
+        self.assertEqual([(m["status"], m["turn_number"]) for m in self.r._messages(PID)], [("sent", 1), ("received", 2)])
+        self.assertEqual(call(self.r.resume, PID)[0], 0)
+        self.assert_clean()
+
+    def test_V11b_consumed_reply_then_confirmed_send(self):
+        self.send(T1, "chatgpt")
+        self.crash_consume()                                   # C: consumed first
+        b = self.confirmed_send("s-later", T2)                 # B: delivered later, message missing
+        c = self.final_for(self.intents()[0]["nonce"])
+        self.raw_sent(b, T2, "m-raw-b-first")                  # raw path, later item first
+        self.restart()
+        code, res = self.recover_cmd(b["seq"], T2)             # recover path, later item first
+        self.assertEqual((code, res.get("reason")), (1, "out_of_order"), res)
+        self.assertEqual(self.r._turn_number(PID), 1)
+        code, res = self.recover_cmd(c["seq"])
+        self.assertEqual((code, res.get("status"), res.get("turn_number")), (0, "recovered", 2), res)
+        code, res = self.recover_cmd(b["seq"], T2)
+        self.assertEqual((code, res.get("status"), res.get("turn_number")), (0, "recovered", 3), res)
+        self.assertEqual([(m["status"], m["content"]) for m in self.r._messages(PID)],
+                         [("sent", T1), ("received", "SYNTH-REPLY-1"), ("sent", T2)])
+        self.assertEqual(call(self.r.resume, PID)[0], 0)
+        self.assert_clean()
+
+    def test_V11c_event_order_not_send_intent_order(self):
+        fl = self.run.file_log
+        fl.send_intent(self.r.log_path, PID, "m-s-first", "s-first", _sha(T1), len(T1), extra={"site": "chatgpt"})
+        fl.send_intent(self.r.log_path, PID, "m-s-second", "s-second", _sha(T2), len(T2), extra={"site": "muse"})
+        fl.send_confirm(self.r.log_path, "m-s-second", "sent")     # the second intent is confirmed first
+        fl.send_confirm(self.r.log_path, "m-s-first", "sent")
+        self.restart()
+        first, second = self.intents()
+        code, res = self.recover_cmd(first["seq"], T1)
+        self.assertEqual((code, res.get("reason")), (1, "out_of_order"), res)
+        for intent, text, turn in ((second, T2, 1), (first, T1, 2)):
+            code, res = self.recover_cmd(intent["seq"], text)
+            self.assertEqual((code, res.get("status"), res.get("turn_number")), (0, "recovered", turn), res)
+        self.assertEqual(call(self.r.resume, PID)[0], 0)
+
+    def test_V12_order_cannot_be_established(self):
+        self.send(T1, "chatgpt")
+        self.crash_consume()
+        final = self.final_for(self.intents()[-1]["nonce"])
+        with open(self.r.log_path, encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+        rec = json.loads(lines[1])
+        rec["seq"] = 1                                         # a repeated sequence number
+        lines[1] = json.dumps(rec)
+        with open(self.r.log_path, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n")
+        self.restart()
+        code, res = call(self.r.resume, PID)
+        self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), res)
+        self.assertIn("recovery_order_unknown", [b["kind"] for b in res["recovery"]], res)
+        code, res = self.recover_cmd(final["seq"])
+        self.assertEqual((code, res.get("reason")), (1, "recovery_order_unknown"), res)
+        self.assertEqual(self.recover(final, message_id="m-raw-unknown-order"), 0)
+        self.restart()
+        self.assertNotIn("m-raw-unknown-order", [m["message_id"] for m in self.r._messages(PID)])
+        self.assertEqual(call(self.r.resume, PID)[0], 1)
+        self.assertEqual(self.host().commands, [])
 
 
 class AdapterEntryTests(_Gate):
@@ -977,6 +1086,17 @@ MUTATIONS = {
          "                    conflict = by_mid is not None and by_mid.get(\"nonce\") != rec.get(\"send_nonce\")\n",
          "                    conflict = False\n"),
         "RecoveryReferenceTests.test_V10_conflicting_send_nonce_and_message_id", "!= []"],
+    "ordering_guard_removed": [
+        ("orchestrator/file_log.py",
+         "                elif key != next(iter(open_items)):  # ordering guard: only the earliest open item\n",
+         "                elif False:  # ordering guard: only the earliest open item\n"),
+        ("orchestrator/run.py", "        if view[\"next_recoverable\"] != ledger_seq:  # ordering guard (recover)\n",
+         "        if False:  # ordering guard (recover)\n"),
+        "RecoveryCommandTests.test_V08_several_items_in_sequence_and_round_limit", "no_open_item_at_ledger_seq"],
+    "recover_ordering_guard_only_removed": [
+        ("orchestrator/run.py", "        if view[\"next_recoverable\"] != ledger_seq:  # ordering guard (recover)\n",
+         "        if False:  # ordering guard (recover)\n"),
+        "RecoveryOrderTests.test_V11b_consumed_reply_then_confirmed_send", "written_record_not_accepted"],
     "resume_guard_removed": [
         ("orchestrator/run.py", "        blockers = self._recovery_blockers(project_id)  # gate: resume\n",
          "        blockers = []  # gate: resume\n"),
