@@ -123,3 +123,13 @@ Hotfix7 修了：命令与参数分开存（`PY=py` + `PYARGS=-3`，兜底 `PY=p
 - `run.py advance` does not advance on a streaming (incomplete) reply; it polls until the final reply. Two sends whose replies have identical text are two rounds.
 - Two orchestrator processes advancing the same project at the same moment can make one of them stop with `manual_recovery_required` while the other is still recording the reply (safe direction; `resume` continues). This follows from the code and is not covered by a test.
 - Reads and new sends of one installation serialise on one ledger lock; a reader or sender that cannot get it within 10 s returns an error without content and without sending.
+
+## RC15 Candidate 8: project-wide recovery gate (extension 1.0.8)
+
+- A collaboration project (created with `run.py create`) with any unresolved record cannot advance, send, read or resume on either site: a final reply consumed but never recorded as a received message, or a confirmed send without its "sent" message. `run.py` pauses the project and prints `manual_recovery_required` with nonces, message ids and ledger sequence numbers (no content). This replaces the Candidate 7 behaviour, where only the selected site's latest transaction was checked and `--reply-file` sends and `resume` were not checked.
+- Recovery is manual: append exactly one matching message per item with `file_log.py append` (received: same `project_id`, `read_nonce`, `reply_to_nonce`, `origin` and the exact consumed content; sent: the send's `message_id` or `send_nonce` and the exact sent text), then `resume`. A wrong record stays in the append-only ledger and does not clear the gate; append a correct one with a new `message_id`.
+- `record-send --outcome sent` without `--content-file` in a collaboration project leaves a confirmed send without its message, so the project blocks until the message is recorded. An UNCERTAIN send later reconciled as delivered also needs its message recorded.
+- Ledgers written by Candidate 6 or earlier in native-host mode can contain consumptions that were never recorded (those candidates raised `duplicate nonce` before the message was written); such projects report `manual_recovery_required` after the upgrade (follows from the code; not tested).
+- Only one `advance` or `resume` of a project runs at a time; a second one waits up to 10 s, then returns `project_busy` without doing anything.
+- Using `adapter.py read_latest` directly on a collaboration project consumes the reply without recording it, so the project blocks until the operator records it. Standalone adapter use (no project record) is not gated.
+- The turn number of a recovery record is chosen by the operator and is not validated.

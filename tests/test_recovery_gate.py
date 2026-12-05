@@ -1,0 +1,650 @@
+"""RC15 candidate 8: the project-wide recovery gate.
+
+Invariant: a collaboration project (one created with run.py create) that has an
+unresolved durable final-reply consumption, or a confirmed send without its
+"sent" message, does not advance, send, read or resume until the missing
+message has been recorded correctly by the operator. Nothing is replayed or
+resent automatically. Other projects are not affected.
+
+Same harness as tests/test_advance_native.py: the real Runner, Adapter, ledger
+and locks; only the native host round trip is a synthetic host. Crashes are real
+process exits (os._exit) right after the durable record.
+
+    G01 crash after consumption, then a send on the same site
+    G02 ... a send on the other site
+    G03 ... a read from the other site
+    G04 ... resume
+    G05 a send after the refused resume
+    G06 repeated orchestrator restarts: the gate stays effective
+    G07 an older unresolved consumption is not hidden by a newer transaction
+    G08 several unresolved consumptions block until all are recovered
+    G09 an unrelated project keeps working
+    G10 a consumption racing the next send cannot bypass the gate (a), and an
+        in-progress reader does not cause a spurious pause (b)
+    G11 incorrect recovery records do not clear the gate
+    G12 a correct recovery allows resume and normal continuation, exactly once
+    G13 the normal three-round native-host advance has no spurious pause
+    G14 ledger corruption or a failed recovery write never clears the gate
+    S01 confirmed send, crash before its "sent" message: blocked, not lost
+    L01 lock order project -> transaction -> ledger; no lock taken twice
+
+Every blocked send asserts: no new send_intent, no command dispatched to the
+host, no new turn, no new consumption. RUN_SOURCE=<package root> runs the tests
+against another package. PositiveControlCandidate7 runs them against frozen
+candidate 7 (its ZIP) and requires the listed tests to FAIL; the Mutation class
+removes one part of the gate at a time and requires the matching test to FAIL.
+Synthetic data only.
+"""
+import contextlib
+import io
+import json
+import multiprocessing as mp
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import test_advance_native as adv  # noqa: E402
+
+PKG = adv.PKG
+PID = adv.PID
+OTHER = "P-OTHER"
+C7_ZIP = os.path.join(PKG, "candidate", "rc15", "rc15-candidate-7-29e7e78.zip")
+CTX = mp.get_context("spawn")
+WAIT = 60
+STAGE = 1.0
+ORIGINS = adv.ORIGINS
+_sha = adv._sha
+call = adv.call
+
+T1, T2, T3 = "RC15-G-ROUND-1", "RC15-G-ROUND-2", "RC15-G-ROUND-3"
+SCRIPT = {_sha(T1): [("SYNTH-REPLY-1", False)], _sha(T2): [("SYNTH-REPLY-2", False)],
+          _sha(T3): [("SYNTH-REPLY-3", False)], _sha("RC15-G-OTHER"): [("SYNTH-OTHER", False)]}
+
+
+# --- worker processes (top level: importable by spawn) ---------------------------
+def crash_after_send_success_worker(root, script, text_path):
+    """advance --reply-file that dies right after the confirmed send was recorded."""
+    run, r = adv.runner(root, script)
+    real = run.file_log.append_record
+
+    def die_after_success(path, record):
+        out = real(path, record)
+        if record.get("kind") == "send_success":
+            os._exit(9)
+        return out
+    run.file_log.append_record = die_after_success
+    call(r.advance, PID, reply_file=text_path, site="chatgpt")
+
+
+def racing_send_worker(root, script, text_path, s_ready, r_consumed, q):
+    """advance --reply-file; inside Adapter.send, after the adapter's own early checks and
+    right before it takes the transaction lock, let a reader consume first."""
+    run, r = adv.runner(root, script)
+    real_lock = r.adapter._tx_lock
+    state = {"first": True}
+
+    def hooked():
+        if state["first"]:
+            state["first"] = False
+            s_ready.set()
+            r_consumed.wait(WAIT)
+        return real_lock()
+    r.adapter._tx_lock = hooked
+    code, res = call(r.advance, PID, reply_file=text_path, site="chatgpt")
+    q.put(("sender", code, res.get("status") or res.get("error"), len(r.adapter._write_command.__self__.commands)))
+
+
+def adapter_reader_worker(root, script, s_ready, r_consumed, q):
+    """A reader that consumes through the adapter directly (not run.py), never records a message."""
+    run, r = adv.runner(root, script)
+    s_ready.wait(WAIT)
+    res = r.adapter.read_latest("chatgpt", PID)
+    r_consumed.set()
+    q.put(("reader", bool(res.get("found")), res.get("error")))
+
+
+def slow_recording_reader_worker(root, script, r_consumed, s_started, q):
+    """run.py advance (read) that pauses between the durable consumption and the message record."""
+    run, r = adv.runner(root, script)
+    real = run.file_log.append_record
+
+    def pause_after_final(path, record):
+        out = real(path, record)
+        if str(record.get("detail", "")).startswith("final:"):
+            r_consumed.set()
+            s_started.wait(WAIT)
+            time.sleep(STAGE)          # the other orchestrator is now trying to advance
+        return out
+    run.file_log.append_record = pause_after_final
+    code, res = call(r.advance, PID, site="chatgpt")
+    q.put(("slow", code, res.get("status") or res.get("error")))
+
+
+def second_orchestrator_worker(root, script, r_consumed, s_started, q):
+    run, r = adv.runner(root, script)
+    r_consumed.wait(WAIT)
+    s_started.set()
+    code, res = call(r.advance, PID, site="chatgpt")
+    q.put(("second", code, res.get("status") or res.get("error")))
+
+
+def run_procs(procs):
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(WAIT)
+    for p in procs:
+        if p.is_alive():
+            p.terminate()
+            p.join(5)
+            raise AssertionError("worker did not finish within %ss" % WAIT)
+
+
+class _Gate(adv._Base):
+    def setUp(self):
+        super().setUp()
+        self.start(SCRIPT)
+
+    # -- helpers ------------------------------------------------------------------
+    def restart(self):
+        self.run, self.r = adv.runner(self.root, self.script)
+        return self.r
+
+    def host(self):
+        return self.r.adapter._write_command.__self__
+
+    def crash_consume(self):
+        """Consume the reply to the latest chatgpt send durably, then crash."""
+        p = CTX.Process(target=adv.crash_after_consume_worker, args=(self.root, self.script))
+        run_procs([p])
+        self.assertEqual(p.exitcode, 9)
+        self.restart()
+
+    def snapshot(self):
+        led = self.ledger()
+        return {"intents": [x["nonce"] for x in led if x.get("kind") == "send_intent"],
+                "finals": len(self.finals()), "messages": len(self.messages()),
+                "turn": max([m.get("turn_number", 0) for m in self.messages()] or [0])}
+
+    def assert_refused(self, result, before, dispatched=0):
+        code, res = result
+        self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), res)
+        self.assertTrue(res.get("recovery"), res)
+        self.assertNotIn("content", res)
+        self.assertNotIn("SYNTH-", json.dumps(res))           # content-free references only
+        self.assertEqual(self.snapshot(), before)               # no send_intent, turn, message, consumption
+        self.assertEqual(len(self.host().commands), dispatched, self.host().commands)
+
+    def blocked_sends(self, before):
+        self.restart()
+        self.assert_refused(call(self.r.advance, PID, reply_file=self.reply_file(T2), site="chatgpt"), before)
+        self.restart()
+        self.assert_refused(call(self.r.advance, PID, reply_file=self.reply_file(T2), site="muse"), before)
+
+    def final_for(self, send_nonce):
+        return next(f for f in self.finals() if f["detail"] == "final:" + send_nonce)
+
+    def recover(self, final, **over):
+        """Operator recovery: record the consumed reply as a received message (file_log append)."""
+        rec = {"kind": "message", "project_id": PID, "message_id": "m-rec-" + final["nonce"],
+               "read_nonce": final["nonce"], "reply_to_nonce": final["detail"][len("final:"):],
+               "sender": "chatgpt" if "chatgpt" in final.get("origin", "") else "muse",
+               "origin": final.get("origin"), "turn_number": self.snapshot()["turn"] + 1,
+               "content": final["content"], "status": "received"}
+        rec.update(over)
+        rec = {k: v for k, v in rec.items() if v is not None}
+        path = os.path.join(self.tmp, "rec-%s.json" % rec["message_id"])
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(rec, handle)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return self.run.file_log.main(["append", "--log", self.r.log_path, "--record-file", path])
+
+    def forge_consumption(self, send_nonce, site, content):
+        """A durable final consumption as an earlier candidate left it (candidate 7 did not gate
+        reads on the other site, G03, or sends, G01), crashed before its message."""
+        self.run.file_log.append_record(self.r.log_path, {
+            "kind": "adapter_op", "project_id": PID, "op": "read_latest", "nonce": "forged-" + send_nonce,
+            "status": "ok", "mode": "native_host", "origin": ORIGINS[site], "content": content,
+            "detail": "final:" + send_nonce})
+
+    def status(self):
+        return self.r._project(PID)["status"]
+
+
+class RecoveryGateTests(_Gate):
+    def test_G01_send_same_site_after_crash(self):
+        self.send(T1, "chatgpt")
+        self.crash_consume()
+        before = self.snapshot()
+        self.assert_refused(call(self.r.advance, PID, reply_file=self.reply_file(T2), site="chatgpt"), before)
+        self.assertEqual(self.status(), "PAUSED")
+
+    def test_G02_send_other_site_after_crash(self):
+        self.send(T1, "chatgpt")
+        self.crash_consume()
+        before = self.snapshot()
+        self.assert_refused(call(self.r.advance, PID, reply_file=self.reply_file(T2), site="muse"), before)
+
+    def test_G03_read_other_site_after_crash(self):
+        self.send(T1, "chatgpt")
+        self.send(T2, "muse")
+        self.crash_consume()
+        before = self.snapshot()
+        self.assert_refused(call(self.r.advance, PID, site="muse"), before)
+
+    def test_G04_resume_after_crash(self):
+        self.send(T1, "chatgpt")
+        self.crash_consume()
+        before = self.snapshot()
+        self.assert_refused(call(self.r.resume, PID), before)
+        self.assertEqual(self.status(), "PAUSED")
+
+    def test_G05_send_after_refused_resume(self):
+        self.send(T1, "chatgpt")
+        self.crash_consume()
+        before = self.snapshot()
+        self.assert_refused(call(self.r.resume, PID), before)
+        self.blocked_sends(before)
+
+    def test_G06_gate_survives_repeated_restarts(self):
+        self.send(T1, "chatgpt")
+        self.crash_consume()
+        before = self.snapshot()
+        refs = None
+        for _ in range(4):
+            for attempt in (lambda: call(self.r.resume, PID),
+                            lambda: call(self.r.advance, PID, reply_file=self.reply_file(T2), site="chatgpt"),
+                            lambda: call(self.r.advance, PID, site="chatgpt"),
+                            lambda: call(self.r.advance, PID, site="muse")):
+                self.restart()
+                result = attempt()
+                self.assert_refused(result, before)
+                refs = refs or result[1]["recovery"]
+                self.assertEqual(result[1]["recovery"], refs)
+
+    def test_G07_older_consumption_not_hidden_by_newer_transaction(self):
+        self.send(T1, "chatgpt")
+        x = self.intents()[-1]["nonce"]
+        self.crash_consume()
+        # A newer confirmed chatgpt transaction, as candidate 7 allowed after the crash (G01):
+        # send_intent, send_success and its "sent" message.
+        fl = self.run.file_log
+        fl.send_intent(self.r.log_path, PID, "m-newer", "newer", _sha(T2), len(T2), extra={"site": "chatgpt"})
+        fl.send_confirm(self.r.log_path, "m-newer", "sent")
+        fl.append_record(self.r.log_path, {"kind": "message", "project_id": PID, "message_id": "m-newer",
+                                           "send_nonce": "newer", "sender": "muse", "turn_number": 2,
+                                           "content": T2, "status": "sent"})
+        self.restart()
+        before = self.snapshot()
+        code, res = call(self.r.advance, PID, site="chatgpt")
+        self.assert_refused((code, res), before)
+        self.assertIn(x, [b.get("reply_to_nonce") for b in res["recovery"]])
+
+    def test_G08_multiple_unresolved_block_until_all_recovered(self):
+        self.send(T1, "chatgpt")
+        self.send(T2, "muse")
+        x, y = [i["nonce"] for i in self.intents()]
+        self.crash_consume()
+        self.forge_consumption(y, "muse", "SYNTH-REPLY-2")
+        self.restart()
+        before = self.snapshot()
+        code, res = call(self.r.resume, PID)
+        self.assert_refused((code, res), before)
+        self.assertEqual(sorted(b.get("reply_to_nonce") for b in res["recovery"]), sorted([x, y]))
+        self.assertEqual(self.recover(self.final_for(x)), 0)
+        self.restart()
+        before = self.snapshot()
+        code, res = call(self.r.resume, PID)
+        self.assert_refused((code, res), before)
+        self.assertEqual([b.get("reply_to_nonce") for b in res["recovery"]], [y])
+        self.blocked_sends(before)
+        self.assertEqual(self.recover(self.final_for(y)), 0)
+        self.restart()
+        self.assertEqual(call(self.r.resume, PID)[0], 0)
+        self.assertEqual(call(self.r.advance, PID, site="chatgpt")[1].get("status"), "waiting_for_reply")
+        self.assert_clean()
+
+    def test_G09_unrelated_project_keeps_working(self):
+        self.send(T1, "chatgpt")
+        self.crash_consume()
+        self.assertEqual(call(self.r.create, "other", OTHER)[0], 0)
+        code, res = call(self.r.advance, OTHER, reply_file=self.reply_file("RC15-G-OTHER"), site="chatgpt")
+        self.assertEqual((code, res.get("status")), (0, "sent"), res)
+        code, res = call(self.r.advance, OTHER, site="chatgpt")
+        self.assertEqual((code, res.get("status"), res.get("content")), (0, "next_round_needed", "SYNTH-OTHER"), res)
+        self.restart()
+        before = self.snapshot()
+        self.assert_refused(call(self.r.advance, PID, reply_file=self.reply_file(T2), site="chatgpt"), before)
+
+    def test_G10a_consumption_racing_the_next_send(self):
+        self.send(T1, "chatgpt")
+        before_intents = [i["nonce"] for i in self.intents()]
+        s_ready, r_consumed, q = CTX.Event(), CTX.Event(), CTX.Queue()
+        run_procs([CTX.Process(target=racing_send_worker,
+                               args=(self.root, self.script, self.reply_file(T2), s_ready, r_consumed, q)),
+                   CTX.Process(target=adapter_reader_worker, args=(self.root, self.script, s_ready, r_consumed, q))])
+        res = {m[0]: m[1:] for m in (q.get(timeout=WAIT), q.get(timeout=WAIT))}
+        self.assertEqual(res["reader"][0], True, res)                       # the reader consumed the reply
+        self.assertEqual(res["sender"][:2], (1, "manual_recovery_required"), res)
+        self.assertEqual(res["sender"][2], 0, res)                          # nothing dispatched
+        self.assertEqual([i["nonce"] for i in self.intents()], before_intents)
+        self.assertEqual(len(self.finals()), 1)
+
+    def test_G10b_in_progress_reader_causes_no_spurious_pause(self):
+        self.send(T1, "chatgpt")
+        r_consumed, s_started, q = CTX.Event(), CTX.Event(), CTX.Queue()
+        run_procs([CTX.Process(target=slow_recording_reader_worker,
+                               args=(self.root, self.script, r_consumed, s_started, q)),
+                   CTX.Process(target=second_orchestrator_worker,
+                               args=(self.root, self.script, r_consumed, s_started, q))])
+        res = {m[0]: m[1:] for m in (q.get(timeout=WAIT), q.get(timeout=WAIT))}
+        self.assertEqual(res["slow"], (0, "next_round_needed"), res)
+        self.assertEqual(res["second"], (0, "waiting_for_reply"), res)
+        self.restart()
+        self.assertEqual(self.status(), "DISCUSSING")
+        self.assertEqual(len(self.messages("received")), 1)
+        code, res2 = call(self.r.advance, PID, reply_file=self.reply_file(T2), site="chatgpt")
+        self.assertEqual((code, res2.get("status")), (0, "sent"), res2)
+        self.assert_clean()
+
+    def test_G11_incorrect_recovery_records_do_not_clear(self):
+        self.send(T1, "chatgpt")
+        self.crash_consume()
+        final = self.final_for(self.intents()[-1]["nonce"])
+        wrong = {"wrong_project": dict(project_id=OTHER), "wrong_read_nonce": dict(read_nonce="r-other"),
+                 "wrong_transaction": dict(reply_to_nonce="s-other"), "wrong_content": dict(content="SYNTH-WRONG"),
+                 "wrong_origin": dict(origin=ORIGINS["muse"]), "missing_reply_to": dict(reply_to_nonce=None),
+                 "missing_read_nonce": dict(read_nonce=None), "not_received": dict(status="sent")}
+        for label, over in wrong.items():
+            self.assertEqual(self.recover(final, message_id="m-bad-" + label, **over), 0, label)
+            self.restart()
+            before = self.snapshot()
+            self.assert_refused(call(self.r.resume, PID), before)
+            self.restart()
+            self.assert_refused(call(self.r.advance, PID, reply_file=self.reply_file(T2), site="chatgpt"), before)
+
+    def test_G12_correct_recovery_continues_exactly_once(self):
+        self.send(T1, "chatgpt")
+        self.crash_consume()
+        final = self.final_for(self.intents()[-1]["nonce"])
+        self.assertEqual(self.recover(final), 0)
+        self.restart()
+        self.assertEqual(call(self.r.resume, PID)[0], 0)
+        self.assertEqual(self.status(), "DISCUSSING")
+        code, res = call(self.r.advance, PID, site="chatgpt")      # the consumed reply is not replayed
+        self.assertEqual((code, res.get("status")), (0, "waiting_for_reply"), res)
+        self.send(T2, "chatgpt")
+        code, res = call(self.r.advance, PID, site="chatgpt")
+        self.assertEqual((code, res.get("status"), res.get("content"), res.get("turn_number")),
+                         (0, "next_round_needed", "SYNTH-REPLY-2", 4), res)
+        self.assertEqual(call(self.r.advance, PID, site="chatgpt")[1].get("status"), "waiting_for_reply")
+        self.assertEqual([m["content"] for m in self.messages("received")], ["SYNTH-REPLY-1", "SYNTH-REPLY-2"])
+        self.assertEqual(len(self.intents()), 2)
+        self.assertEqual(len(self.finals()), 2)
+        self.assert_clean()
+
+    def test_G14_corruption_or_failed_write_never_clears(self):
+        self.send(T1, "chatgpt")
+        self.crash_consume()
+        final = self.final_for(self.intents()[-1]["nonce"])
+        before = self.snapshot()
+        # (a) the recovery write fails: nothing recorded, still blocked
+        real = self.run.file_log.append_record
+
+        def failing(path, record):
+            raise OSError("disk full (test)")
+        self.run.file_log.append_record = failing
+        try:
+            self.assertEqual(self.recover(final), 1)
+        finally:
+            self.run.file_log.append_record = real
+        self.restart()
+        self.assert_refused(call(self.r.resume, PID), before)
+        # (b) a correct record whose content was altered on disk afterwards
+        self.assertEqual(self.recover(final), 0)
+        with open(self.r.log_path, encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+        rec = json.loads(lines[-1])
+        rec["content"] = "SYNTH-TAMPERED"                 # stored hash left as it was
+        lines[-1] = json.dumps(rec)
+        with open(self.r.log_path, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n")
+        self.restart()
+        before = self.snapshot()
+        self.assert_refused(call(self.r.resume, PID), before)
+        self.assert_refused(call(self.r.advance, PID, reply_file=self.reply_file(T2), site="chatgpt"), before)
+        # (c) a torn record (crash in the middle of a write): no success, nothing sent
+        with open(self.r.log_path, "a", encoding="utf-8") as handle:
+            handle.write('{"kind": "message", "project_id": "%s", "status": "rece' % PID)
+        self.restart()
+        for result in (call(self.r.resume, PID),
+                       call(self.r.advance, PID, reply_file=self.reply_file(T2), site="chatgpt"),
+                       call(self.r.advance, PID, site="chatgpt")):
+            self.assertEqual(result[0], 1, result)
+            self.assertNotIn(result[1].get("status"), ("resumed", "sent", "next_round_needed"), result)
+        self.assertEqual(self.host().commands, [])
+        with open(self.r.log_path, encoding="utf-8") as handle:
+            self.assertEqual(sum('"send_intent"' in line for line in handle), 1)
+
+    def test_S01_confirmed_send_crash_before_message(self):
+        p = CTX.Process(target=crash_after_send_success_worker, args=(self.root, self.script, self.reply_file(T1)))
+        run_procs([p])
+        self.assertEqual(p.exitcode, 9)                    # delivered and confirmed, "sent" message not written
+        self.restart()
+        before = self.snapshot()
+        code, res = call(self.r.advance, PID, site="chatgpt")
+        self.assert_refused((code, res), before)
+        intent = self.intents()[-1]
+        self.assertEqual([(b.get("kind"), b.get("message_id")) for b in res["recovery"]],
+                         [("unrecorded_confirmed_send", intent["message_id"])])
+        self.assert_refused(call(self.r.resume, PID), before)
+        # operator recovery: the delivered text, linked to the send (its hash must match the send's)
+        for label, content in (("bad", "SYNTH-NOT-WHAT-WAS-SENT"), ("good", T1)):
+            rec = {"kind": "message", "project_id": PID, "message_id": "m-rec-sent-" + label,
+                   "send_nonce": intent["nonce"], "sender": "muse", "turn_number": 1, "content": content,
+                   "status": "sent"}
+            path = os.path.join(self.tmp, "sent-%s.json" % label)
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(rec, handle)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(self.run.file_log.main(["append", "--log", self.r.log_path, "--record-file", path]), 0)
+            self.restart()
+            if label == "bad":
+                self.assert_refused(call(self.r.resume, PID), self.snapshot())
+        self.assertEqual(call(self.r.resume, PID)[0], 0)
+        code, res = call(self.r.advance, PID, site="chatgpt")
+        self.assertEqual((code, res.get("status"), res.get("content")), (0, "next_round_needed", "SYNTH-REPLY-1"), res)
+        self.assertEqual(len(self.intents()), 1)                 # never resent
+        self.assert_clean()
+
+
+class NormalRoundsTests(adv._Base):
+    def test_G13_normal_three_rounds_no_spurious_pause(self):
+        adv.AdvanceNativeTests.test_A01_three_rounds_through_advance(self)
+        self.assertEqual(self.r._project(PID)["status"], "DISCUSSING")
+        self.assertFalse([x for x in self.ledger() if x.get("kind") == "project_status"
+                          and x.get("status") in ("PAUSED", "PAUSED_UNCERTAIN")])
+
+
+
+class LockOrderTests(adv._Base):
+    def test_L01_lock_order_and_no_nested_acquisition(self):
+        sys.path.insert(0, os.path.join(self.root, "orchestrator"))
+        import locking
+        events, held = [], {}
+        lock = threading.Lock()
+        real_enter, real_release = locking.FileLock.__enter__, locking.FileLock.release
+
+        def rank(path):
+            if ".project-" in path:
+                return 0
+            if path.endswith(".tx.lock"):
+                return 1
+            return 2
+
+        def enter(self_):
+            tid = threading.get_ident()
+            with lock:
+                mine = held.setdefault(tid, [])
+                events.append(("acquire", self_.lock_path, list(mine)))
+            out = real_enter(self_)
+            with lock:
+                held[tid].append(self_.lock_path)
+            return out
+
+        def release(self_):
+            tid = threading.get_ident()
+            if self_._fd is not None:
+                with lock:
+                    if self_.lock_path in held.get(tid, []):
+                        held[tid].remove(self_.lock_path)
+            return real_release(self_)
+        locking.FileLock.__enter__, locking.FileLock.release = enter, release
+        try:
+            adv.AdvanceNativeTests.test_A01_three_rounds_through_advance(self)
+            # and a blocked project: resume and send refused by the gate
+            self.run.file_log.append_record(self.r.log_path, {
+                "kind": "adapter_op", "project_id": PID, "op": "read_latest", "nonce": "forged-l01",
+                "status": "ok", "mode": "native_host", "origin": ORIGINS["chatgpt"], "content": "SYNTH-L01",
+                "detail": "final:" + self.intents()[-1]["nonce"]})
+            call(self.r.resume, PID)
+            call(self.r.advance, PID, reply_file=self.reply_file(T2), site="muse")
+            call(self.r.advance, PID, site="chatgpt")
+        finally:
+            locking.FileLock.__enter__, locking.FileLock.release = real_enter, real_release
+        self.assertTrue(events)
+        for _, path, outer in events:
+            self.assertNotIn(path, outer, "lock taken twice: %s" % path)
+            for o in outer:
+                self.assertLess(rank(o), rank(path), "order: %s taken while holding %s" % (path, o))
+        self.assertTrue(any(rank(p) == 0 for _, p, _ in events) or os.environ.get("RUN_SOURCE"),
+                        "run.py takes the project lock")
+
+
+def run_named(source, names):
+    out = {}
+    for name in names:
+        proc = subprocess.run([sys.executable, os.path.abspath(__file__), name], capture_output=True, text=True,
+                              timeout=600, env=dict(os.environ, RUN_SOURCE=source))
+        out[name] = (proc.returncode == 0, proc.stdout + proc.stderr)
+    return out
+
+
+def _extract(zip_path, dest):
+    with zipfile.ZipFile(zip_path) as zf:
+        for n in zf.namelist():
+            if n.split("/")[0] in ("orchestrator", "transport", "approvals") and not n.endswith("/"):
+                zf.extract(n, dest)
+
+
+# Must FAIL on candidate 7 (the confirmed bypasses), with a marker of the defect.
+C7_DETECTING = {
+    "RecoveryGateTests.test_G01_send_same_site_after_crash": "'sent'",
+    "RecoveryGateTests.test_G02_send_other_site_after_crash": "'sent'",
+    "RecoveryGateTests.test_G03_read_other_site_after_crash": "next_round_needed",
+    "RecoveryGateTests.test_G04_resume_after_crash": "resumed",
+    "RecoveryGateTests.test_G05_send_after_refused_resume": "resumed",
+    "RecoveryGateTests.test_G06_gate_survives_repeated_restarts": "resumed",
+    "RecoveryGateTests.test_G07_older_consumption_not_hidden_by_newer_transaction": "next_round_needed",
+    "RecoveryGateTests.test_G08_multiple_unresolved_block_until_all_recovered": "resumed",
+    "RecoveryGateTests.test_G10a_consumption_racing_the_next_send": "'sent'",
+    "RecoveryGateTests.test_G10b_in_progress_reader_causes_no_spurious_pause": "manual_recovery_required",
+    "RecoveryGateTests.test_G11_incorrect_recovery_records_do_not_clear": "resumed",
+    "RecoveryGateTests.test_S01_confirmed_send_crash_before_message": "next_round_needed",
+}
+
+
+@unittest.skipIf(os.environ.get("RUN_SOURCE"), "controls run against the repository package only")
+class PositiveControlCandidate7(unittest.TestCase):
+    def test_candidate_7_bypasses_are_detected(self):
+        if not os.path.isfile(C7_ZIP):
+            self.skipTest("candidate 7 ZIP not present (release directory)")
+        tmp = tempfile.mkdtemp(prefix="c8-c7-")
+        try:
+            _extract(C7_ZIP, tmp)
+            res = run_named(tmp, list(C7_DETECTING))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        missed = {n: out[-1500:] for n, (ok, out) in res.items() if ok or C7_DETECTING[n] not in out}
+        self.assertEqual(missed, {})
+
+
+# One part of the gate removed at a time: (file, anchor, replacement, test that must FAIL, marker).
+MUTATIONS = {
+    "send_guard_removed": [
+        ("orchestrator/run.py", "        blockers = self._recovery_blockers(project_id)  # gate: advance\n",
+         "        blockers = [] if reply_file else self._recovery_blockers(project_id)  # gate: advance\n"),
+        ("transport/adapter.py", "            blockers = self._recovery_blockers(project_id)  # gate: send (early)\n",
+         "            blockers = []  # gate: send (early)\n"),
+        ("transport/adapter.py", "                blockers = self._recovery_blockers(project_id)  # gate: send (atomic)\n",
+         "                blockers = []  # gate: send (atomic)\n"),
+        "RecoveryGateTests.test_G01_send_same_site_after_crash", "'sent'"],
+    "atomic_send_check_removed": [
+        ("transport/adapter.py", "                blockers = self._recovery_blockers(project_id)  # gate: send (atomic)\n",
+         "                blockers = []  # gate: send (atomic)\n"),
+        "RecoveryGateTests.test_G10a_consumption_racing_the_next_send", "'sent'"],
+    "read_guard_removed": [
+        ("orchestrator/run.py", "        blockers = self._recovery_blockers(project_id)  # gate: advance\n",
+         "        blockers = self._recovery_blockers(project_id) if reply_file else []  # gate: advance\n"),
+        ("transport/adapter.py", "            blockers = self._recovery_blockers(project_id)  # gate: read (early)\n",
+         "            blockers = []  # gate: read (early)\n"),
+        ("transport/adapter.py", "            blockers = self._recovery_blockers(project_id)  # gate: read (atomic)\n",
+         "            blockers = []  # gate: read (atomic)\n"),
+        "RecoveryGateTests.test_G03_read_other_site_after_crash", "next_round_needed"],
+    "resume_guard_removed": [
+        ("orchestrator/run.py", "        blockers = self._recovery_blockers(project_id)  # gate: resume\n",
+         "        blockers = []  # gate: resume\n"),
+        "RecoveryGateTests.test_G04_resume_after_crash", "resumed"],
+    "project_scope_reduced_to_latest_site_transaction": [
+        ("orchestrator/file_log.py", "    scope = consumptions  # project-wide: every consumption of the project\n",
+         "    scope = [c for c in consumptions if c['_latest_on_site']]  # project-wide: every consumption of the project\n"),
+        "RecoveryGateTests.test_G07_older_consumption_not_hidden_by_newer_transaction", "next_round_needed"],
+    "recovery_content_check_removed": [
+        ("orchestrator/file_log.py", "                   and _content_hash(m.get(\"content\") or \"\") == chash\n",
+         "                   and True\n"),
+        "RecoveryGateTests.test_G11_incorrect_recovery_records_do_not_clear", "resumed"],
+    "project_lock_removed": [
+        ("orchestrator/run.py", "        return FileLock(self.log_path + \".project-%s.lock\" % key, timeout=PROJECT_LOCK_TIMEOUT)\n",
+         "        import contextlib\n        return contextlib.nullcontext()\n"),
+        "RecoveryGateTests.test_G10b_in_progress_reader_causes_no_spurious_pause", "manual_recovery_required"],
+}
+
+
+@unittest.skipIf(os.environ.get("RUN_SOURCE"), "controls run against the repository package only")
+class MutationRecoveryGate(unittest.TestCase):
+    def test_each_removed_part_is_detected(self):
+        survived = {}
+        for label, spec in MUTATIONS.items():
+            edits, test, marker = spec[:-2], spec[-2], spec[-1]
+            tmp = tempfile.mkdtemp(prefix="c8-mut-")
+            try:
+                for d in ("orchestrator", "transport", "approvals"):
+                    shutil.copytree(os.path.join(PKG, d), os.path.join(tmp, d),
+                                    ignore=shutil.ignore_patterns("__pycache__", "state", "*.exe", "extension",
+                                                                  "native_host"))
+                for rel, old, new in edits:
+                    path = os.path.join(tmp, rel)
+                    with open(path, encoding="utf-8") as handle:
+                        src = handle.read().replace("\r\n", "\n")
+                    self.assertEqual(src.count(old), 1, "mutation anchor %s in %s" % (label, rel))
+                    with open(path, "w", encoding="utf-8") as handle:
+                        handle.write(src.replace(old, new))
+                (passed, output), = run_named(tmp, [test]).values()
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+            if passed or marker not in output:
+                survived[label] = (test, passed, output[-1500:])
+        self.assertEqual(survived, {}, "mutations not detected")
+
+
+if __name__ == "__main__":
+    unittest.main()

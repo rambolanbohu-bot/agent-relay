@@ -76,7 +76,9 @@ BATCHES = {
           "test_grant_pause", "test_host_integrity",
           # RC15 candidate 7: one consumption of a final reply under concurrency;
           # run.py advance end to end in native-host mode.
-          "test_consumption_race", "test_advance_native"],
+          "test_consumption_race", "test_advance_native",
+          # RC15 candidate 8: the project-wide recovery gate.
+          "test_recovery_gate"],
 }
 TEST_MODULES = [name for batch in BATCHES.values() for name in batch]
 

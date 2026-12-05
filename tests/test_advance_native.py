@@ -24,7 +24,8 @@ orchestrator/, transport/ and approvals/). The PositiveControl class runs A01
 against candidate 6 from its ZIP and requires it to FAIL with the duplicate-nonce
 defect; the Mutation class removes each candidate 7 run.py correction (send-side
 nonce, read-side nonce, streaming guard, transaction-based dedup, recovery
-check) and requires the matching test to FAIL. Synthetic data only.
+check; candidate 8: the recovery-gate mutations are in test_recovery_gate.py) and
+requires the matching test to FAIL. Synthetic data only.
 """
 import contextlib
 import hashlib
@@ -75,8 +76,10 @@ class SyntheticHost:
     def __init__(self, run, ad, script):
         self.run, self.ad, self.script = run, ad, script
         self.pending, self.reads = {}, {}
+        self.commands = []                 # every command dispatched to the "host" (type, site)
 
     def write(self, cmd):
+        self.commands.append((cmd["type"], cmd.get("site")))
         self.pending[cmd["nonce"]] = cmd
 
     def wait(self, nonce, timeout):
@@ -280,13 +283,16 @@ class AdvanceNativeTests(_Base):
         self.run, self.r = run, r
         code, res = self.read("chatgpt")
         self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), res)
-        self.assertEqual(res.get("reply_to_nonce"), intents_before[-1], res)
+        self.assertEqual([b.get("reply_to_nonce") for b in res["recovery"]], [intents_before[-1]], res)
         self.assertNotIn("content", res)                   # not replayed
         self.assertEqual(r._project(PID)["status"], "PAUSED")
         code, res = self.read("chatgpt")                   # stays stopped; never silent
-        self.assertEqual((code, res.get("error")), (1, "project_paused"), res)
-        self.assertEqual(call(r.resume, PID)[0], 0)
-        code, res = self.read("chatgpt")                   # resuming alone does not hide it
+        self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), res)
+        # candidate 8: resume is refused until the reply is recovered (candidate 7's
+        # A04 expected resume to succeed here; see tests/test_recovery_gate.py G04)
+        code, res = call(r.resume, PID)
+        self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), res)
+        code, res = self.read("chatgpt")
         self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), res)
         self.assertEqual([x["nonce"] for x in self.intents()], intents_before)   # nothing resent
         self.assertEqual(self.messages("received"), [])
@@ -350,9 +356,9 @@ MUTATIONS = {
     "transaction_dedup_by_hash": ('        if self._reply_recorded(project_id, reply_to, res):\n',
                                   '        if self._reply_recorded(project_id, None, res):\n',
                                   "test_A03_identical_reply_text_in_two_transactions", "latest reply already recorded"),
-    "recovery_check_removed": ('        unrecorded = self._unrecorded_consumption(project_id, site)\n',
-                               '        unrecorded = None\n',
-                               "test_A04_crash_after_consumption_stops_for_manual_recovery", "No new reply yet"),
+    # candidate 8: the site-specific recovery check of candidate 7 is replaced by the project-wide
+    # gate; its mutations (send, atomic send, read, resume, scope, validation, project lock) are in
+    # tests/test_recovery_gate.py (MutationRecoveryGate).
 }
 
 

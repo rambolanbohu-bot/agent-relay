@@ -333,6 +333,12 @@ class Adapter:
         returned as usable.
         """
         nonce = secrets.token_hex(8)
+        # RC15 candidate 8: a collaboration project with an unresolved consumption or
+        # an unrecorded confirmed send reads nothing (no command is dispatched).
+        if project_id:
+            blockers = self._recovery_blockers(project_id)  # gate: read (early)
+            if blockers:
+                return {"ok": False, "error": "manual_recovery_required", "recovery": blockers, "nonce": nonce}
         if self.mode == "browser_task" or not self.native_host_connected():
             return {"ok": False, "mode": self.mode,
                     "error": "native_host_not_connected",
@@ -384,6 +390,11 @@ class Adapter:
         except TimeoutError:
             return {"ok": False, "error": "transaction_lock_timeout", "nonce": nonce}
         try:
+            # RC15 candidate 8: the gate again, inside the transaction lock (atomic with
+            # the consumption record): nothing is consumed while the project is blocked.
+            blockers = self._recovery_blockers(project_id)  # gate: read (atomic)
+            if blockers:
+                return {"ok": False, "error": "manual_recovery_required", "recovery": blockers, "nonce": nonce}
             refusal = self._reply_refusal(project_id, site, reply_to, env)
             if refusal == "reply_already_consumed":
                 self._record_op(project_id, "read_latest", nonce, "not_found", detail=refusal)
@@ -422,6 +433,15 @@ class Adapter:
                 "streaming": bool(env.get("streaming")),
                 "strategy": env.get("strategy"),
                 "nonce": nonce}
+
+    def _recovery_blockers(self, project_id):
+        """RC15 candidate 8: the project-wide recovery gate (file_log.recovery_blockers)
+        for a collaboration project; standalone use (no project id, or no project
+        record) is never blocked. An unreadable ledger is left to the existing
+        integrity handling (read: ledger_integrity_unknown, no content; send: the
+        send_intent cannot be written, nothing is dispatched)."""
+        blockers = file_log.project_recovery_blockers(self.log_path, project_id) if project_id else []
+        return [b for b in blockers if b.get("kind") != "ledger_integrity_unknown"]
 
     def _tx_lock(self):
         """The ledger's transaction lock: held while a final reply is consumed and
@@ -546,6 +566,13 @@ class Adapter:
         """
         if not text or not text.strip():
             return {"ok": False, "error": "empty_text"}
+        # RC15 candidate 8: a blocked collaboration project sends nothing: no preflight,
+        # no send_intent, no command. Checked again under the transaction lock below.
+        if project_id:
+            blockers = self._recovery_blockers(project_id)  # gate: send (early)
+            if blockers:
+                return {"ok": False, "error": "manual_recovery_required", "delivery": "not_sent",
+                        "recovery": blockers}
         # Fail closed before creating a send intent if Muse's content script
         # cannot answer a read-only probe (e.g., after extension reload).
         # This is only a pre-dispatch gate; post-dispatch uncertainty remains
@@ -567,13 +594,20 @@ class Adapter:
         content_hash = _sha256(text)
         # RC15 candidate 7: a new transaction begins under the transaction lock
         # (see read_latest). Timeout -> nothing recorded, nothing dispatched.
+        # RC15 candidate 8: the recovery gate is checked inside the same lock, so a reply
+        # consumed concurrently (before this send_intent) always blocks this send.
         try:
             with self._tx_lock():
-                file_log.send_intent(self.log_path, project_id, message_id, nonce,
-                                     content_hash, len(text), extra={"site": site})
+                blockers = self._recovery_blockers(project_id)  # gate: send (atomic)
+                if not blockers:
+                    file_log.send_intent(self.log_path, project_id, message_id, nonce,
+                                         content_hash, len(text), extra={"site": site})
         except TimeoutError:
             return {"ok": False, "error": "transaction_lock_timeout", "delivery": "not_sent",
                     "message_id": message_id, "nonce": nonce}
+        if blockers:
+            return {"ok": False, "error": "manual_recovery_required", "delivery": "not_sent",
+                    "recovery": blockers}
         if self.mode == "browser_task" or not self.native_host_connected():
             self._record_op(project_id, "send", nonce, "handoff",
                             detail="native_host_not_connected")

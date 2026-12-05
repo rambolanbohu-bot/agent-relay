@@ -1,4 +1,4 @@
-# 用户授权与聊天隐私模型(RC15 Candidate 7,扩展 1.0.7)
+# 用户授权与聊天隐私模型(RC15 Candidate 8,扩展 1.0.8)
 
 本文说明 Agent Relay 何时可以读取或操作一个聊天页面。适用于 `transport/extension/background.js`、`content.js`、`popup.html/js`、`transport/native_host.py`、`transport/adapter.py`。
 
@@ -176,3 +176,13 @@ Candidate 4 的问题:转发记录从 `inbox.jsonl` 重建,Host 重启后历史�
 **最终回复只消费一次,并发时也一样。** Candidate 6 在读取账本判断"是否已消费"时没有加锁,之后才另行写入消费记录,并发的多个 `read_latest` 会同时拿到同一条最终回复(审计复现;本仓库测试中 4 个进程 4 个都拿到)。Candidate 7 用账本的事务锁(`discussion.jsonl.tx.lock`,跨进程,与账本自身的写锁分开)把"检查 → 写入消费记录"变成一步;`send()` 写入新的 `send_intent` 时也持有同一把锁,所以回复不会在它所属的发送已经不是最新事务之后才被消费。消费记录在返回正文**之前**持久写入;写入失败(`consumption_record_failed`)或拿不到锁(`transaction_lock_timeout`)都不返回正文;发送拿不到锁时什么都不记录、不派发(`not_sent`)。在消费之后、下一次发送之前崩溃:重启后读取返回 `reply_already_consumed`,不推进、不重发(这条回复只能由操作员按协调器提示手工记录)。`file_log.py verify` 报告同一项目同一发送的重复最终消费(`duplicate_final_consumption`)。流式读取不算消费;项目、站点相互隔离;ChatGPT ↔ Muse 交替不受影响。
 
 **协调器(`orchestrator/run.py advance`)。** 消息记录里的事务编号写作 `send_nonce`(发送)和 `read_nonce`(读取),账本 nonce 唯一的规则不变(Candidate 6 及更早版本在 Native Host 模式下 `advance` 会因重复 nonce 抛出异常)。流式(未完成)回复不推进协作,只返回 `waiting_for_reply`(`reply_streaming`)。"已记录"按事务判断(收到的消息记录 `reply_to_nonce`,即它回答的那次发送),不按内容哈希:两次不同的发送得到相同文字的回复是两轮。最终回复已被持久消费但没有对应的收到消息(两步之间崩溃)时,`advance` 把项目设为 PAUSED、输出 `manual_recovery_required`(含发送 nonce、读取 nonce、账本序号)并以 1 退出,不重放回复、不重发;操作员核对后用 `file_log.py append` 记录这条回复,再 `resume`。
+
+## 10. Candidate 8 补充:项目级恢复门(Candidate 7 独立复核)
+
+**一个协作项目(用 `run.py create` 创建的项目)只要有未恢复的记录,就不能前进。** 未恢复的记录有两类:最终回复已被持久消费(`adapter_op` 的 `final:<发送 nonce>`)但没有对应的收到消息;发送已确认(`send_success` 或 `send_reconciled` 为 sent)但没有对应的发出消息。检查覆盖项目的**全部**消费与发送,两个站点都算,不只看最近一次事务;状态来自账本,进程重启后仍然有效。Candidate 7 只检查所选站点的最近一次事务,而且 `--reply-file` 发送、读取另一站点和 `resume` 都绕过了它(已在 Candidate 7 原包上动态复现)。
+
+**只有一个检查函数**(`file_log.recovery_blockers`),在这些位置调用:`run.py advance` 开始时(发送、读取、对账、状态变更之前)、`run.py resume`(对账之后)、`Adapter.send` 与 `Adapter.read_latest`(派发任何命令之前一次,再在账本事务锁内、写 `send_intent` 或消费记录之前一次)。被拒绝时:不写 `send_intent`、不派发命令(包括 Muse 的预检)、不增加轮次、不消费回复;`run.py` 把项目设为 PAUSED,输出 `manual_recovery_required` 和不含正文的引用(nonce、message_id、账本序号)。原始消费记录不修改;不重放回复,不自动重发。没有项目记录的适配器调用(独立诊断,例如 W15 的 `P-W15`)不受影响;其他项目不受影响。
+
+**恢复由操作员显式完成。** 用 `file_log.py append` 为每一项追加且只追加一条消息:收到消息须与消费记录的 `project_id`、`read_nonce`、`reply_to_nonce`、`origin` 一致,内容哈希(重新计算)等于被消费的内容;发出消息须带该发送的 `message_id` 或 `send_nonce`,内容哈希等于该发送的哈希。项目、事务、内容或来源不对,字段缺失,或同一项有两条匹配记录,都不能解除。然后 `resume`。
+
+**锁的顺序:** 项目锁(`discussion.jsonl.project-<哈希>.lock`,`run.py` 在一次 advance 或 resume 的全过程持有)→ 账本事务锁(`discussion.jsonl.tx.lock`,适配器)→ 账本写锁(`file_log`)。从不在持有内层锁时取外层锁,同一把锁不嵌套获取。项目锁让同一项目的两个协调器依次执行,所以正在记录回复的读取者不会让另一个协调器误判为崩溃而暂停项目;另一个协调器最多等 10 秒,拿不到就返回 `project_busy`,什么都不做。

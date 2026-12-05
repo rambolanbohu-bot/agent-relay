@@ -333,6 +333,95 @@ def reconcile(log_path, verify_fn=None):
     return result
 
 
+def recovery_blockers(records, project_id):
+    """RC15 candidate 8: the project-wide recovery gate (the one authoritative check).
+
+    A collaboration project (one with a kind="project" record) is blocked while
+    - a final reply of the project was consumed durably (adapter_op read_latest,
+      status ok, detail "final:<send nonce>", on ANY site, not only the latest
+      transaction) and exactly one later received message does not record it:
+      same project, read_nonce = the consumption's nonce, reply_to_nonce = the
+      send it answers, same origin, content whose hash (recomputed here) equals
+      the consumed content's; or
+    - a send of the project was confirmed (send_success, or send_reconciled
+      "sent") and exactly one later sent message does not record it: same
+      project, message_id or send_nonce of the send, content whose recomputed
+      hash equals the send's.
+    Returns content-free references (nonces, message ids, ledger sequence
+    numbers); empty when not blocked. Records are never modified. Adapter use
+    without a project record (standalone diagnostics) is never blocked."""
+    if not project_id or not any(r.get("kind") == "project" and r.get("project_id") == project_id
+                                 for r in records):
+        return []
+    intents_by_mid, site_of, latest_on_site = {}, {}, {}
+    consumptions, confirmed, received, sent = [], [], [], []
+    for rec in records:
+        kind = rec.get("kind")
+        if kind == "send_intent" and rec.get("project_id") == project_id:
+            intents_by_mid[rec.get("message_id")] = rec
+            site_of[rec.get("nonce")] = rec.get("site")
+            latest_on_site[rec.get("site")] = rec.get("nonce")
+        elif kind == "adapter_op" and rec.get("op") == "read_latest" and rec.get("status") == "ok" \
+                and (rec.get("project_id") or "") == project_id \
+                and str(rec.get("detail") or "").startswith("final:"):
+            consumptions.append({"rec": rec, "send_nonce": str(rec["detail"])[len("final:"):]})
+        elif kind == "send_success" or (kind == "send_reconciled" and rec.get("status") == "sent"):
+            intent = intents_by_mid.get(rec.get("message_id"))
+            if intent is not None and intent not in confirmed:
+                confirmed.append(intent)
+        elif kind == "message" and rec.get("project_id") == project_id:
+            if rec.get("status") == "received":
+                received.append(rec)
+            elif rec.get("status") == "sent":
+                sent.append(rec)
+    for c in consumptions:
+        c["_latest_on_site"] = latest_on_site.get(site_of.get(c["send_nonce"])) == c["send_nonce"]
+    blockers = []
+    scope = consumptions  # project-wide: every consumption of the project
+    for c in scope:
+        rec = c["rec"]
+        content = rec.get("content")
+        chash = _content_hash(content) if isinstance(content, str) else None
+        matches = [m for m in received
+                   if chash is not None
+                   and m.get("seq", 0) > rec.get("seq", 0)
+                   and m.get("read_nonce") == rec.get("nonce")
+                   and m.get("reply_to_nonce") == c["send_nonce"]
+                   and m.get("origin") == rec.get("origin")
+                   and isinstance(m.get("content"), str)
+                   and _content_hash(m.get("content") or "") == chash
+                   ]
+        if len(matches) != 1:
+            blockers.append({"kind": "unrecorded_final_consumption" if not matches else "duplicate_recovery_record",
+                             "site": site_of.get(c["send_nonce"]), "read_nonce": rec.get("nonce"),
+                             "reply_to_nonce": c["send_nonce"], "ledger_seq": rec.get("seq")})
+    for intent in confirmed:
+        expected = intent.get("content_sha256")
+        matches = [m for m in sent
+                   if m.get("seq", 0) > intent.get("seq", 0)
+                   and (m.get("message_id") == intent.get("message_id")
+                        or (m.get("send_nonce") is not None and m.get("send_nonce") == intent.get("nonce")))
+                   and isinstance(m.get("content"), str)
+                   and (expected is None or _content_hash(m["content"]) == expected)]
+        if len(matches) != 1:
+            blockers.append({"kind": "unrecorded_confirmed_send" if not matches else "duplicate_recovery_record",
+                             "site": intent.get("site"), "message_id": intent.get("message_id"),
+                             "send_nonce": intent.get("nonce"), "ledger_seq": intent.get("seq")})
+    return blockers
+
+
+def project_recovery_blockers(log_path, project_id):
+    """recovery_blockers() on the ledger file. An unreadable ledger cannot prove
+    that nothing is unresolved: it blocks (ledger_integrity_unknown)."""
+    if not project_id:
+        return []
+    try:
+        records = read_records(log_path)
+    except (ValueError, OSError):
+        return [{"kind": "ledger_integrity_unknown"}]
+    return recovery_blockers(records, project_id)
+
+
 def verify_log(log_path):
     """Recompute hashes; report corrupt / out-of-order / duplicate records."""
     try:

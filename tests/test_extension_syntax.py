@@ -83,7 +83,7 @@ class TestExtension(unittest.TestCase):
         webNavigation, activeTab), the extension id key is unchanged."""
         with open(os.path.join(EXT, "manifest.json"), "r", encoding="utf-8") as f:
             manifest = json.load(f)
-        self.assertEqual(manifest["version"], "1.0.7")  # candidate 7
+        self.assertEqual(manifest["version"], "1.0.8")  # candidate 8
         self.assertEqual(manifest["action"]["default_popup"], "popup.html")
         text = json.dumps(manifest)
         for forbidden in ("debugger", "cookies", "history", "scripting", "webNavigation",

@@ -1,0 +1,26 @@
+== Candidate 7 positive control
+test_G01_send_same_site_after_crash                                         FAILED marker=True | AssertionError: Tuples differ: (0, 'sent') != (1, 'manual_recovery_required')
+test_G02_send_other_site_after_crash                                        FAILED marker=True | AssertionError: Tuples differ: (0, 'sent') != (1, 'manual_recovery_required')
+test_G03_read_other_site_after_crash                                        FAILED marker=True | AssertionError: Tuples differ: (0, 'next_round_needed') != (1, 'manual_recovery_required')
+test_G04_resume_after_crash                                                 FAILED marker=True | AssertionError: Tuples differ: (0, 'resumed') != (1, 'manual_recovery_required')
+test_G05_send_after_refused_resume                                          FAILED marker=True | AssertionError: Tuples differ: (0, 'resumed') != (1, 'manual_recovery_required')
+test_G06_gate_survives_repeated_restarts                                    FAILED marker=True | AssertionError: Tuples differ: (0, 'resumed') != (1, 'manual_recovery_required')
+test_G07_older_consumption_not_hidden_by_newer_transaction                  FAILED marker=True | AssertionError: Tuples differ: (0, 'next_round_needed') != (1, 'manual_recovery_required')
+test_G08_multiple_unresolved_block_until_all_recovered                      FAILED marker=True | AssertionError: Tuples differ: (0, 'resumed') != (1, 'manual_recovery_required')
+test_G10a_consumption_racing_the_next_send                                  FAILED marker=True | AssertionError: Tuples differ: (0, 'sent') != (1, 'manual_recovery_required')
+test_G10b_in_progress_reader_causes_no_spurious_pause                       FAILED marker=True | AssertionError: Tuples differ: (1, 'manual_recovery_required') != (0, 'waiting_for_reply')
+test_G11_incorrect_recovery_records_do_not_clear                            FAILED marker=True | AssertionError: Tuples differ: (0, 'resumed') != (1, 'manual_recovery_required')
+test_S01_confirmed_send_crash_before_message                                FAILED marker=True | AssertionError: Tuples differ: (0, 'next_round_needed') != (1, 'manual_recovery_required')
+test_G09_unrelated_project_keeps_working                                    FAILED (not in the detecting set) | AssertionError: Tuples differ: (0, 'sent') != (1, 'manual_recovery_required')
+test_G12_correct_recovery_continues_exactly_once                            PASSED (not in the detecting set) | 
+test_G14_corruption_or_failed_write_never_clears                            FAILED (not in the detecting set) | AssertionError: Tuples differ: (0, 'resumed') != (1, 'manual_recovery_required')
+test_G13_normal_three_rounds_no_spurious_pause                              PASSED (not in the detecting set) | 
+test_L01_lock_order_and_no_nested_acquisition                               PASSED (not in the detecting set) | 
+== Mutations
+send_guard_removed                                 test_G01_send_same_site_after_crash                            FAILED marker=True | AssertionError: Tuples differ: (0, 'sent') != (1, 'manual_recovery_required')
+atomic_send_check_removed                          test_G10a_consumption_racing_the_next_send                     FAILED marker=True | AssertionError: Tuples differ: (0, 'sent') != (1, 'manual_recovery_required')
+read_guard_removed                                 test_G03_read_other_site_after_crash                           FAILED marker=True | AssertionError: Tuples differ: (0, 'next_round_needed') != (1, 'manual_recovery_required')
+resume_guard_removed                               test_G04_resume_after_crash                                    FAILED marker=True | AssertionError: Tuples differ: (0, 'resumed') != (1, 'manual_recovery_required')
+project_scope_reduced_to_latest_site_transaction   test_G07_older_consumption_not_hidden_by_newer_transaction     FAILED marker=True | AssertionError: Tuples differ: (0, 'next_round_needed') != (1, 'manual_recovery_required')
+recovery_content_check_removed                     test_G11_incorrect_recovery_records_do_not_clear               FAILED marker=True | AssertionError: Tuples differ: (0, 'resumed') != (1, 'manual_recovery_required')
+project_lock_removed                               test_G10b_in_progress_reader_causes_no_spurious_pause          FAILED marker=True | AssertionError: Tuples differ: (1, 'manual_recovery_required') != (0, 'waiting_for_reply')

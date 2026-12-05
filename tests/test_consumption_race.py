@@ -522,10 +522,11 @@ class MutationSendPathLockRemoved(unittest.TestCase):
     def test_send_path_lock_removed_is_detected(self):
         with open(os.path.join(PKG, "transport", "adapter.py"), encoding="utf-8") as handle:
             src = handle.read()
-        old = "            with self._tx_lock():\n                file_log.send_intent("
+        # candidate 8: the send's recovery-gate check sits inside the same lock
+        old = "            with self._tx_lock():\n                blockers = self._recovery_blockers(project_id)"
         self.assertEqual(src.count(old), 1, "mutation anchor")
         src = src.replace(old, "            with _Null() if False else __import__('contextlib').nullcontext():\n"
-                               "                file_log.send_intent(")
+                               "                blockers = self._recovery_blockers(project_id)")
         tmp = tempfile.mkdtemp(prefix="c7-mut2-")
         try:
             path = os.path.join(tmp, "adapter.py")

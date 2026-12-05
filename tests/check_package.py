@@ -220,6 +220,13 @@ CANDIDATE_7_ADDED_FILES = (
     "tests/test_advance_native.py",             # A01..A04 run.py advance (native host), C6 control, mutations
 )
 REQUIRED_FILES = REQUIRED_FILES + CANDIDATE_7_ADDED_FILES
+# Candidate 7 was built with exactly this list.
+REQUIRED_FILES_CANDIDATE_7 = REQUIRED_FILES
+# RC15 candidate 8: the project-wide recovery gate.
+CANDIDATE_8_ADDED_FILES = (
+    "tests/test_recovery_gate.py",              # G01..G14, S01, L01, C7 control, mutations
+)
+REQUIRED_FILES = REQUIRED_FILES + CANDIDATE_8_ADDED_FILES
 
 # Manifest exclusion list (also recorded inside MANIFEST.json).
 MANIFEST_EXCLUDED_NOTE = (
