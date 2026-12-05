@@ -12,14 +12,16 @@
                                        from candidate/rc15/BUILD-INFO-5.json
     candidate 6 (historical, frozen):  HANDOFF-HEADER-6.md.tmpl + TASKBOOK-6.md -> CODEX-HANDOFF-6.md
                                        from candidate/rc15/BUILD-INFO-6.json
-    candidate 7 (current):             HANDOFF-HEADER-7.md.tmpl + TASKBOOK.md -> CODEX-HANDOFF-7.md
+    candidate 7 (historical, frozen):  HANDOFF-HEADER-7.md.tmpl + TASKBOOK-7.md -> CODEX-HANDOFF-7.md
                                        from candidate/rc15/BUILD-INFO-7.json
+    candidate 8 (current):             HANDOFF-HEADER-8.md.tmpl + TASKBOOK.md -> CODEX-HANDOFF-8.md
+                                       from candidate/rc15/BUILD-INFO-8.json
 
-    python make_handoff.py [--candidate 1|2|3|4|5|6|7] # default 1
-    python make_handoff.py --candidate 7 --check       # exit 1 if out of date
+    python make_handoff.py [--candidate 1|2|3|4|5|6|7|8] # default 1
+    python make_handoff.py --candidate 8 --check       # exit 1 if out of date
 
 TASKBOOK-1.md is the task book Codex used for candidate 1 (commit d53bda3); TASKBOOK-2.md the one for
-candidate 2 (commit 52b1e35), TASKBOOK-3.md the one for candidate 3 (commit f0d924b), TASKBOOK-4.md the one for candidate 4 (commit f8c8651), TASKBOOK-5.md the one for candidate 5 (commit 84091dc), TASKBOOK-6.md the one for candidate 6 (commit ce4ac40). The handoffs regenerated from them are byte-identical to those commits'.
+candidate 2 (commit 52b1e35), TASKBOOK-3.md the one for candidate 3 (commit f0d924b), TASKBOOK-4.md the one for candidate 4 (commit f8c8651), TASKBOOK-5.md the one for candidate 5 (commit 84091dc), TASKBOOK-6.md the one for candidate 6 (commit ce4ac40), TASKBOOK-7.md the one for candidate 7 (commit 11d182d). The handoffs regenerated from them are byte-identical to those commits'.
 """
 import argparse
 import json
@@ -42,7 +44,9 @@ CANDIDATES = {
     "6": {"info": os.path.join(REPO, "candidate", "rc15", "BUILD-INFO-6.json"),
           "header": "HANDOFF-HEADER-6.md.tmpl", "taskbook": "TASKBOOK-6.md", "out": "CODEX-HANDOFF-6.md"},
     "7": {"info": os.path.join(REPO, "candidate", "rc15", "BUILD-INFO-7.json"),
-          "header": "HANDOFF-HEADER-7.md.tmpl", "taskbook": "TASKBOOK.md", "out": "CODEX-HANDOFF-7.md"},
+          "header": "HANDOFF-HEADER-7.md.tmpl", "taskbook": "TASKBOOK-7.md", "out": "CODEX-HANDOFF-7.md"},
+    "8": {"info": os.path.join(REPO, "candidate", "rc15", "BUILD-INFO-8.json"),
+          "header": "HANDOFF-HEADER-8.md.tmpl", "taskbook": "TASKBOOK.md", "out": "CODEX-HANDOFF-8.md"},
 }
 BUILD_INFO = CANDIDATES["1"]["info"]
 OUT = os.path.join(HERE, CANDIDATES["1"]["out"])

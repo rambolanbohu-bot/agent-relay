@@ -59,3 +59,11 @@
 - Fixes the candidate-6 audit finding (a final reply consumed twice by concurrent reads: one transaction lock for the check and the durable consumption record, also taken by sends) and `run.py advance` in native-host mode (duplicate nonce on both sides since RC14 v6; streaming replies, identical reply text, crash after consumption). Extension 1.0.7, same id, no new permission; Native Host exe and `native_host.py` unchanged. Connection name `com.agentrelay.host.rc15g`.
 - Candidate 6's Windows W1 failure stays recorded (root cause unknown, not reproduced on GitHub Windows runners).
 - Still HOLD: not a release, not Windows-accepted. Executors disabled, `poc_verified=false`. Acceptance task book: `experimental/windows-handoff/CODEX-HANDOFF-7.md`.
+
+## Candidate 8 (supersedes candidate 7 for acceptance; candidates 1-7 are kept unchanged)
+
+- `rc15-candidate-8-d792db5.zip`: built twice from the approved source commit `d792db57efec7ecc9bc0b8661393edb458db07c6` (branch `kiro/rc15-candidate-8`; approved by ChatGPT Plus and ChatGPT Business); both builds were byte-identical. No packaging metadata change: build commit = approved source commit.
+- `rc15-candidate-8-d792db5.zip.sha256`: `0a24f8cf457ef11faed34efa0cbdefc91ce280e8a7de8b047b32dc8b183d90f0`. `SHA256SUMS-8.txt` covers the ZIP and the four files below.
+- `MANIFEST-8.json` (copy of the ZIP's), `FILE-LIST-8.txt`, `DIFF-7-TO-8.txt` (1 added, 17 changed, 0 removed), `BUILD-INFO-8.json`.
+- Fixes the candidate-7 recovery bypasses: a project-wide recovery gate enforced at every advance, send, read and resume entry point; validated, ordered, operator-controlled recovery (`run.py recover`). Extension 1.0.8, same id, no new permission; Native Host exe and `native_host.py` unchanged. Connection name `com.agentrelay.host.rc15h`.
+- Status: built, ready for independent Windows acceptance. HOLD: not a release, not Windows-accepted. Executors disabled, `poc_verified=false`. Acceptance kit: `experimental/windows-handoff/CODEX-HANDOFF-8.md`; build report: `experimental/RC15-CANDIDATE-8-BUILD-REPORT.md`.

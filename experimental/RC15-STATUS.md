@@ -257,3 +257,11 @@ Codex 报告 W3 FAIL(`not_listed`)。查明两个 Agent Relay 自身缺陷:诊�
 - ZIP `rc15-candidate-7-29e7e78.zip`,SHA-256 `c2c73a5b…0690`,两次构建一致;构建目录核心测试 544 项 0 失败。扩展 1.0.7,权限不变,exe 与 `native_host.py` 不变。
 - 验收工具:当前候选 7(连接名 `.rc15g`,批次 `evidence\c7\c7-<UTC>`,工作目录 `$Root\c7\`);W15 增加 U25–U26;W16 原样保留;`TASKBOOK-6.md` 冻结。交接:`CODEX-HANDOFF-7.md`。CI:核心分批作业的挂起看门狗 900 s → 1500 s(Windows 批次 4 约 15 分钟,一直在推进;只改 CI 配置)。
 - 残余风险:Candidate 6 的 W1 根因未知;真实 Chrome 的 Native Host 场景只在 Linux 上运行;Muse 身份(UAT-06);真实 ChatGPT/Muse 未验证;重复负载作业中执行器测试偶发 FileLock 超时(重跑通过,执行器未改)。
+
+## 17. Candidate 8(分支 `kiro/rc15-candidate-8`,HOLD)
+
+- 起因:Candidate 7 的 `run.py` 恢复检查可被绕过(两位独立复核者确认),Candidate 7 不得用于客户验收。
+- 修复(批准的源码提交 = 构建提交 `d792db5`):项目级恢复门(所有站点、所有未恢复的消费与已确认发送;`advance`、`resume`、`Adapter.send`/`read_latest` 原子检查);每项目一把锁;恢复完整性(只有恰好关闭最早一项的有效记录才算,按发生顺序,被拒记录只作历史);`run.py recover`。复核报告:`RC15-CANDIDATE-8-PREBUILD-REVIEW.md`;构建报告:`RC15-CANDIDATE-8-BUILD-REPORT.md`。
+- ZIP `rc15-candidate-8-d792db5.zip`,SHA-256 `0a24f8cf…90f0`,两次构建一致;构建目录核心测试 579 项 0 失败 38 跳过。扩展 1.0.8,权限不变,exe 与 `native_host.py` 不变。
+- 验收工具:当前候选 8(连接名 `.rc15h`,批次 `evidence\c8\c8-<UTC>`,工作目录 `$Root\c8\`);W15 增加 U27–U28;`TASKBOOK-7.md` 冻结。交接:`CODEX-HANDOFF-8.md`。
+- 状态:CANDIDATE 8 BUILT — READY FOR INDEPENDENT WINDOWS ACCEPTANCE;PRODUCTION RELEASE: HOLD。

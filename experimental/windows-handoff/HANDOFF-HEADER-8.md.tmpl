@@ -1,0 +1,189 @@
+# 给 Codex 的任务:Agent Relay RC15 **Candidate 8** Windows 真机最终验收(独立完整任务书)
+
+你是在用户 Windows 电脑上执行验收的 Agent。本文件包含全部背景、顺序、命令、判定标准、恢复方法和证据规则。**不要修改任何源码。** 只执行、记录、报告。发布状态始终是 **HOLD**;你无权批准发布,也不得把任何 GitHub Actions 结果当作本机验收。
+
+## 0. 你要核对的身份信息(不一致就停止并报告)
+
+| 项 | 值 |
+|---|---|
+| 仓库 | https://github.com/rambolanbohu-bot/agent-relay |
+| 分支 | `kiro/rc15-candidate-8`(不是 main) |
+| 固定构建提交(Candidate 8 的全部包内改动都在这一个提交里) | `{FREEZE_COMMIT}` |
+| 候选包构建提交 | `{SOURCE_COMMIT}`(与固定构建提交相同) |
+| 候选安装包 | `candidate/rc15/{ZIP_NAME}`(在上述分支里) |
+| 候选安装包 SHA-256 | `{ZIP_SHA256}` |
+| Candidate 7(保留,不使用) | `candidate/rc15/rc15-candidate-7-29e7e78.zip`,SHA-256 `c2c73a5b6ff5932e157e79303d62abed32508aa432e14c8d95c6f59a51380690` |
+| Candidate 6(保留,不使用) | `candidate/rc15/rc15-candidate-6-5cd8cf5.zip`,SHA-256 `bdf622835be450123b0d1b3cf8c2fe8751190ab8192a032fc0b6aac6597fa46f` |
+| Candidate 5(保留,不使用) | `candidate/rc15/rc15-candidate-5-bf0f63d.zip`,SHA-256 `2bc51a1e10b488509f2736e5dd5925e9bc3ec2415d9a31be8e53363ff9b2b53e` |
+| Candidate 4(保留,不使用) | `candidate/rc15/rc15-candidate-4-88ae202.zip`,SHA-256 `88b2fe9e62f4135c6191ece2f1889d39ccdd67aaed1cb86b5cccb51d4e51b1c0` |
+| Candidate 3(保留,不使用) | `candidate/rc15/rc15-candidate-3-2ae459d.zip`,SHA-256 `3784b11b84f05dc7443caf371ed3c754357ad05c4ab1947bff5064eca511b915` |
+| Candidate 2(保留,不使用) | `candidate/rc15/rc15-candidate-2-b032ad3.zip`,SHA-256 `3ff3a4525a56ef0ec70585059fa7329d28a7d756391f38f596248c85bbfadb83` |
+| Candidate 1(保留,不使用) | `candidate/rc15/rc15-candidate-b156d5b.zip`,SHA-256 `6a1860bad80c42a54740f3a18d165d51faf02e1f641e823177e80a5587338280` |
+
+### 0.1 核对命令
+```powershell
+$Root = "$env:USERPROFILE\agent-relay-acceptance"          # 复用同一个验收根目录
+git clone --branch kiro/rc15-candidate-8 https://github.com/rambolanbohu-bot/agent-relay.git "$Root\repo8"
+Set-Location "$Root\repo8"
+git merge-base --is-ancestor {FREEZE_COMMIT} HEAD; $LASTEXITCODE        # 必须是 0
+git diff --stat {FREEZE_COMMIT} HEAD -- executors orchestrator approvals transport install.py uninstall.py tests windows_e2e_test   # 必须无输出
+(Get-FileHash "candidate\rc15\{ZIP_NAME}" -Algorithm SHA256).Hash        # 必须等于上表(不区分大小写)
+(Get-FileHash "candidate\rc15\rc15-candidate-7-29e7e78.zip" -Algorithm SHA256).Hash   # Candidate 7 原件,必须未变
+(Get-FileHash "candidate\rc15\rc15-candidate-6-5cd8cf5.zip" -Algorithm SHA256).Hash   # Candidate 6 原件,必须未变
+(Get-FileHash "candidate\rc15\rc15-candidate-5-bf0f63d.zip" -Algorithm SHA256).Hash   # Candidate 5 原件,必须未变
+(Get-FileHash "candidate\rc15\rc15-candidate-4-88ae202.zip" -Algorithm SHA256).Hash   # Candidate 4 原件,必须未变
+(Get-FileHash "candidate\rc15\rc15-candidate-3-2ae459d.zip" -Algorithm SHA256).Hash   # Candidate 3 原件,必须未变
+(Get-FileHash "candidate\rc15\rc15-candidate-2-b032ad3.zip" -Algorithm SHA256).Hash   # Candidate 2 原件,必须未变
+(Get-FileHash "candidate\rc15\rc15-candidate-b156d5b.zip" -Algorithm SHA256).Hash     # Candidate 1 原件,必须未变
+```
+Candidate 8 的全部命令都在这个新检出 `$Root\repo8` 里运行。`$Root\repo`、`$Root\repo2` 至 `$Root\repo7`(如有)原样保留,以便复核历史证据;不要在旧检出里运行 Candidate 8 的命令。
+任一不符:停止,所有任务记 `BLOCKED`,报告原因。
+
+### 0.2 与 Candidate 7 的差别
+
+Candidate 7(构建 `29e7e78`)云端 CI 通过,但两位独立复核者确认 `run.py` 的恢复检查可被绕过:`--reply-file` 发送在检查之前执行;检查只看所选站点的最近一次事务;`resume` 不检查;较新的 `send_intent` 会掩盖较早的未恢复消费。Candidate 7 **没有**交付 Windows 验收,也没有 Windows 证据。
+
+Candidate 8 只修恢复这一范围(完整清单见 `candidate/rc15/DIFF-7-TO-8.txt`,设计见包内 `docs/AUTHORIZATION-MODEL.md` 第 10 节):
+
+| 问题 | Candidate 7 | Candidate 8 |
+|---|---|---|
+| 恢复门范围 | 只看所选站点的最近一次事务 | 整个协作项目:两个站点的全部最终消费与全部已确认发送 |
+| 入口 | `--reply-file` 发送、读取另一站点、`resume` 都不检查 | `advance`(开始时)、`resume`、`Adapter.send`/`read_latest`(派发任何命令之前一次,账本事务锁内写入之前再一次) |
+| 并发 | 正在记录回复的读取者会让另一个协调器把项目永久暂停 | 每个项目一把锁(项目锁 → 事务锁 → 账本锁);等待 10 秒后 `project_busy` |
+| 恢复记录 | 只核对 nonce;错误的记录、轮次、发送者也算数 | 只有恰好关闭最早一项未恢复记录的消息才算(引用、方向、发送者、来源、重算的内容哈希、自身哈希、下一轮次);被拒绝的记录只作为历史;按发生顺序恢复;无法确定时安全停止 |
+| 操作员恢复 | 手工追加记录 | `run.py recover --project-id P --ledger-seq N [--content-file F]`:全部字段由账本推出,项目锁内校验并写入,拒绝时写不含正文的审计事件 |
+
+扩展升级为 **1.0.8**,扩展 ID 不变,**权限没有增加**,扩展代码除版本号外没有改动。Native Host 程序(exe)与 `native_host.py` 不变;`adapter.py`、`file_log.py`、`run.py` 有改动。W15 增加 **U27–U28**;W16 真实客户 UAT-00 至 UAT-09 原样保留。打包没有改动任何源码:构建提交就是两位复核者批准的源码提交。
+
+### 0.3 云端已验证的参考(不是 Windows 验收)
+
+GitHub Actions 的 Linux 与 Windows 作业(核心分批、Windows 单进程、干净发行目录、受控浏览器真实 Chrome、重复稳定性):批准源码提交的运行 47471309061 中 15 个产品作业首次全部通过;2 个实验作业按设计失败(Candidate 7 的 3 个身份固定检查,验收工具提交后重新固定)。Candidate 8 新增 `tests/test_recovery_gate.py`(35 项,含 G01–G14、S01、E01、E02、L01、V01–V12;真实 `Runner`、`Adapter`、账本与锁,合成的 Host 回执,真实进程崩溃),Candidate 7 原包阳性对照 13 项、变异 16 个,全部检出。**没有验证**:真实 ChatGPT/Muse 页面、真实浏览器中的恢复门、Windows 上真实浏览器中的 Native Host 场景(这些只在 Linux 上运行)、Muse 是否会在同一地址显示另一个聊天(UAT-06)、真实 Chrome 中的扩展重新加载(UAT-08)。这些都**不是**本机验收。
+
+### 0.4 以前失败或未执行的 Windows 验收项(本批必须重新执行,不继承任何旧结论)
+
+| 项 | 历史 |
+|---|---|
+| W1 | 最近一次结果 FAIL(Candidate 6:`test_run.TestTwoModes.test_execute_allowed_with_approval_writes_file`,`KeyError: 'status'`,根因未确定);Candidate 1 也曾 FAIL;Candidate 4 PASS |
+| W3 | 只在 Candidate 1(授权功能之前的扩展)上 PASS;Candidate 4 起没有 PASS |
+| W4 | 从未由 `w4-gate` 判定为 PASS |
+| W11 | 从未完成(发布门 G11 为 NOT_RUN) |
+| W14 | 从未完成(发布门 G12b 为 NOT_RUN) |
+| 其余 | Candidate 4 的 W15 安全预检(Gate A)FAIL,Gate B、C BLOCKED;Candidate 5 与 Candidate 7 没有 Windows 证据;所有项在本批次一律从 `NOT_RUN` 开始 |
+
+## 1. 测试环境隔离方案(必须遵守)
+
+- **范围**:本节的测试账号、专用配置与受控浏览器规则只适用于受控 MCP 专项诊断与实验室测试(W2–W14)。W15 与 W16 是**普通客户模式**:用户自己现有的 Chrome 和已有登录状态,本人登录、本人点击授权,只用专门新建的非敏感测试聊天,不用 Clean Chrome、受控浏览器或 MCP;Agent 不读取、不复制、不连接日常 Chrome 的配置(见正文第 0 节)。
+- W2–W14 只用**测试账号**。不得登录日常账号。
+- W2–W14 只用**专用 Chrome 配置目录** `$Root\profile`。**不得**使用 `%LOCALAPPDATA%\Google\Chrome\User Data` 或 Edge 的 `User Data`,不得连接任何已运行的日常 Chrome/Edge。
+- **接力用的 Chrome 是受控测试浏览器**:由 `w_harness.py browser-start` 启动(已安装的 Chrome、`$Root\profile`、随机回环调试端口、本次会话标记),生命周期独立于 MCP。MCP 只能以 `session --connect` 连接它,连接前代码会逐项核实浏览器身份;核实不了就拒绝,不要绕过。结束诊断(`quit`)和关闭浏览器(`browser-stop`)是两个独立步骤。
+- Candidate 8 安装到 `$Cand = $Root\cand8-install`,Native Host 连接名 `com.agentrelay.host.rc15h`,扩展目录 `$Root\cand8-ext`。**不覆盖** RC14(`com.agentrelay.host`)、Candidate 1(`.rc15`,`$Root\cand-install`)、Candidate 2(`.rc15b`,`$Root\cand2-install`)、Candidate 3(`.rc15c`,`$Root\cand3-install`)、Candidate 4(`.rc15d`,`$Root\cand4-install`)、Candidate 6(`.rc15f`,`$Root\cand6-install`)和 Candidate 7(`.rc15g`,`$Root\cand7-install`)。
+- **Candidate 8 的扩展需要用户授权**:在要参加协作的 ChatGPT、Muse 测试聊天里分别点扩展图标 →"授权当前聊天",等弹窗从"正在授权…"变成"已授权"。授权不发送任何消息。ChatGPT 必须是地址里有聊天编号的已有聊天(新聊天页 `/` 不能授权)。刷新、切换聊天(包括同一标签页内)、关闭标签页、重启浏览器、重新加载扩展后需要重新授权。没有授权时 `send`/`read_latest` 返回 `not_authorized`,这是正确行为,不是故障。
+- 各候选的扩展 ID 相同(`jeelmedmciafjnfdpnjgbgipplcddhka`),同一个 Chrome 配置里同时只能加载其中一个。开始前,在 `$Root\profile`(以及 W15 用的日常 Chrome)的 `chrome://extensions` 中移除已加载的旧候选扩展,再加载 `$Root\cand8-ext`。
+- 只发预设非敏感消息,格式 `RC15-ACCEPT-<任务>-<8位hex>`。证据里不得出现聊天文本、URL 路径、标题、Cookie、令牌、截图、HAR。
+- **Cloudflare 等真人验证是外部阻塞**:由用户本人在受控浏览器窗口手工完成。不得用任何脚本或工具点击验证码、修改浏览器指纹、伪装自动化环境或反复刷新。无法完成时,依赖它的任务记 `BLOCKED`(写明时间),不伪造结果。
+- Candidate 8 的工作文件(会话控制文件 `s1.txt`/`s2.txt`、安装 PIN `pin.txt`、W13 测试 PIN、W1 单项复现输出、U25–U28 输出)一律放在 `$Root\c8\`;PIN 只存在 `$Root\c8\pin.txt`(不提交、不上传、不写进报告,不覆盖旧候选的 PIN 文件)。
+- 证据只写在本次验收批次 `$Batch`(`$Root\evidence\c8\c8-<UTC 时间>\`,由 W0 创建;见正文 W0)。Candidate 1–4 与 Candidate 6 的证据保持只读,其中的 FAIL/BLOCKED 结论不改。
+- 不运行 `executor-*` 或任何 Kiro/GitHub 任务。正式执行器默认禁用,`poc_verified=false`。
+- **接力测试只能跑在 `$Cand` 上**。每个接力类任务前先通过 `ident`。
+- W3–W14 的诊断全部在连接模式的持久会话里进行:S1(W3、W4a、C2-1 至 C2-4),S2(W4b 起直到 W14,`--max-minutes 480`)。S1 和 S2 之间重启一次受控浏览器(W4)。不要另开 `diagnose`、`w6-run`、`soak`,也不要运行不带 `--connect` 的 `session`:harness 会拒绝。
+- MCP 诊断证据永远是 `authority:"none"`。
+- 不使用无限等待:所有长命令都有超时;单项超过预期 2 倍时间 → 记 `FAIL`,继续后面不依赖它的任务。
+
+## 2. 候选包安装、回退与卸载
+
+```powershell
+$Src  = "$Root\cand8-src";  $Cand = "$Root\cand8-install"; $Ext = "$Root\cand8-ext"
+Expand-Archive "$Root\repo8\candidate\rc15\{ZIP_NAME}" -DestinationPath $Src
+Set-Location $Src
+py -3 windows_e2e_test\make_test_extension.py --source "$Src\transport\extension" --dest $Ext --host-name com.agentrelay.host.rc15h
+(Get-Content "$Ext\manifest.json" -Raw | ConvertFrom-Json).version     # 必须是 1.0.8
+# install.py 在 W4(4b)里运行;在此之前不要运行(W13 只用 --check-only 与 --help)
+```
+解压后检查:`Get-ChildItem $Src -Recurse -Force | Where-Object { $_.FullName -match '\\(\.git|\.github|experimental)(\\|$)' }` 必须无输出。
+
+- **安装**:`py -3 install.py --dest $Cand --host-name com.agentrelay.host.rc15h`(在 W4 4b 中运行)。安装失败时自动回滚,不改动已有的注册表项。
+- **卸载**:`py -3 "$Cand\uninstall.py" --dest $Cand`。只删除 Candidate 8 自己的目录和注册表项。
+- **回退**:卸载 Candidate 8 → 在 `chrome://extensions` 移除 `$Root\cand8-ext`。Candidate 7、Candidate 6、Candidate 5 与 Candidate 4 都有已确认的发布阻塞缺陷,**不得**在日常浏览器里使用;需要回退时只回到"不使用 Agent Relay"。
+- 依赖:只用 Python 标准库(Python 3.11+);Node.js `^20.19.0 || ^22.12.0 || >=23`(只用于 MCP 诊断和 JS 测试);`chrome-devtools-mcp@1.15.0`(完整性字符串见正文第 1 节,不得换版本);Google Chrome 稳定版;Git for Windows。安装包里没有第三方 Python 包。
+
+## 3. 执行顺序(严格按此顺序;依赖失败时跳过依赖它的项并记 `BLOCKED`)
+
+| 序 | 任务 | 说明 | 依赖 | 预期耗时 |
+|---|---|---|---|---|
+| 1 | 环境准备 + W0 | 第 4 节命令;解压候选包到 `$Src`(第 2 节,**不安装**);`env` 新建 Candidate 8 批次,取得 `$Batch` | — | 15 分钟 |
+| 2 | W13 控制台代码页 | 只用 `$Src`,安装之前做,不写注册表;单测重复 10 次 | W0 | 10 分钟 |
+| 3 | W1 核心套件 | 源码与干净发行目录 | W0 | 15 分钟 |
+| 4 | W2 MCP 启动、清理、受控浏览器冒烟 | 探针、诊断(隔离临时配置)、`browser-smoke`(一次性临时配置);都在任何会话之前 | W0 | 10 分钟 |
+| 5 | W3 扩展与 Service Worker | `browser-start` → 连接会话 S1,用 `$Ext` | W2 | 10 分钟 |
+| 6 | W4 Native Host 与熔断 | S1:4a、C2-1 至 C2-4 → `quit` → `browser-stop` → 安装 → `browser-start` → S2:4b、C2-5 → `w4-gate`;**之后立即做 `ident`** | W3 | 25 分钟 |
+| 7 | W5 页面输入框识别 | S2,两站点登录后(人工验证由用户手工完成) | W4 | 10 分钟 |
+| 8 | W10 发行隔离 | 版本 1.0.8,权限三项,含弹窗 | W0 | 5 分钟 |
+| 9 | W6 回复生成/完成信号 | S2 中 `w6` | W5 | 15 分钟 |
+| 10 | W11 双向接力 6/6 | 三轮真实接力;无重复发送 | W5、W6 | 30 分钟 |
+| 11 | W8 故障注入(含 Native Host 断开) | S2 中 `w5` 存证,逐步操作;e 步之后用 `browser-start` 重启受控浏览器 | W11 | 35 分钟 |
+| 12 | W9 MCP 故障不影响中继 | 三轮真实接力,第 2 轮中途 `mcp-kill`,MCP 关闭期间完成 6/6,四个快照,`w9-gate` | W2 冒烟、W8、W11 | 40 分钟 |
+| 13 | W15 客户模式授权与隐私 + 安全预检 | 用户日常 Chrome 与已有登录、新建的非敏感测试聊天、扩展弹窗授权;U1–U4 → **安全预检 U13–U18** → **U19–U24** → **U25–U26** → **U27–U28** → U5–U12;预检失败立即停止 Gate A | W1、W10、安装 | 90 分钟 |
+| 13a | W16 真实客户 UAT-00 至 UAT-09 | 用户本人 + Codex,真实站点,日常 Chrome;UAT-06 判定 Muse 能否启用 | W15 | 60 分钟 |
+| 13b | W12 两小时诊断 **+** W14 两小时真实自动协作 | 同时开始,在同一个 S2 浏览器里,分别判定 | W4、W5、W11 | 约 2 小时 20 分钟 |
+| 14 | W7 最终脱敏 | W12、W14 全部结束后,扫描整个批次 | 前面各项 | 10 分钟 |
+| 15 | 汇总与报告 | `leakscan`(W7)→ `verdict`(再扫一次,核对候选与批次) | — | 10 分钟 |
+
+## 4. 环境准备命令
+
+```powershell
+Set-Location "$Root\repo8"
+$env:PYTHONUTF8 = "1"
+git rev-parse HEAD                      # 记录到报告
+py -3 --version; node --version; npm --version; git --version
+py -3 experimental\windows-handoff\w_harness.py --root $Root env     # W0(新建 c8 批次)
+```
+MCP 安装(可复用已安装的、完整性一致的 1.15.0)、专用配置、证据目录规则见正文第 1 节。
+
+## 5. 证据保存与失败恢复
+
+- 证据目录:`$Batch\W<n>\`(`$Batch` 来自 W0)。每次尝试都另存一份 `attempt-<UTC>.json`,`result.json` 只是最新一次,历史不会被覆盖。W4 另有 `w4-4a-*.json`、`w4-4b-*.json`、`c2-*.json`,W4 的 `result.json` 只由 `w4-gate` 写入;W1 另有已脱敏的 `w1-core-output.txt`、`w1-dist-output.txt`;W13 另有 `w13-unittest-x10.txt` 等文本输出。
+- 手工结论:`w_harness.py --root $Root record --task Wn --status PASS|FAIL|BLOCKED --note "<80 字符内,不含聊天内容>"`。
+- 任何一项失败:**原样记录失败现象与退出码,不要修改代码或测试,不要重试到通过**;只允许按该任务的"恢复"栏清理后重跑**一次**(W4 的 `c2` 检查按其说明最多 3 次),每次结果都写进 note。
+- 出现 `UNCERTAIN`:停止该任务,不重发同一 nonce,按 RC14 对账流程处理。
+- 全部结束后**只清理本次测试创建的资源**:
+  1. 在 S2 输入 `quit`(只结束诊断/MCP),再单独 `py -3 experimental\windows-handoff\w_harness.py --root $Root browser-stop --profile "$Root\profile"`(只结束核实通过的受控浏览器),然后用 W2 的 `Test-Owned` 确认计数为 0(有残留只按该函数结束,不按启动时间批量结束 Chrome);
+  2. 在扩展弹窗点"停止协作(撤销全部授权)",再 `py -3 "$Cand\uninstall.py" --dest $Cand`(只删除 Candidate 8 的目录和注册表项);
+  3. 在 `$Root\profile` 和日常 Chrome 的 `chrome://extensions` 中移除 `$Root\cand8-ext`,再删除 `$Ext`、`$Src` 与 `$Root\c8\` 下的 PIN 文件及 U25–U28 输出;
+  4. **保留**:`$Root\profile`(经用户授权复用,内含测试账号登录)、`$Root\evidence\`(含 Candidate 1–4、Candidate 6 与本次批次;Candidate 5 没有 Windows 证据)、旧候选的安装与检出。要删除专用配置,必须由用户另行明确要求。
+
+## 6. 最终报告模板
+
+```
+提交 SHA(git rev-parse HEAD):
+Candidate 8 ZIP SHA-256(实测):
+Candidate 7 ZIP SHA-256(实测,必须未变):
+Candidate 6 ZIP SHA-256(实测,必须未变):
+Candidate 5 ZIP SHA-256(实测,必须未变):
+Candidate 4 ZIP SHA-256(实测,必须未变):
+Candidate 3 ZIP SHA-256(实测,必须未变):
+Candidate 2 ZIP SHA-256(实测,必须未变):
+Candidate 1 ZIP SHA-256(实测,必须未变):
+W0 环境:Windows 版本 / Python / Node / Chrome / Git 版本:
+验收批次(`batch` 命令输出,必须是 c8-…):
+W1…W16:状态 + result.json 路径 + 一句话原因(FAIL/BLOCKED 必填)
+W13:两种代码页的结果;两个 --help 的退出码;单测 10 次的 OK 计数与 Traceback/WinError 10054 计数:
+W4 c2 检查:breaker_open / still_quiet / breaker_kept / breaker_reset / link_confirmed 各自结果
+W2 browser-smoke 的 steps:
+W9:w9-gate 输出原文(problems、browser、ledger_records)与四个快照的 mcp_clients / browser_processes:
+无重复发送(W8、W11、W14 的 file_log verify):
+无无限重连(C2-2、W8 h):
+W15:U1–U28 逐步结果(未授权时是否有任何发送/读取/转交;安全预检 U13–U18 每次的弹窗结果与最终状态;"其他聊天"内容是否出现在 outbox 或账本):
+W16:UAT-00 至 UAT-09 逐条结果;UAT-06 观察到的 Muse 地址形状与结论(Muse 能否启用);用户确认时间:
+扩展弹窗截图(只截弹窗,不截聊天):
+人工验证(Cloudflare 等)出现的时间、是否由用户完成、受影响的任务:
+发现但未处理的问题:
+残留进程检查结果:
+总判定(w_harness.py verdict 的输出原文):ACCEPTED / NOT_ACCEPTED
+```
+只能写 `ACCEPTED`(W0 与 W1–W16 全部 PASS、全部属于同一批次与 Candidate 8、最终扫描无命中)或 `NOT_ACCEPTED`。W4、W7、W9 只能由各自的门禁命令(`w4-gate`、`leakscan`、`w9-gate`)判定,不能手工记 PASS。
+
+---
+
+# 任务书正文(各任务的命令、判定与恢复)
+
+
