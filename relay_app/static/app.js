@@ -101,10 +101,17 @@ $("#btn-connect").onclick = async () => {
 };
 $("#btn-start").onclick = async () => {
   const agents = $$("#pick input:checked").map((x) => x.value);
-  try {
-    const r = await api("/api/discussions", {question: $("#q").value, goal: $("#goal").value, mode: $("#mode").value, agents,
+  const body = {question: $("#q").value, goal: $("#goal").value, mode: $("#mode").value, agents,
       max_rounds: +$("#rounds").value, max_minutes: +$("#minutes").value, reply_timeout_s: +$("#timeout").value, lang: $("#dlang").value,
-      context_chars: +$("#ctx").value, synthesizer: agents.includes($("#syn").value) ? $("#syn").value : agents[0]});
+      context_chars: +$("#ctx").value, synthesizer: agents.includes($("#syn").value) ? $("#syn").value : agents[0]};
+  try {
+    let r = await api("/api/discussions", body);
+    if (r.needs_confirm) {                      // model / banner check: the user decides, nothing is switched
+      const lines = Object.values(r.needs_confirm).map((c) => c.problem === "model" ? (c.model ? t("pc_model", {who: c.name, model: c.model, want: c.expected})
+        : t("pc_model_unknown", {who: c.name, want: c.expected})) : c.problem === "unavailable" ? t("pc_unavailable", {who: c.name, why: t("why." + c.detail)}) : t("pc_tab", {who: c.name}));
+      if (!confirm(t("precheck_title") + "\n\n" + lines.join("\n") + "\n\n" + t("pc_continue"))) return;
+      r = await api("/api/discussions", Object.assign(body, {confirmed: true}));
+    }
     show($("#start-err"), ""); open(r.id);
   } catch (e) { show($("#start-err"), e.message); }
 };
@@ -142,14 +149,25 @@ function drawDiscussion() {
   let al = "";
   if (V.blockers.length) al += `<div class="note warn">${t("recover_note")} <button class="small" id="btn-recover">${t("recover")}</button></div>`;
   for (const a of V.uncertain) al += `<div class="note warn">${t("unc_note", {who: esc(nm(a))})} <button class="small" data-unc="${esc(a)}" data-arr="1">${t("arrived")}</button> <button class="small secondary" data-unc="${esc(a)}" data-arr="">${t("not_arrived")}</button></div>`;
-  for (const [a, code] of Object.entries(d.issues || {})) if (code !== "uncertain")
-    al += `<div class="note bad">${t(code === "no_reply" ? "issue_no_reply" : "issue_not_sent", {who: esc(nm(a))})} <button class="small secondary" data-drop="${esc(a)}">${t("drop")}</button></div>`;
+  const spare = V.spare_agents.map((x) => `<option value="${esc(x.id)}">${esc(x.name)}</option>`).join("");
+  for (const [a, code] of Object.entries(d.issues || {})) if (code !== "uncertain" && !(d.dropped || {})[a]) {
+    const det = String((d.issue_detail || {})[a] || ""), why = det.split(":").pop();
+    const msg = code === "unavailable" ? t("issue_unavailable", {who: esc(nm(a)), why: esc(t("why." + why))}) : t(code === "no_reply" ? "issue_no_reply" : "issue_not_sent", {who: esc(nm(a))});
+    al += `<div class="note bad">${msg}<div class="row" style="margin-top:.35rem"><button class="small secondary" data-drop="${esc(a)}">${t("drop")}</button>
+      ${spare ? `<select data-repl="${esc(a)}" style="max-width:12rem;padding:.2rem;height:auto"><option value="">${t("replace")} ${t("choose")}</option>${spare}</select>` : ""}
+      ${a === d.synthesizer ? d.agents.filter((x) => x !== a && !(d.dropped || {})[x] && !(d.issues || {})[x]).map((x) => `<button class="small outline" data-syn="${esc(x)}">${esc(nm(x))}: ${t("syn_change")}</button>`).join("") : ""}</div></div>`; }
+  if (!["completed", "stopped"].includes(st) && d.agents.filter((x) => !(d.dropped || {})[x]).length > 1)
+    al += `<div class="muted">${t("syn_now")} <select id="syn-pick" style="max-width:14rem;padding:.2rem;height:auto;display:inline-block">${d.agents.filter((x) => !(d.dropped || {})[x]).map((x) =>
+      `<option value="${esc(x)}" ${x === d.synthesizer ? "selected" : ""}>${esc(nm(x))}</option>`).join("")}</select></div>`;
   for (const a of Object.keys(d.dropped || {})) al += `<div class="note bad">${t("left", {who: esc(nm(a))})}</div>`;
   if ((d.incomplete || []).length) al += `<div class="note warn">${t("incomplete", {who: esc(d.incomplete.map(nm).join(", "))})}</div>`;
   $("#alerts").innerHTML = al;
   if ($("#btn-recover")) $("#btn-recover").onclick = () => act("recover");
   $$("[data-unc]").forEach((b) => b.onclick = () => act("uncertain", {agent: b.dataset.unc, arrived: !!b.dataset.arr}));
   $$("[data-drop]").forEach((b) => b.onclick = () => act("drop", {agent: b.dataset.drop}));
+  $$("[data-repl]").forEach((b) => b.onchange = () => b.value && act("replace", {old: b.dataset.repl, new: b.value}));
+  $$("[data-syn]").forEach((b) => b.onclick = () => act("synthesizer", {agent: b.dataset.syn}));
+  if ($("#syn-pick")) $("#syn-pick").onchange = () => act("synthesizer", {agent: $("#syn-pick").value});
   const synBy = (V.stream.filter((e) => e.type === "final").pop() || {}).from;
   $("#final").innerHTML = V.final ? `<h5>${t("final")}${synBy ? ` <span class="muted">— ${esc(nm(synBy))}${rl(synBy) ? " · " + esc(rl(synBy)) : ""}</span>` : ""}</h5><div class="md">${md(V.final)}</div><button class="small secondary" id="btn-copy">${t("copy")}</button>` : "";
   if (V.final) $("#btn-copy").onclick = () => navigator.clipboard.writeText(V.final).then(() => $("#btn-copy").textContent = t("copied"));

@@ -4,6 +4,7 @@ Every state-changing request needs the per-start token embedded in the page and 
 loopback Host header, so other websites cannot drive the console."""
 import json
 import os
+import re
 import secrets
 import shutil
 import threading
@@ -73,10 +74,35 @@ class App:
         disagree = sorted({x for n in v["notes"].values() for x in n.get("disagree", [])})
         return {"d": {k: d.get(k) for k in ("id", "question", "goal", "mode", "agents", "names", "roles", "platforms",
                                             "lang", "status", "phase", "round", "max_rounds", "max_minutes",
-                                            "synthesizer", "requirements", "dropped", "issues", "incomplete", "events")},
+                                            "synthesizer", "requirements", "dropped", "issues", "issue_detail",
+                                            "incomplete", "events")},
+                "spare_agents": [{"id": a["id"], "name": a["name"]} for a in self.registry.all().values()
+                                 if a["id"] not in d["agents"]],
                 "plan": plan, "agent_status": status, "stream": v["stream"], "final": v["final"],
                 "agreed": agreed, "disagree": disagree, "blockers": v["blockers"], "uncertain": v["uncertain"],
                 "rejected": v["rejected"]}
+
+    def precheck(self, agents):
+        """Read (never change) each bound chat's model and banner state. Returns the agents that
+        need the user's attention: not the preferred model (ChatGPT: Instant), model unreadable,
+        or the chat already shows a quota/error banner."""
+        out, reg = {}, self.registry.all()
+        for aid in agents:
+            a = reg.get(aid)
+            if not a or not self.browser.connected():
+                continue
+            cfg = self.platforms.get(a["platform"], {})
+            try:
+                _, st = self.browser.script(aid, P.probe)
+            except Refused as error:
+                out[aid] = {"name": a["name"], "problem": "tab", "detail": str(error)}
+                continue
+            if st.get("unavailable"):
+                out[aid] = {"name": a["name"], "problem": "unavailable", "detail": st["unavailable"]}
+            elif cfg.get("preferred_model") and not (st.get("model") and re.search(cfg["preferred_model"], st["model"], re.I)):
+                out[aid] = {"name": a["name"], "problem": "model", "model": st.get("model"),
+                            "expected": cfg.get("preferred_model_label")}
+        return out
 
     def connect(self, mode):
         self.browser.connect(self.node, find_entry(self.data_dir), mode)
@@ -106,8 +132,11 @@ class App:
         elif parts == ["discussions"]:
             if not self.browser.connected() and self.engine.hooks is None:
                 raise UserError("not_connected", "connect Chrome first")
+            checks = self.precheck(body.get("agents") or [])
+            if checks and not body.get("confirmed"):
+                return {"needs_confirm": checks}           # the user switches the model in the chat, or confirms
             did = e.create(body.get("question", ""), body.get("agents") or [], body.get("mode", "collaborate"),
-                           body.get("goal", ""), body.get("max_rounds", 3), body.get("max_minutes", 30),
+                           body.get("goal", ""), body.get("max_rounds", 2), body.get("max_minutes", 30),
                            body.get("synthesizer"), body.get("reply_timeout_s", 300), body.get("lang", "auto"),
                            body.get("context_chars", 1800))
             e.start(did)
@@ -124,6 +153,10 @@ class App:
                 e.resolve_uncertain(did, body["agent"], bool(body.get("arrived")))
             elif action == "drop":
                 e.drop(did, body["agent"])
+            elif action == "replace":
+                e.replace(did, body["old"], body["new"])
+            elif action == "synthesizer":
+                e.set_synthesizer(did, body["agent"])
             else:
                 raise ValueError("unknown action")
         else:

@@ -26,6 +26,7 @@ from relay_app import server  # noqa: E402
 PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>%(title)s</title>
 <style>[data-message-author-role]{white-space:pre-wrap}</style></head><body>
 <nav>PRIVATE-SIDEBAR-TITLE-DO-NOT-READ</nav><main id="t">%(seed)s</main>
+<button data-testid="model-switcher-dropdown-button" aria-label="Model: %(model)s">%(model)s</button>
 <form id="f"><textarea id="prompt-textarea"></textarea></form>
 <script>
 const NAME = %(name)r, t = document.getElementById('t'), box = document.getElementById('prompt-textarea');
@@ -56,10 +57,11 @@ CHATS = {"/": "Synthetic A", "/c/agent-c": "Synthetic C", "/chat/agent-b": "Synt
 class Site(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/c/private":
-            page = PAGE % dict(title="PRIVATE-TAB-TITLE", name="x",
+            page = PAGE % dict(title="PRIVATE-TAB-TITLE", name="x", model="Instant",
                                seed='<div data-message-author-role="user">PRIVATE-OTHER-CHAT-CONTENT-DO-NOT-READ</div>')
         elif self.path in CHATS:
-            page = PAGE % dict(title="chat", name=CHATS[self.path], seed="")
+            page = PAGE % dict(title="chat", name=CHATS[self.path], seed="",
+                               model="GPT Thinking" if self.path == "/c/agent-c" else "GPT Instant")
         else:
             self.send_response(404)
             self.end_headers()
@@ -101,6 +103,14 @@ class Console:
             return json.load(urllib.request.urlopen(req, timeout=120))
         except urllib.error.HTTPError as e:
             return {"http": e.code, **json.load(e)}
+
+    def start(self, body, log):
+        """Like the console: a model / banner warning is shown first; the user confirms."""
+        r = self.post("/api/discussions", body)
+        if r.get("needs_confirm"):
+            log.append({c["name"]: (c["problem"], c.get("model")) for c in r["needs_confirm"].values()})
+            r = self.post("/api/discussions", dict(body, confirmed=True))
+        return r["id"]
 
     def wait(self, did, states=("completed", "failed", "blocked", "stopped", "paused"), timeout=240):
         end = time.time() + timeout
@@ -161,9 +171,9 @@ def main():
         a, b, cc = ids["/"], ids["/chat/agent-b"], ids["/c/agent-c"]
         rep["agent_a_bound_to_new_chat"] = next(x["url"] for x in c.get("/api/state")["agents"] if x["id"] == a).endswith(":%d/" % sport)
         # 1. two agents (ChatGPT + Muse), collaborate
-        did = c.post("/api/discussions", {"question": "小团队应该如何推出一款新 App？",
-                                          "goal": "第一个月的行动计划", "agents": [a, b], "max_rounds": 3,
-                                          "mode": "collaborate"})["id"]
+        rep["precheck"] = []
+        did = c.start({"question": "小团队应该如何推出一款新 App？", "goal": "第一个月的行动计划", "agents": [a, b],
+                       "max_rounds": 3, "mode": "collaborate"}, rep["precheck"])
         v = c.wait(did)
         rep["two_agents"] = summary(c, did, v)
         st = c.get("/api/state")
@@ -176,8 +186,8 @@ def main():
             "【发送者】Agent Relay 调度器（转达 ChatGPT A 的提问）", "【接收者】@Muse B（技术专家）", "【消息类型】定向提问",
             "【ChatGPT A（总指挥） 向你提问】请从工程角度评估这个方案的主要风险。"))
         # 2. three agents, debate, two chats of the same platform; add a requirement while running
-        did3 = c.post("/api/discussions", {"question": "Build or buy a CRM?", "agents": [a, b, cc], "mode": "debate",
-                                           "max_rounds": 2})["id"]
+        did3 = c.start({"question": "Build or buy a CRM?", "agents": [a, b, cc], "mode": "debate", "max_rounds": 2},
+                       rep["precheck"])
         time.sleep(2)
         c.post("/api/discussions/%s/require" % did3, {"text": "Assume a budget of 5,000 EUR."})
         c.post("/api/discussions/%s/pause" % did3)

@@ -54,6 +54,23 @@ with three tools. Click **Disconnect** when you are done.
   re-sent). Only the user can remove an agent. A final solution needs at least two
   participants' replies.
 
+## Models, quota and failing agents
+
+- **Model:** Agent Relay never changes a chat's model and never asks for deeper reasoning. Before
+  a start it reads each bound chat's model (ChatGPT: Instant expected). If it is not Instant or
+  cannot be read, the console asks you to switch it yourself in that chat, or to confirm.
+- **Quota, error banner, frozen chat:** detected in the chat (text outside the messages; only
+  the reason is kept). That agent is paused: its completed replies are kept, nothing is
+  retried or re-sent, and the reason is shown. The other agents keep working on everything
+  that does not depend on it. The round is not counted as done: you Resume (after fixing the
+  chat), Replace the agent with another registered one, or Remove it.
+- **Unknown delivery:** affects that agent only. Others continue; the agent gets nothing more
+  until you answer "arrived" / "did not arrive". Replacing it or changing the synthesizer is
+  refused until then.
+- **Final solution:** you choose who writes it, also mid-discussion. If that agent cannot
+  continue, pick another: it writes the final from the discussion so far, with no re-discussion.
+- **Default:** 2 rounds (adjustable).
+
 ## Modes
 
 | Mode | What happens |

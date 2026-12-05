@@ -334,7 +334,7 @@ class Engine:
                        and r["message_id"] in unc and r["message_id"] not in done})
 
     # -- API ------------------------------------------------------------------------------
-    def create(self, question, agents, mode="collaborate", goal="", max_rounds=3, max_minutes=30,
+    def create(self, question, agents, mode="collaborate", goal="", max_rounds=2, max_minutes=30,
                synthesizer=None, reply_timeout_s=300, lang="auto", context_chars=1800):
         known = self.registry.all()
         if not (question or "").strip():
@@ -354,7 +354,8 @@ class Engine:
              "max_rounds": max(1, min(int(max_rounds), 10)), "max_minutes": max(1, min(int(max_minutes), 240)),
              "reply_timeout_s": int(reply_timeout_s), "context_chars": max(300, min(int(context_chars), 6000)),
              "status": "ready", "phase": "rounds", "round": 0, "plans": {}, "pairs": {}, "requirements": [],
-             "dropped": {}, "issues": {}, "pending": {}, "created": time.time(), "events": []}
+             "dropped": {}, "issues": {}, "issue_detail": {}, "pending": {}, "created": time.time(), "events": [],
+             "models": {}}
         with open(self._path(did), "w", encoding="utf-8") as f:
             json.dump(d, f, ensure_ascii=False, indent=1)
         file_log.append_record(self.log_path, {"kind": "project", "project_id": did, "engine": "multi",
@@ -401,6 +402,39 @@ class Engine:
         self._update(did, dropped=dict(d.get("dropped", {}), **{aid: "removed by the user"}),
                      issues={k: v for k, v in d.get("issues", {}).items() if k != aid},
                      note="%s removed by the user" % d["names"][aid])
+
+    def _unresolved(self, did, aid):
+        return aid in self._uncertain(file_log.read_records(self.log_path), did)
+
+    def replace(self, did, old, new):
+        """The user swaps an agent that cannot continue for another registered agent. The old
+        agent's completed messages stay; an unconfirmed send to it must be resolved first."""
+        d, known = self.get(did), self.registry.all()
+        if old not in d["agents"] or new not in known or new in d["agents"]:
+            raise UserError("bad_replace", "choose a participant to replace and a new agent")
+        if self._unresolved(did, old):
+            raise UserError("resolve_uncertain_first", "first answer whether the last message to it arrived")
+        name = known[new]["name"]
+        if name.strip().lower() in {n.strip().lower() for a, n in d["names"].items() if a != old}:
+            raise UserError("duplicate_names", "give each participant a different name")
+        self._update(did, agents=d["agents"] + [new], names=dict(d["names"], **{new: name}),
+                     roles=dict(d["roles"], **{new: known[new].get("role", "")}),
+                     platforms=dict(d["platforms"], **{new: known[new]["platform"]}),
+                     dropped=dict(d.get("dropped", {}), **{old: "replaced by %s" % name}),
+                     issues={k: v for k, v in d.get("issues", {}).items() if k != old},
+                     synthesizer=new if d["synthesizer"] == old else d["synthesizer"],
+                     note="%s replaced by %s" % (d["names"][old], name))
+
+    def set_synthesizer(self, did, aid):
+        """Choose who writes the final solution (e.g. when the first choice ran out of quota).
+        Uses the discussion so far; nobody re-discusses. The old one's unconfirmed send must be
+        resolved first; its unanswered final request is simply no longer waited for."""
+        d = self.get(did)
+        if aid not in d["agents"] or aid in d.get("dropped", {}):
+            raise UserError("not_participant", "not a participant")
+        if self._unresolved(did, d["synthesizer"]):
+            raise UserError("resolve_uncertain_first", "first answer whether the last message to it arrived")
+        self._update(did, synthesizer=aid, note="final solution will be written by %s" % d["names"][aid])
 
     def add_requirement(self, did, text):
         """User input; '@Name ...' (or '@所有Agent') at any position targets those participants."""
@@ -567,37 +601,46 @@ class Engine:
         if f.get("pause"):
             raise _Stop("paused")
 
-    def _issue(self, did, aids, code, note):
+    def _set_issue(self, did, aid, code, detail=None):
         d = self.get(did)
-        aids = [aids] if isinstance(aids, str) else aids
-        self._update(did, status="paused" if code != "uncertain" else "blocked",
-                     issues=dict(d.get("issues", {}), **{a: code for a in aids}), note=note)
-        raise _Stop(None)
+        self._update(did, issues=dict(d.get("issues", {}), **{aid: code}),
+                     issue_detail=dict(d.get("issue_detail", {}), **{aid: detail or code}),
+                     note="%s: %s%s — paused for this agent; others continue" % (
+                         d["names"].get(aid, aid), code, (" (%s)" % detail) if detail and detail != code else ""))
 
-    def _blocked(self, did, res, aid):
-        name = self.get(did)["names"].get(aid, aid)
+    @staticmethod
+    def _send_issue(res):
+        """None if sent; else the agent's issue code. A project-wide recovery block stops all."""
         if res.get("error") == "manual_recovery_required":
-            self._update(did, status="blocked", note="unrecorded step found: click Recover (nothing is re-sent)")
-            raise _Stop(None)
+            raise _Recovery()
         if res.get("uncertain") or res.get("delivery") == "uncertain":
-            self._issue(did, aid, "uncertain", "%s: send outcome unknown; check the chat and answer in the console" % name)
+            return "uncertain"
         if not res.get("ok"):
-            self._issue(did, aid, "not_sent", "%s: not sent (%s). Open its chat tab / reconnect Chrome, then Resume"
-                        % (name, res.get("error")))
+            return "unavailable" if str(res.get("error", "")).startswith("agent_unavailable") else "not_sent"
+        return None
 
     def _exchange(self, did, rnd, prompts):
-        """prompts: {aid: (text, kind, asked_by)}. Send what is not sent yet this round, then
-        poll until every target has a final reply. A missing reply pauses the discussion;
-        it never counts as done and is never re-sent."""
+        """prompts: {aid: (text, kind, asked_by)}. Per agent: an issue (unknown delivery, quota,
+        error banner, not sent, no reply) pauses THAT agent only; independent agents keep going.
+        An agent with an issue is never sent anything else and nothing is ever re-sent. The round
+        is complete only when every target replied; otherwise the discussion pauses and says why."""
         v = self.view(did)
+        unc = set(v["uncertain"])
         for aid, (text, kind, asked_by) in prompts.items():
             self._check(did)
-            if v["rounds"].get(rnd, {}).get(aid, {}).get("sent"):
+            if aid in self.get(did).get("issues", {}) or v["rounds"].get(rnd, {}).get(aid, {}).get("sent"):
                 continue
-            self._blocked(did, self._send(did, aid, text, rnd, kind, asked_by), aid)
+            if aid in unc:                                  # same agent: earlier message unresolved
+                self._set_issue(did, aid, "uncertain")
+                continue
+            res = self._send(did, aid, text, rnd, kind, asked_by)
+            code = self._send_issue(res)
+            if code:
+                self._set_issue(did, aid, code, res.get("error"))
             v = self.view(did)
-        waiting = [a for a in prompts if not self.view(did)["rounds"].get(rnd, {}).get(a, {}).get("reply")]
         d = self.get(did)
+        waiting = [a for a in prompts if a not in d.get("issues", {})
+                   and not self.view(did)["rounds"].get(rnd, {}).get(a, {}).get("reply")]
         deadline = time.monotonic() + d["reply_timeout_s"]
         last_err = {}
         while waiting:
@@ -610,16 +653,26 @@ class Engine:
                 if res.get("recorded"):
                     waiting.remove(aid)
                 elif res.get("error") == "manual_recovery_required":
-                    self._blocked(did, res, aid)
+                    raise _Recovery()
+                elif str(res.get("error", "")).startswith("agent_unavailable"):
+                    self._set_issue(did, aid, "unavailable", res["error"])    # no blind retries
+                    waiting.remove(aid)
                 elif not res.get("ok"):
                     last_err[aid] = res.get("error")   # e.g. tab not found yet: keep polling, report on timeout
             if waiting and time.monotonic() > deadline:
-                self._issue(did, waiting, "no_reply", "%s: no complete reply within %ds%s. Check its chat, then "
-                            "Resume (keeps waiting, nothing is re-sent) or remove it" %
-                            (", ".join(d["names"][a] for a in waiting), d["reply_timeout_s"],
-                             "".join(" [%s: %s]" % (d["names"][a], last_err[a]) for a in waiting if a in last_err)))
+                for aid in waiting:
+                    self._set_issue(did, aid, "no_reply", last_err.get(aid))
+                waiting = []
             if waiting:
                 time.sleep(self.poll_s)
+        d = self.get(did)
+        stuck = [a for a in prompts if a in d.get("issues", {}) and a not in d.get("dropped", {})
+                 and not self.view(did)["rounds"].get(rnd, {}).get(a, {}).get("reply")]
+        if stuck and not self._flags.get(did, {}).get("finish"):
+            self._update(did, status="blocked" if any(d["issues"][a] == "uncertain" for a in stuck) else "paused",
+                         note="waiting for %s: resolve, Resume, replace or remove it (completed replies are kept)"
+                         % ", ".join(d["names"][a] for a in stuck))
+            raise _Stop(None)
 
     def _active(self, d):
         return [a for a in d["agents"] if a not in d.get("dropped", {})]
@@ -659,9 +712,6 @@ class Engine:
                 v = self.view(did)
                 if v["blockers"]:
                     self._update(did, status="blocked", note="click Recover")
-                    return
-                if v["uncertain"]:
-                    self._update(did, status="blocked", note="send outcome unknown: answer in the console")
                     return
                 active = self._active(d)
                 if len(active) < 2:
@@ -708,7 +758,12 @@ class Engine:
                         self._update(did, status="failed", note="not enough replies for a final solution")
                         return
                     missing = [a for a in (plan or {}).get("targets", active) if a in active and not last.get(a, {}).get("reply")]
-                    syn = d["synthesizer"] if d["synthesizer"] in replied else replied[0]
+                    ok = [a for a in active if a not in d.get("issues", {})]
+                    syn = d["synthesizer"] if d["synthesizer"] in ok else None
+                    if syn is None:
+                        self._update(did, status="paused", note="%s cannot write the final solution: choose another "
+                                     "agent (Advanced → writes the final solution), then Resume" % d["names"][d["synthesizer"]])
+                        return
                     if not v["final_current"]:
                         self._exchange(did, "final-%d" % cur, {syn: (synthesis_prompt(d, v, syn, missing), "synthesis", [])})
                         if not self.view(did)["final_current"]:
@@ -718,11 +773,17 @@ class Engine:
                                  note="final solution ready" + (" (missing: %s)" % ", ".join(d["names"][a] for a in missing)
                                                                 if missing else ""))
                     return
+        except _Recovery:
+            self._update(did, status="blocked", note="unrecorded step found: click Recover (nothing is re-sent)")
         except _Stop as s:
             if s.state:
                 self._update(did, status=s.state, note=s.state)
         except Exception as error:                        # never die silently
             self._update(did, status="paused", note="error: %s; click Resume" % error)
+
+
+class _Recovery(Exception):
+    pass
 
 
 class _Stop(Exception):

@@ -242,8 +242,9 @@ class Browser:
         except Refused as error:
             return {"ok": False, "error": "no_tab_for_site:" + str(error), "delivery": "not_sent"}
         if not st.get("ok"):
-            return {"ok": False, "error": "composer_or_send_button_missing", "detail": st.get("error"),
-                    "delivery": "not_sent"}
+            err = st.get("error") or ""
+            return {"ok": False, "delivery": "not_sent", "detail": err,     # nothing typed: definitely not sent
+                    "error": err if err.startswith("agent_unavailable:") else "composer_or_send_button_missing"}
         before = st["user_turns"]
         try:
             self._call("press_key", {"pageId": pid, "key": "Enter"}, agent_id)
@@ -266,6 +267,10 @@ class Browser:
         last = self._last_sent(agent_id, cmd.get("session_id"))
         expect = last and last.get("content")
         _, a = self.script(agent_id, P.state, expect=expect)
+        ours = bool(last) and norm(a.get("last_user")) == norm(expect)
+        if a.get("unavailable") and not a.get("streaming") and (not a.get("reply") or not ours):
+            # quota used up / error banner and no reply to our message: report, do not keep guessing
+            return {"ok": False, "found": False, "error": "agent_unavailable:" + a["unavailable"]}
         if not a.get("reply"):
             return {"found": False}
         time.sleep(self.stable_s)

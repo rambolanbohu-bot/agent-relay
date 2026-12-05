@@ -33,13 +33,18 @@ window.I18N = {
     unc_note: "无法确认发给 {who} 的消息是否到达。请查看该聊天：", arrived: "已到达", not_arrived: "未到达",
     issue_no_reply: "{who} 没有在规定时间内给出完整回复。请查看其聊天，然后点“继续”（继续等待，不会重发），或将其移出讨论。",
     issue_not_sent: "{who} 的消息未发出：请确认其聊天标签页已打开、浏览器已连接，然后点“继续”。",
-    drop: "移出讨论", left: "{who} 已退出讨论", incomplete: "注意：{who} 未参与最后一轮。",
+    drop: "移出讨论", replace: "替换为", choose: "— 选择 —", syn_change: "改由此 Agent 写最终方案", syn_now: "撰写最终方案：",
+    issue_unavailable: "{who} 暂时无法继续（{why}）。已完成的内容已保留，不会重试或重复发送。请在该聊天处理后点“继续”，或替换、移出该 Agent。",
+    why: {quota: "检测到额度已用完", error: "聊天显示错误或已冻结"},
+    precheck_title: "开始前请确认：", pc_model: "{who}：当前模型是“{model}”，建议 {want}。Agent Relay 不会自动切换模型，请在该聊天中自行选择。",
+    pc_model_unknown: "{who}：无法读取当前模型，请在该聊天中确认（建议 {want}）。", pc_unavailable: "{who}：聊天显示 {why}。",
+    pc_tab: "{who}：找不到聊天标签页。", pc_continue: "仍要按当前设置开始吗？", left: "{who} 已退出讨论", incomplete: "注意：{who} 未参与最后一轮。",
     modes: {collaborate: "协作讨论：先独立提案，再互相补充、纠错、修订。", debate: "多方辩论：从不同角度质疑、反驳并比较替代方案。", review: "独立评审：第一轮互不可见，之后交叉审核。"},
     err: {not_connected: "请先连接浏览器。", need_question: "请输入讨论主题。", need_two_agents: "请选择至少两个不同的 Agent。",
           duplicate_names: "参与者名称不能重复。", name_taken: "已有同名 Agent。", url_taken: "这个聊天已绑定到其他 Agent。",
           wrong_host: "这个地址不属于所选平台。", need_https: "聊天地址必须以 https:// 开头。", unknown_mention: "只能 @ 本次讨论的参与者。",
           chat_tab_not_found: "找不到这个聊天的标签页。", tab_bound_to_another_agent: "这个标签页已绑定到其他 Agent。", closed: "讨论已结束。",
-          need_text: "请输入内容。"}
+          need_text: "请输入内容。", resolve_uncertain_first: "请先确认发给它的上一条消息是否到达。", bad_replace: "请选择要替换的参与者和新的 Agent。", not_participant: "不是本次讨论的参与者。"}
   },
   en: {
     tagline: "multi-agent collaboration", lang_btn: "中文", connected: "Browser connected", not_connected: "Browser not connected", disconnect: "Disconnect",
@@ -73,12 +78,17 @@ window.I18N = {
     unc_note: "Not sure whether the message to {who} arrived. Look at that chat:", arrived: "It arrived", not_arrived: "It did not arrive",
     issue_no_reply: "{who} gave no complete reply in time. Check its chat, then Resume (keeps waiting, nothing is re-sent) or remove it from the discussion.",
     issue_not_sent: "The message to {who} was not sent: make sure its chat tab is open and the browser is connected, then Resume.",
-    drop: "Remove from discussion", left: "{who} left the discussion", incomplete: "Note: {who} did not take part in the last round.",
+    drop: "Remove from discussion", replace: "Replace with", choose: "— choose —", syn_change: "Let this agent write the final solution", syn_now: "Final solution by:",
+    issue_unavailable: "{who} cannot continue for now ({why}). Completed replies are kept; nothing is retried or re-sent. Fix it in that chat and Resume, or replace or remove the agent.",
+    why: {quota: "usage limit reached", error: "the chat shows an error or is frozen"},
+    precheck_title: "Please check before starting:", pc_model: "{who}: the chat uses \"{model}\"; {want} is recommended. Agent Relay never switches models; choose it yourself in that chat.",
+    pc_model_unknown: "{who}: the model could not be read; please check it in that chat ({want} recommended).", pc_unavailable: "{who}: the chat shows {why}.",
+    pc_tab: "{who}: chat tab not found.", pc_continue: "Start anyway with the current settings?", left: "{who} left the discussion", incomplete: "Note: {who} did not take part in the last round.",
     modes: {collaborate: "Collaborative: independent proposals, then mutual additions, corrections and revisions.", debate: "Debate: challenge, rebut and compare alternatives from different angles.", review: "Independent review: round 1 is blind, then cross-review."},
     err: {not_connected: "Connect the browser first.", need_question: "Enter a question.", need_two_agents: "Choose at least two different agents.",
           duplicate_names: "Participants need different names.", name_taken: "Another agent already has this name.", url_taken: "This chat is already bound to another agent.",
           wrong_host: "This URL is not on the chosen platform.", need_https: "The chat URL must start with https://.", unknown_mention: "You can only @ participants of this discussion.",
           chat_tab_not_found: "The chat tab was not found.", tab_bound_to_another_agent: "This tab is bound to another agent.", closed: "The discussion has ended.",
-          need_text: "Enter some text."}
+          need_text: "Enter some text.", resolve_uncertain_first: "First answer whether the last message to it arrived.", bad_replace: "Choose a participant and a new agent.", not_participant: "Not a participant."}
   }
 };

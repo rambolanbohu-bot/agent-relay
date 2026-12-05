@@ -90,6 +90,22 @@ class Tests(unittest.TestCase):
         self.assertIn(json.dumps('a"; alert(1); "'), src)
 
 
+class Unavailable(unittest.TestCase):
+    """B8 quota / error banner: send refused before typing (not sent); read reports it instead of waiting"""
+
+    def test_B8(self):
+        b = browser([URL], {"ok": False, "error": "agent_unavailable:quota"})
+        b.write({"nonce": "s", "type": "send", "site": "a1", "text": "x"})
+        env = b.wait("s", 1)["envelope"]
+        self.assertEqual((env["ok"], env["delivery"], env["error"]), (False, "not_sent", "agent_unavailable:quota"))
+        self.assertNotIn("press_key", b.client.calls)
+        b = browser([URL], {"user_turns": 1, "last_user": "x", "reply": None, "streaming": False, "unavailable": "quota"})
+        b.write({"nonce": "r", "type": "read_latest", "site": "a1", "session_id": "P"})
+        self.assertEqual(b.wait("r", 1)["envelope"]["error"], "agent_unavailable:quota")
+        self.assertIn('unavailable: unavailable()', P.probe(P.load()["chatgpt"]))   # model is read-only: no click tool
+        self.assertNotIn("click", __import__("relay_app.browser", fromlist=["x"]).ALLOWED_TOOLS)
+
+
 class Transition(unittest.TestCase):
     NEW, CONV = "https://chatgpt.com/", "https://chatgpt.com/c/abc-123"
 

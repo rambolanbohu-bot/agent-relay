@@ -125,7 +125,9 @@ DEFINITELY_NOT_SENT = {
     "chat_identity_changed",
 }
 # Same, as prefixes (the reason follows the colon).
-NOT_SENT_PREFIXES = ("no_tab_for_site", "authorization_invalid:")
+NOT_SENT_PREFIXES = ("no_tab_for_site", "authorization_invalid:",
+                     # Agent Relay console: the chat shows a quota/error banner, nothing was typed
+                     "agent_unavailable:")
 
 DEFAULT_SEND_TIMEOUT = 60
 TX_LOCK_TIMEOUT = 10

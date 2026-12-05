@@ -8,6 +8,14 @@
   "bindable_tabs": 4,
   "agents_added": 3,
   "agent_a_bound_to_new_chat": true,
+  "precheck": [
+    {
+      "ChatGPT C": [
+        "model",
+        "Model: GPT Thinking"
+      ]
+    }
+  ],
   "two_agents": {
     "status": "completed",
     "rounds": 3,
@@ -36,20 +44,20 @@
     ]
   },
   "new_chat_url_followed": {
-    "agent_a_url_now": "/c/conv-v9hh34",
+    "agent_a_url_now": "/c/conv-vp0q7k",
     "events": [
       {
         "event": "chat_url_followed",
         "from": "/",
-        "to": "/c/conv-v9hh34"
+        "to": "/c/conv-vp0q7k"
       }
     ]
   },
   "directed_round": [
     [
-      "agent-a09554",
+      "agent-df5f27",
       [
-        "agent-e5d8aa"
+        "agent-02b89b"
       ],
       2,
       "reply"

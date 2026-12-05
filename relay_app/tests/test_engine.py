@@ -14,6 +14,10 @@ E11 @: an agent's @question schedules a directed round for the named agent only,
     unknown names and self-mentions are ignored; mutual @ ping-pong is capped
 E12 user @: a requirement '@Muse ...' goes to Muse only and is recorded with sender "user"
 E13 Chinese discussion: Chinese headers and final sections; English stays English
+E14 one agent's unknown delivery does not stop the others; that agent is never re-sent
+E15 quota / frozen agent: paused alone, completed replies kept, no retry; replace it and finish
+E16 the synthesizer runs out: choose another; the final uses the discussion, no re-discussion
+E17 default: 2 rounds
 """
 import re
 import json
@@ -37,8 +41,9 @@ ORIGIN = {"chatgpt": "https://chatgpt.com", "muse": "https://muse.ai", "claude":
 class FakeHost:
     """Each agent answers its latest message; replies stream once before they are final."""
 
-    def __init__(self, registry, converge_at=2, silent=(), uncertain_once=(), mentions=None):
+    def __init__(self, registry, converge_at=2, silent=(), uncertain_once=(), mentions=None, unavailable=None):
         self.registry, self.converge_at, self.mentions = registry, converge_at, mentions or {}
+        self.unavailable = unavailable or {}      # site -> predicate(last sent text): chat shows a quota banner
         self.silent, self.uncertain_once = set(silent), set(uncertain_once)
         self.pending, self.last, self.reads, self.sends = {}, {}, {}, []
         self.lock = threading.Lock()
@@ -65,6 +70,9 @@ class FakeHost:
             if cmd["site"] in self.silent or cmd["site"] not in self.last:
                 return {"envelope": {"type": "read_result", "nonce": nonce, "found": False}}
             send_nonce, text = self.last[cmd["site"]]
+            if self.unavailable.get(cmd["site"], lambda t: False)(text):
+                return {"envelope": {"type": "read_result", "nonce": nonce, "found": False,
+                                     "error": "agent_unavailable:quota", "origin": origin}}
             self.reads[send_nonce] += 1
             m = re.search(r"(?:第(\d+)轮|Round (\d+))", text)
             rnd = int(m.group(1) or m.group(2))
@@ -361,6 +369,74 @@ class EngineTests(Base):
         self.assertIn("## 推荐方案", [t for _, t in self.host.sends][-1])
         self.assertIn("## 最终综合方案", e.export_markdown(did))
         self.assertEqual(E.parse_reply("x\n同意：先试点\n状态：已收敛")["status"], "CONVERGED")
+
+
+    def test_E14_uncertain_agent_does_not_block_others(self):
+        A, B = self.ids[:2]
+        e = self.engine(converge_at=2, uncertain_once=[B])
+        did = e.create("Q", self.ids[:2], max_rounds=3)
+        e.start(did)
+        self.assertEqual(self.run_to_end(e, did), "blocked")
+        v = e.view(did)
+        self.assertEqual(v["uncertain"], [B])
+        self.assertIn("reply", v["rounds"][1][A])                   # A went on independently
+        e.start(did)                                                # resume: B still unknown, nothing re-sent
+        self.assertEqual(self.run_to_end(e, did), "blocked")
+        self.assertEqual(sum(1 for a, _ in self.host.sends if a == B), 1)
+        with self.assertRaises(ValueError):
+            e.replace(did, B, self.ids[2])                          # resolve the unknown send first
+        e.resolve_uncertain(did, B, True)
+        e.start(did)
+        self.assertEqual(self.run_to_end(e, did), "completed")
+        self.ledger_ok(e, did)
+        self.assertEqual(sorted(a for a, t in self.host.sends if rnd_of(t) == 1), sorted([A, B]))
+
+    def test_E15_quota_pause_replace(self):
+        A, B, C = self.ids
+        e = self.engine(converge_at=2, unavailable={B: lambda t: True})
+        did = e.create("Q", [A, B], max_rounds=2)
+        e.start(did)
+        self.assertEqual(self.run_to_end(e, did), "paused")
+        d = e.get(did)
+        self.assertEqual((d["issues"], d["issue_detail"][B]), ({B: "unavailable"}, "agent_unavailable:quota"))
+        self.assertIn("reply", e.view(did)["rounds"][1][A])
+        self.assertIsNone(e.view(did)["final"])                     # never "completed" without B
+        e.start(did)
+        self.assertEqual(self.run_to_end(e, did), "paused")
+        self.assertEqual(sum(1 for a, _ in self.host.sends if a == B), 1)   # no blind retry, no resend
+        e.replace(did, B, C)
+        e.start(did)
+        self.assertEqual(self.run_to_end(e, did), "completed")
+        v = self.ledger_ok(e, did)
+        self.assertEqual(sum(1 for a, _ in self.host.sends if a == B), 1)
+        self.assertEqual(v["discussion"]["dropped"][B], "replaced by ChatGPT Business")
+        self.assertTrue(any(x["from"] == C for x in v["stream"]))
+
+    def test_E16_replace_synthesizer(self):
+        A, B = self.ids[:2]
+        e = self.engine(converge_at=2, unavailable={A: lambda t: "Final synthesis" in t})
+        did = e.create("Q", [A, B], max_rounds=2, synthesizer=A)
+        e.start(did)
+        self.assertEqual(self.run_to_end(e, did), "paused")
+        self.assertEqual(e.get(did)["issues"], {A: "unavailable"})
+        rounds_before = len([1 for _, t in self.host.sends if "Final synthesis" not in t])
+        e.start(did)                                                # still out of quota: not re-sent
+        self.assertEqual(self.run_to_end(e, did), "paused")
+        self.assertEqual(sum(1 for a, t in self.host.sends if a == A and "Final synthesis" in t), 1)
+        e.set_synthesizer(did, B)
+        e.start(did)
+        self.assertEqual(self.run_to_end(e, did), "completed")
+        v = self.ledger_ok(e, did)
+        self.assertEqual([x["from"] for x in v["stream"] if x["type"] == "final"], [B])
+        self.assertEqual(len([1 for _, t in self.host.sends if "Final synthesis" not in t]), rounds_before)  # no re-discussion
+        self.assertIn("ChatGPT Plus (总指挥) · round 2", [t for a, t in self.host.sends if a == B][-1])
+
+    def test_E17_default_two_rounds(self):
+        e = self.engine(converge_at=99)
+        did = e.create("Q", self.ids[:2])
+        e.start(did)
+        self.assertEqual(self.run_to_end(e, did), "completed")
+        self.assertEqual((e.get(did)["max_rounds"], e.view(did)["round"]), (2, 2))
 
 
 if __name__ == "__main__":
