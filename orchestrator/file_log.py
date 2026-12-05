@@ -349,7 +349,14 @@ def sender_for_origin(origin):
 SENT_MESSAGE_SENDER = "muse"   # run.py records every sent message as the Muse session's
 
 
+MULTI_SENT_SENDER = "relay"   # multi-agent projects (relay_app): the relay sends, each agent replies
+
+
 def _expected_sender(key, item):
+    if item.get("_multi"):
+        # relay_app projects (engine "multi"): a reply's sender is the agent it came from
+        # (the send's site is the agent id); every sent message is the relay's
+        return item.get("site") if key[0] == "consumption" else MULTI_SENT_SENDER
     return sender_for_origin(item.get("_origin")) if key[0] == "consumption" else SENT_MESSAGE_SENDER
 
 
@@ -391,6 +398,8 @@ def project_view(records, project_id):
     open_items, closed = {}, set()
     effective, rejected = [], []
     turn = 0
+    multi = any(r.get("kind") == "project" and r.get("project_id") == project_id and r.get("engine") == "multi"
+                for r in records)
     # Recovery order is the authoritative event order: the ledger sequence of the
     # event that opened each item (final consumption; send_success /
     # send_reconciled), never the operator's order or the send_intent's. It is
@@ -416,7 +425,7 @@ def project_view(records, project_id):
                 "kind": "unrecorded_final_consumption" if ok else "consumption_integrity_failed",
                 "site": site_of.get(x), "read_nonce": rec.get("nonce"), "reply_to_nonce": x,
                 "ledger_seq": rec.get("seq"), "event_seq": rec.get("seq"), "_origin": rec.get("origin"),
-                "_hash": _content_hash(rec["content"]) if ok else None}
+                "_hash": _content_hash(rec["content"]) if ok else None, "_multi": multi}
         elif kind == "send_success" or (kind == "send_reconciled" and rec.get("status") == "sent"):
             intent = intents_by_mid.get(rec.get("message_id"))
             if intent is not None and ("send", intent.get("nonce")) not in closed:
@@ -427,7 +436,7 @@ def project_view(records, project_id):
                     else "unverifiable_confirmed_send", "site": intent.get("site"),
                     "message_id": intent.get("message_id"), "send_nonce": intent.get("nonce"),
                     "ledger_seq": intent.get("seq"), "event_seq": rec.get("seq"),
-                    "_hash": intent.get("content_sha256")})
+                    "_hash": intent.get("content_sha256"), "_multi": multi})
         elif kind == "message" and rec.get("project_id") == project_id:
             key, conflict = None, False
             if rec.get("status") == "received" and rec.get("read_nonce"):

@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Relay</title>
+<link rel="stylesheet" href="/vendor/pico.min.css">
+<style>
+  body > main { max-width: 1200px; }
+  .grid-2 { display: grid; grid-template-columns: 360px 1fr; gap: 1.5rem; }
+  @media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } }
+  .pill { display: inline-block; padding: .1rem .55rem; border-radius: 1rem; font-size: .8rem; background: #eef; }
+  .ok { background: #d8f5d8; } .bad { background: #fde0e0; } .warn { background: #fff1c9; }
+  .agent { border: 1px solid #ddd; border-radius: .5rem; padding: .5rem .75rem; margin-bottom: .5rem; }
+  .agent small { display: block; color: #666; overflow-wrap: anywhere; }
+  .reply { border-left: 3px solid #99c; padding-left: .75rem; margin: .5rem 0 1rem; }
+  .reply .md { max-height: 22rem; overflow: auto; }
+  .row { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }
+  .row > * { margin-bottom: 0; }
+  #final .md { border: 2px solid #6a6; border-radius: .5rem; padding: 1rem; }
+  details > summary { cursor: pointer; }
+  .events { font-size: .8rem; color: #555; max-height: 10rem; overflow: auto; }
+  button.small { padding: .25rem .6rem; font-size: .85rem; width: auto; }
+</style>
+</head>
+<body>
+<main class="container">
+  <nav><ul><li><strong>Agent Relay</strong> <small>multi-agent collaboration</small></li></ul>
+       <ul><li id="conn"></li></ul></nav>
+
+  <article id="connect-box" hidden>
+    <h4>Connect your Chrome</h4>
+    <ol>
+      <li>Use Chrome 144 or newer. Open <code>chrome://inspect/#remote-debugging</code> and turn on remote debugging.</li>
+      <li>Click <b>Connect</b> below, then click <b>Allow</b> in the dialog Chrome shows.</li>
+    </ol>
+    <p class="warn" style="padding:.5rem"><b>Access notice:</b> while connected, the Chrome DevTools connection could
+      control every tab of this Chrome profile. Agent Relay itself only touches the chat tabs you bind below, and only
+      reads their messages and writes into their message box. Click <b>Disconnect</b> when you are done, and turn remote
+      debugging off again in <code>chrome://inspect</code> if you like.</p>
+    <div class="row">
+      <button id="btn-connect">Connect</button>
+      <input id="connect-url" placeholder="optional: http://127.0.0.1:9222 (test browser)" style="max-width:22rem">
+    </div>
+    <p id="connect-err" class="bad" hidden></p>
+  </article>
+
+  <div class="grid-2">
+    <section>
+      <h4>Agents</h4>
+      <div id="agents"></div>
+      <details id="add-agent">
+        <summary>Add / bind an agent</summary>
+        <label>Open AI chat tab <select id="tab"><option value="">— pick an open chat tab —</option></select></label>
+        <button class="small secondary" id="btn-tabs">Refresh tabs</button>
+        <label>or paste the chat URL <input id="a-url" placeholder="https://chatgpt.com/c/…"></label>
+        <label>Platform <select id="a-platform"></select></label>
+        <label>Name <input id="a-name" placeholder="e.g. ChatGPT Plus"></label>
+        <label>Role (optional) <input id="a-role" placeholder="e.g. architect, critic, cost reviewer"></label>
+        <button id="btn-add">Save agent</button>
+        <small>Use a new, non-sensitive chat for each agent. Agent Relay works only in that exact chat.</small>
+      </details>
+      <h4 style="margin-top:1.5rem">History</h4>
+      <div id="history"></div>
+    </section>
+
+    <section>
+      <article id="new">
+        <h4>New discussion</h4>
+        <label>Question <textarea id="q" rows="4" placeholder="What should the agents work on?"></textarea></label>
+        <label>Goal (optional) <input id="goal" placeholder="e.g. an executable plan within 2 weeks"></label>
+        <div class="grid">
+          <label>Mode <select id="mode"></select></label>
+          <label>Max rounds <input id="rounds" type="number" min="1" max="10" value="3"></label>
+          <label>Max minutes <input id="minutes" type="number" min="1" max="240" value="30"></label>
+        </div>
+        <fieldset id="pick"><legend>Participants (2 or more)</legend></fieldset>
+        <label>Writes the final solution <select id="syn"></select></label>
+        <button id="btn-start">Start discussion</button>
+        <p id="start-err" class="bad" hidden></p>
+      </article>
+
+      <article id="disc" hidden>
+        <header class="row">
+          <strong id="d-title" style="flex:1"></strong>
+          <span id="d-status" class="pill"></span>
+        </header>
+        <div class="row" id="controls">
+          <button class="small" data-act="pause">Pause</button>
+          <button class="small" data-act="resume">Resume</button>
+          <button class="small secondary" data-act="finish">End &amp; synthesize</button>
+          <button class="small contrast" data-act="stop">Stop</button>
+          <a class="small" id="export" href="#" download>Export Markdown</a>
+          <button class="small outline" id="btn-new">New discussion</button>
+        </div>
+        <div id="alerts"></div>
+        <div class="row" style="margin-top:.75rem">
+          <input id="req" placeholder="Add a requirement for the next round…" style="flex:1">
+          <button class="small" id="btn-req">Add</button>
+        </div>
+        <div id="final"></div>
+        <div class="grid" id="notes"></div>
+        <div id="rounds"></div>
+        <details><summary>Events</summary><div class="events" id="events"></div></details>
+      </article>
+    </section>
+  </div>
+</main>
+<script>window.RELAY_TOKEN = "__RELAY_TOKEN__";</script>
+<script src="/vendor/marked.min.js"></script>
+<script src="/vendor/purify.min.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

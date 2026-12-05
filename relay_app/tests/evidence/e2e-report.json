@@ -1,0 +1,67 @@
+{
+  "environment": "real Chrome (headless test profile) + official chrome-devtools-mcp 1.15.0; SYNTHETIC local chat pages, not real AI sites",
+  "post_without_token": 403,
+  "start_before_connect": "connect Chrome first",
+  "connect": {
+    "ok": true
+  },
+  "bindable_tabs": 4,
+  "agents_added": 3,
+  "two_agents": {
+    "status": "completed",
+    "rounds": 2,
+    "final_has_sections": true,
+    "agreed": [
+      "start with a pilot"
+    ],
+    "disagree": [
+      "timeline"
+    ],
+    "dropped": {},
+    "blockers": [],
+    "duplicate_sends": [],
+    "replies": 4,
+    "events": [
+      "running",
+      "round 1",
+      "round 2",
+      "rounds finished (converged)",
+      "final solution ready"
+    ]
+  },
+  "three_agents_pause": "paused",
+  "three_agents_debate": {
+    "status": "completed",
+    "rounds": 2,
+    "final_has_sections": true,
+    "agreed": [
+      "start with a pilot"
+    ],
+    "disagree": [
+      "timeline"
+    ],
+    "dropped": {},
+    "blockers": [],
+    "duplicate_sends": [],
+    "replies": 6,
+    "events": [
+      "paused",
+      "running",
+      "round 1",
+      "round 2",
+      "rounds finished (converged)",
+      "final solution ready"
+    ]
+  },
+  "requirement_delivered": true,
+  "privacy_markers_in_ledger": [],
+  "mcp_tools_used": [
+    "evaluate_script",
+    "list_pages",
+    "press_key"
+  ],
+  "disconnect": {
+    "ok": true
+  },
+  "connected_after_disconnect": false
+}
