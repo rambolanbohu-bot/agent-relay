@@ -94,7 +94,7 @@ The security row is the main cost of the simplification. The previous acceptance
 
 ### 6.1 Run in this sandbox (`evidence/`)
 
-Environment: Chrome for Testing 151.0.7922.10, headless, test profile; the official `chrome-devtools-mcp` 1.15.0 over `--browserUrl` (loopback). The synthetic chats are served as `chatgpt.com.localtest` and `muse.ai.localtest`, so the unchanged Adapter derives the right sender; the Adapter's site-origin table is overridden for these test origins only (`--synthetic-origins`). Files: `evidence/poc-report.json`, `evidence/relay-3-rounds.json`, `evidence/run.log`.
+Environment: Chrome for Testing 151.0.7922.10, headless, test profile; the official `chrome-devtools-mcp` 1.15.0 over `--browserUrl` (loopback). The synthetic chats are served as `chatgpt.com.localtest` and `muse.ai.localtest`, so the unchanged Adapter derives the right sender; the Adapter's site-origin table is overridden for these test origins only (`--synthetic-origins`). Files: `evidence/poc-report.json`, `evidence/relay-3-rounds.json`.
 
 - **Three-round relay:** `rounds_completed: 3`, `status: completed`.
   - 14 effective messages, turns 1–14 consecutive; `file_log verify` ok; no recovery blockers.
