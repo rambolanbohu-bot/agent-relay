@@ -1,0 +1,3 @@
+run_py_entry_gate_only_removed -> failing: ['G05', 'G06', 'G08', 'G11', 'G14']
+adapter_early_checks_only_removed -> failing: none
+run_py_entry_gate_and_adapter_early_removed -> failing: ['G02', 'G03', 'G05', 'G06', 'G07', 'G08', 'G11', 'G14', 'S01']

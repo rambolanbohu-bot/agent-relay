@@ -26,6 +26,9 @@ process exits (os._exit) right after the durable record.
     G13 the normal three-round native-host advance has no spurious pause
     G14 ledger corruption or a failed recovery write never clears the gate
     S01 confirmed send, crash before its "sent" message: blocked, not lost
+    E01 Adapter.send / read_latest called directly (adapter.py CLI) on a blocked
+        collaboration project: refused before any command (also the Muse preflight)
+    E02 standalone adapter use (no project record) is not gated
     L01 lock order project -> transaction -> ledger; no lock taken twice
 
 Every blocked send asserts: no new send_intent, no command dispatched to the
@@ -467,6 +470,33 @@ class RecoveryGateTests(_Gate):
         self.assert_clean()
 
 
+class AdapterEntryTests(_Gate):
+    def test_E01_direct_adapter_calls_on_a_blocked_project(self):
+        self.send(T1, "chatgpt")
+        self.send(T2, "muse")
+        self.crash_consume()
+        before = self.snapshot()
+        ad = self.r.adapter
+        for site in ("chatgpt", "muse"):
+            res = ad.send(site, "RC15-G-DIRECT", PID)
+            self.assertEqual((res.get("ok"), res.get("error"), res.get("delivery")),
+                             (False, "manual_recovery_required", "not_sent"), res)
+            res = ad.read_latest(site, PID)
+            self.assertEqual((res.get("ok"), res.get("error")), (False, "manual_recovery_required"), res)
+            self.assertNotIn("content", res)
+        self.assertEqual(self.host().commands, [])            # nothing dispatched, no Muse preflight either
+        self.assertEqual(self.snapshot(), before)
+
+    def test_E02_standalone_adapter_use_is_not_gated(self):
+        self.send(T1, "chatgpt")
+        self.crash_consume()                                   # PID is blocked
+        ad = self.r.adapter
+        self.assertTrue(ad.send("chatgpt", T3, "P-STANDALONE").get("ok"))   # no project record: diagnostics
+        res = ad.read_latest("chatgpt", "P-STANDALONE")
+        self.assertEqual((res.get("found"), res.get("content")), (True, "SYNTH-REPLY-3"), res)
+        self.assertTrue(ad.send("chatgpt", T3, "").get("ok"))
+
+
 class NormalRoundsTests(adv._Base):
     def test_G13_normal_three_rounds_no_spurious_pause(self):
         adv.AdvanceNativeTests.test_A01_three_rounds_through_advance(self)
@@ -560,6 +590,7 @@ C7_DETECTING = {
     "RecoveryGateTests.test_G10b_in_progress_reader_causes_no_spurious_pause": "manual_recovery_required",
     "RecoveryGateTests.test_G11_incorrect_recovery_records_do_not_clear": "resumed",
     "RecoveryGateTests.test_S01_confirmed_send_crash_before_message": "next_round_needed",
+    "AdapterEntryTests.test_E01_direct_adapter_calls_on_a_blocked_project": "message_sent",
 }
 
 
@@ -600,6 +631,12 @@ MUTATIONS = {
         ("transport/adapter.py", "            blockers = self._recovery_blockers(project_id)  # gate: read (atomic)\n",
          "            blockers = []  # gate: read (atomic)\n"),
         "RecoveryGateTests.test_G03_read_other_site_after_crash", "next_round_needed"],
+    "adapter_early_checks_removed": [
+        ("transport/adapter.py", "            blockers = self._recovery_blockers(project_id)  # gate: send (early)\n",
+         "            blockers = []  # gate: send (early)\n"),
+        ("transport/adapter.py", "            blockers = self._recovery_blockers(project_id)  # gate: read (early)\n",
+         "            blockers = []  # gate: read (early)\n"),
+        "AdapterEntryTests.test_E01_direct_adapter_calls_on_a_blocked_project", "health"],
     "resume_guard_removed": [
         ("orchestrator/run.py", "        blockers = self._recovery_blockers(project_id)  # gate: resume\n",
          "        blockers = []  # gate: resume\n"),

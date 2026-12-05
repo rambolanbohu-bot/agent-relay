@@ -10,7 +10,8 @@ for n, (ok, out) in g.run_named(tmp, list(g.C7_DETECTING)).items():
     print("%-75s %s marker=%s | %s" % (n.split(".")[1], "PASSED" if ok else "FAILED", g.C7_DETECTING[n] in out, last_assert(out)))
 for n in ("RecoveryGateTests.test_G09_unrelated_project_keeps_working", "RecoveryGateTests.test_G12_correct_recovery_continues_exactly_once",
           "RecoveryGateTests.test_G14_corruption_or_failed_write_never_clears", "NormalRoundsTests.test_G13_normal_three_rounds_no_spurious_pause",
-          "LockOrderTests.test_L01_lock_order_and_no_nested_acquisition"):
+          "LockOrderTests.test_L01_lock_order_and_no_nested_acquisition",
+          "AdapterEntryTests.test_E02_standalone_adapter_use_is_not_gated"):
     (ok, out), = g.run_named(tmp, [n]).values()
     print("%-75s %s (not in the detecting set) | %s" % (n.split(".")[1], "PASSED" if ok else "FAILED", "" if ok else last_assert(out)))
 print("== Mutations")
