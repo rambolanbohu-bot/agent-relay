@@ -1,0 +1,326 @@
+{
+  "mcp": "chrome-devtools-mcp 1.15.0 (official, pinned)",
+  "browser": "real Chrome, test profile",
+  "sites": "synthetic local chats (no real account)",
+  "relay_3_rounds": {
+    "rounds_completed": 3,
+    "status": "completed",
+    "verify_ok": true,
+    "effective_messages": 14,
+    "turns": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14
+    ],
+    "blockers": [],
+    "mcp_calls": {
+      "evaluate_script": 43,
+      "list_pages": 43,
+      "type_text": 7
+    },
+    "steps": [
+      {
+        "step": "send:chatgpt",
+        "code": 0,
+        "status": "sent",
+        "turn": 1,
+        "seconds": 1.23,
+        "content_chars": 0
+      },
+      {
+        "step": "read:chatgpt",
+        "code": 0,
+        "status": "waiting_for_reply",
+        "turn": null,
+        "seconds": 0.31,
+        "content_chars": 0
+      },
+      {
+        "step": "read:chatgpt",
+        "code": 0,
+        "status": "next_round_needed",
+        "turn": 2,
+        "seconds": 1.94,
+        "content_chars": 33
+      },
+      {
+        "step": "send:muse",
+        "code": 0,
+        "status": "sent",
+        "turn": 3,
+        "seconds": 0.92,
+        "content_chars": 0
+      },
+      {
+        "step": "read:muse",
+        "code": 0,
+        "status": "waiting_for_reply",
+        "turn": null,
+        "seconds": 0.22,
+        "content_chars": 0
+      },
+      {
+        "step": "read:muse",
+        "code": 0,
+        "status": "next_round_needed",
+        "turn": 4,
+        "seconds": 1.95,
+        "content_chars": 63
+      },
+      {
+        "step": "send:chatgpt",
+        "code": 0,
+        "status": "sent",
+        "turn": 5,
+        "seconds": 0.72,
+        "content_chars": 0
+      },
+      {
+        "step": "read:chatgpt",
+        "code": 0,
+        "status": "waiting_for_reply",
+        "turn": null,
+        "seconds": 1.99,
+        "content_chars": 0
+      },
+      {
+        "step": "read:chatgpt",
+        "code": 0,
+        "status": "next_round_needed",
+        "turn": 6,
+        "seconds": 1.94,
+        "content_chars": 86
+      },
+      {
+        "step": "send:muse",
+        "code": 0,
+        "status": "sent",
+        "turn": 7,
+        "seconds": 0.95,
+        "content_chars": 0
+      },
+      {
+        "step": "read:muse",
+        "code": 0,
+        "status": "waiting_for_reply",
+        "turn": null,
+        "seconds": 2.03,
+        "content_chars": 0
+      },
+      {
+        "step": "read:muse",
+        "code": 0,
+        "status": "next_round_needed",
+        "turn": 8,
+        "seconds": 1.94,
+        "content_chars": 90
+      },
+      {
+        "step": "send:chatgpt",
+        "code": 0,
+        "status": "sent",
+        "turn": 9,
+        "seconds": 0.74,
+        "content_chars": 0
+      },
+      {
+        "step": "read:chatgpt",
+        "code": 0,
+        "status": "waiting_for_reply",
+        "turn": null,
+        "seconds": 1.97,
+        "content_chars": 0
+      },
+      {
+        "step": "read:chatgpt",
+        "code": 0,
+        "status": "next_round_needed",
+        "turn": 10,
+        "seconds": 1.94,
+        "content_chars": 86
+      },
+      {
+        "step": "send:muse",
+        "code": 0,
+        "status": "sent",
+        "turn": 11,
+        "seconds": 0.95,
+        "content_chars": 0
+      },
+      {
+        "step": "read:muse",
+        "code": 0,
+        "status": "waiting_for_reply",
+        "turn": null,
+        "seconds": 2.03,
+        "content_chars": 0
+      },
+      {
+        "step": "read:muse",
+        "code": 0,
+        "status": "next_round_needed",
+        "turn": 12,
+        "seconds": 1.94,
+        "content_chars": 90
+      },
+      {
+        "step": "send:chatgpt",
+        "code": 0,
+        "status": "sent",
+        "turn": 13,
+        "seconds": 0.74,
+        "content_chars": 0
+      },
+      {
+        "step": "read:chatgpt",
+        "code": 0,
+        "status": "waiting_for_reply",
+        "turn": null,
+        "seconds": 1.98,
+        "content_chars": 0
+      },
+      {
+        "step": "read:chatgpt",
+        "code": 0,
+        "status": "next_round_needed",
+        "turn": 14,
+        "seconds": 1.94,
+        "content_chars": 86
+      }
+    ],
+    "exit": 0
+  },
+  "relay_transcript": [
+    [
+      1,
+      "sent",
+      "muse",
+      "RC15-OSS-POC: give Muse one short, harmless test task."
+    ],
+    [
+      2,
+      "received",
+      "chatgpt",
+      "TASK 1: list three prime numbers."
+    ],
+    [
+      3,
+      "sent",
+      "muse",
+      "TASK 1: list three prime numbers."
+    ],
+    [
+      4,
+      "received",
+      "muse",
+      "RESULT from Muse for [TASK 1: list three prime numbers.]: done."
+    ],
+    [
+      5,
+      "sent",
+      "muse",
+      "RESULT from Muse for [TASK 1: list three prime numbers.]: done."
+    ],
+    [
+      6,
+      "received",
+      "chatgpt",
+      "TASK 2: next step after [RESULT from Muse for [TASK 1: list three prime numbers.]: do]"
+    ],
+    [
+      7,
+      "sent",
+      "muse",
+      "TASK 2: next step after [RESULT from Muse for [TASK 1: list three prime numbers.]: do]"
+    ],
+    [
+      8,
+      "received",
+      "muse",
+      "RESULT from Muse for [TASK 2: next step after [RESULT from Muse for [TASK 1: list ]: done."
+    ],
+    [
+      9,
+      "sent",
+      "muse",
+      "RESULT from Muse for [TASK 2: next step after [RESULT from Muse for [TASK 1: list ]: done."
+    ],
+    [
+      10,
+      "received",
+      "chatgpt",
+      "TASK 3: next step after [RESULT from Muse for [TASK 2: next step after [RESULT from M]"
+    ],
+    [
+      11,
+      "sent",
+      "muse",
+      "TASK 3: next step after [RESULT from Muse for [TASK 2: next step after [RESULT from M]"
+    ],
+    [
+      12,
+      "received",
+      "muse",
+      "RESULT from Muse for [TASK 3: next step after [RESULT from Muse for [TASK 2: next ]: done."
+    ],
+    [
+      13,
+      "sent",
+      "muse",
+      "RESULT from Muse for [TASK 3: next step after [RESULT from Muse for [TASK 2: next ]: done."
+    ],
+    [
+      14,
+      "received",
+      "chatgpt",
+      "TASK 4: next step after [RESULT from Muse for [TASK 3: next step after [RESULT from M]"
+    ]
+  ],
+  "privacy": {
+    "PRIVATE-OTHER-CHAT-CONTENT-DO-NOT-READ": false,
+    "PRIVATE-SIDEBAR-TITLE-DO-NOT-READ": false,
+    "PRIVATE-TAB-TITLE": false
+  },
+  "scenarios": {
+    "reload_mid_reply": {
+      "code": 0,
+      "status": "waiting_for_reply",
+      "content_returned": false
+    },
+    "mcp_reconnect": {
+      "resumed_or_active": true,
+      "reply_after_reconnect": true,
+      "turn": 3
+    },
+    "chat_switch": {
+      "refused": true,
+      "reason": "send to muse stopped: send_failed",
+      "send_intents_added": 0
+    },
+    "recovery_gate": {
+      "after_unrecorded_consumption": [
+        "manual_recovery_required",
+        "manual_recovery_required"
+      ],
+      "recover": "recovered",
+      "resume": "resumed"
+    },
+    "verify_ok": true,
+    "mcp_tools_used": [
+      "evaluate_script",
+      "list_pages",
+      "type_text"
+    ]
+  }
+}
