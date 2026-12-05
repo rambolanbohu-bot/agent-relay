@@ -1,0 +1,1338 @@
+diff --git a/docs/AUTHORIZATION-MODEL.md b/docs/AUTHORIZATION-MODEL.md
+index 928ad80..8fa4c0c 100644
+--- a/docs/AUTHORIZATION-MODEL.md
++++ b/docs/AUTHORIZATION-MODEL.md
+@@ -1,4 +1,4 @@
+-# 用户授权与聊天隐私模型(RC15 Candidate 7,扩展 1.0.7)
++# 用户授权与聊天隐私模型(RC15 Candidate 8,扩展 1.0.8)
+ 
+ 本文说明 Agent Relay 何时可以读取或操作一个聊天页面。适用于 `transport/extension/background.js`、`content.js`、`popup.html/js`、`transport/native_host.py`、`transport/adapter.py`。
+ 
+@@ -176,3 +176,13 @@ Candidate 4 的问题:转发记录从 `inbox.jsonl` 重建,Host 重启后历史
+ **最终回复只消费一次,并发时也一样。** Candidate 6 在读取账本判断"是否已消费"时没有加锁,之后才另行写入消费记录,并发的多个 `read_latest` 会同时拿到同一条最终回复(审计复现;本仓库测试中 4 个进程 4 个都拿到)。Candidate 7 用账本的事务锁(`discussion.jsonl.tx.lock`,跨进程,与账本自身的写锁分开)把"检查 → 写入消费记录"变成一步;`send()` 写入新的 `send_intent` 时也持有同一把锁,所以回复不会在它所属的发送已经不是最新事务之后才被消费。消费记录在返回正文**之前**持久写入;写入失败(`consumption_record_failed`)或拿不到锁(`transaction_lock_timeout`)都不返回正文;发送拿不到锁时什么都不记录、不派发(`not_sent`)。在消费之后、下一次发送之前崩溃:重启后读取返回 `reply_already_consumed`,不推进、不重发(这条回复只能由操作员按协调器提示手工记录)。`file_log.py verify` 报告同一项目同一发送的重复最终消费(`duplicate_final_consumption`)。流式读取不算消费;项目、站点相互隔离;ChatGPT ↔ Muse 交替不受影响。
+ 
+ **协调器(`orchestrator/run.py advance`)。** 消息记录里的事务编号写作 `send_nonce`(发送)和 `read_nonce`(读取),账本 nonce 唯一的规则不变(Candidate 6 及更早版本在 Native Host 模式下 `advance` 会因重复 nonce 抛出异常)。流式(未完成)回复不推进协作,只返回 `waiting_for_reply`(`reply_streaming`)。"已记录"按事务判断(收到的消息记录 `reply_to_nonce`,即它回答的那次发送),不按内容哈希:两次不同的发送得到相同文字的回复是两轮。最终回复已被持久消费但没有对应的收到消息(两步之间崩溃)时,`advance` 把项目设为 PAUSED、输出 `manual_recovery_required`(含发送 nonce、读取 nonce、账本序号)并以 1 退出,不重放回复、不重发;操作员核对后用 `file_log.py append` 记录这条回复,再 `resume`。
++
++## 10. Candidate 8 补充:项目级恢复门(Candidate 7 独立复核)
++
++**一个协作项目(用 `run.py create` 创建的项目)只要有未恢复的记录,就不能前进。** 未恢复的记录有两类:最终回复已被持久消费(`adapter_op` 的 `final:<发送 nonce>`)但没有对应的收到消息;发送已确认(`send_success` 或 `send_reconciled` 为 sent)但没有对应的发出消息。检查覆盖项目的**全部**消费与发送,两个站点都算,不只看最近一次事务;状态来自账本,进程重启后仍然有效。Candidate 7 只检查所选站点的最近一次事务,而且 `--reply-file` 发送、读取另一站点和 `resume` 都绕过了它(已在 Candidate 7 原包上动态复现)。
++
++**只有一个检查函数**(`file_log.recovery_blockers`),在这些位置调用:`run.py advance` 开始时(发送、读取、对账、状态变更之前)、`run.py resume`(对账之后)、`Adapter.send` 与 `Adapter.read_latest`(派发任何命令之前一次,再在账本事务锁内、写 `send_intent` 或消费记录之前一次)。被拒绝时:不写 `send_intent`、不派发命令(包括 Muse 的预检)、不增加轮次、不消费回复;`run.py` 把项目设为 PAUSED,输出 `manual_recovery_required` 和不含正文的引用(nonce、message_id、账本序号)。原始消费记录不修改;不重放回复,不自动重发。没有项目记录的适配器调用(独立诊断,例如 W15 的 `P-W15`)不受影响;其他项目不受影响。
++
++**恢复由操作员显式完成。** 用 `file_log.py append` 为每一项追加且只追加一条消息:收到消息须与消费记录的 `project_id`、`read_nonce`、`reply_to_nonce`、`origin` 一致,内容哈希(重新计算)等于被消费的内容;发出消息须带该发送的 `message_id` 或 `send_nonce`,内容哈希等于该发送的哈希。项目、事务、内容或来源不对,字段缺失,或同一项有两条匹配记录,都不能解除。然后 `resume`。
++
++**锁的顺序:** 项目锁(`discussion.jsonl.project-<哈希>.lock`,`run.py` 在一次 advance 或 resume 的全过程持有)→ 账本事务锁(`discussion.jsonl.tx.lock`,适配器)→ 账本写锁(`file_log`)。从不在持有内层锁时取外层锁,同一把锁不嵌套获取。项目锁让同一项目的两个协调器依次执行,所以正在记录回复的读取者不会让另一个协调器误判为崩溃而暂停项目;另一个协调器最多等 10 秒,拿不到就返回 `project_busy`,什么都不做。
+diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
+index f74ad58..b5ceb38 100644
+--- a/docs/KNOWN-LIMITATIONS.md
++++ b/docs/KNOWN-LIMITATIONS.md
+@@ -123,3 +123,13 @@ Hotfix7 修了：命令与参数分开存（`PY=py` + `PYARGS=-3`，兜底 `PY=p
+ - `run.py advance` does not advance on a streaming (incomplete) reply; it polls until the final reply. Two sends whose replies have identical text are two rounds.
+ - Two orchestrator processes advancing the same project at the same moment can make one of them stop with `manual_recovery_required` while the other is still recording the reply (safe direction; `resume` continues). This follows from the code and is not covered by a test.
+ - Reads and new sends of one installation serialise on one ledger lock; a reader or sender that cannot get it within 10 s returns an error without content and without sending.
++
++## RC15 Candidate 8: project-wide recovery gate (extension 1.0.8)
++
++- A collaboration project (created with `run.py create`) with any unresolved record cannot advance, send, read or resume on either site: a final reply consumed but never recorded as a received message, or a confirmed send without its "sent" message. `run.py` pauses the project and prints `manual_recovery_required` with nonces, message ids and ledger sequence numbers (no content). This replaces the Candidate 7 behaviour, where only the selected site's latest transaction was checked and `--reply-file` sends and `resume` were not checked.
++- Recovery is manual: append exactly one matching message per item with `file_log.py append` (received: same `project_id`, `read_nonce`, `reply_to_nonce`, `origin` and the exact consumed content; sent: the send's `message_id` or `send_nonce` and the exact sent text), then `resume`. A wrong record stays in the append-only ledger and does not clear the gate; append a correct one with a new `message_id`.
++- `record-send --outcome sent` without `--content-file` in a collaboration project leaves a confirmed send without its message, so the project blocks until the message is recorded. An UNCERTAIN send later reconciled as delivered also needs its message recorded.
++- Ledgers written by Candidate 6 or earlier in native-host mode can contain consumptions that were never recorded (those candidates raised `duplicate nonce` before the message was written); such projects report `manual_recovery_required` after the upgrade (follows from the code; not tested).
++- Only one `advance` or `resume` of a project runs at a time; a second one waits up to 10 s, then returns `project_busy` without doing anything.
++- Using `adapter.py read_latest` directly on a collaboration project consumes the reply without recording it, so the project blocks until the operator records it. Standalone adapter use (no project record) is not gated.
++- The turn number of a recovery record is chosen by the operator and is not validated.
+diff --git a/docs/START-HERE-English.md b/docs/START-HERE-English.md
+index dd7107e..e7b60ca 100644
+--- a/docs/START-HERE-English.md
++++ b/docs/START-HERE-English.md
+@@ -1,6 +1,6 @@
+ # Agent Relay RC14 v6 — Windows Quick Start
+ 
+-> **From RC15 Candidate 4 (extension 1.0.4; Candidate 5 is 1.0.5, Candidate 6 is 1.0.6, Candidate 7 is 1.0.7):** authorize the ChatGPT chat and the Muse chat that take part in the extension popup first; without that every read and send is refused (`not_authorized`). Full steps: [USER-GUIDE-en.md](USER-GUIDE-en.md); design: [AUTHORIZATION-MODEL.md](AUTHORIZATION-MODEL.md). The rest of this page describes RC14 v6.
++> **From RC15 Candidate 4 (extension 1.0.4; Candidate 5 is 1.0.5, Candidate 6 is 1.0.6, Candidate 7 is 1.0.7, Candidate 8 is 1.0.8):** authorize the ChatGPT chat and the Muse chat that take part in the extension popup first; without that every read and send is refused (`not_authorized`). Full steps: [USER-GUIDE-en.md](USER-GUIDE-en.md); design: [AUTHORIZATION-MODEL.md](AUTHORIZATION-MODEL.md). The rest of this page describes RC14 v6.
+ 
+ 
+ **Public pre-release.** This tool is a Chrome extension + Windows Native Messaging Host + Python coordinator for exchanging and validating real messages between Muse and ChatGPT.
+diff --git "a/docs/START-HERE-\344\270\255\346\226\207.md" "b/docs/START-HERE-\344\270\255\346\226\207.md"
+index e453c99..344093b 100644
+--- "a/docs/START-HERE-\344\270\255\346\226\207.md"
++++ "b/docs/START-HERE-\344\270\255\346\226\207.md"
+@@ -1,6 +1,6 @@
+ # Agent Relay RC14 v6 — Windows 中文使用说明
+ 
+-> **RC15 Candidate 4 起(扩展 1.0.4;Candidate 5 为 1.0.5,Candidate 6 为 1.0.6,Candidate 7 为 1.0.7):** 使用前必须在扩展弹窗里授权参加协作的 ChatGPT 聊天和 Muse 聊天;未授权时所有读取和发送都会被拒绝(`not_authorized`)。完整步骤见 [USER-GUIDE-zh.md](USER-GUIDE-zh.md),设计见 [AUTHORIZATION-MODEL.md](AUTHORIZATION-MODEL.md)。下文其余内容是 RC14 v6 的说明。
++> **RC15 Candidate 4 起(扩展 1.0.4;Candidate 5 为 1.0.5,Candidate 6 为 1.0.6,Candidate 7 为 1.0.7,Candidate 8 为 1.0.8):** 使用前必须在扩展弹窗里授权参加协作的 ChatGPT 聊天和 Muse 聊天;未授权时所有读取和发送都会被拒绝(`not_authorized`)。完整步骤见 [USER-GUIDE-zh.md](USER-GUIDE-zh.md),设计见 [AUTHORIZATION-MODEL.md](AUTHORIZATION-MODEL.md)。下文其余内容是 RC14 v6 的说明。
+ 
+ 
+ > **版本定位：公开测试版（Pre-release）**。本指南介绍真实支持的操作，不将自然语言指令描述成自动触发器。
+diff --git a/docs/USER-GUIDE-en.md b/docs/USER-GUIDE-en.md
+index 574ae16..d0a4948 100644
+--- a/docs/USER-GUIDE-en.md
++++ b/docs/USER-GUIDE-en.md
+@@ -1,4 +1,4 @@
+-# Agent Relay user guide (RC15 Candidate 7)
++# Agent Relay user guide (RC15 Candidate 8)
+ 
+ Agent Relay passes messages between Muse and ChatGPT in **your own Chrome**. You use your browser and log in as usual; Agent Relay only reads from or sends to the two chats you explicitly authorize.
+ 
+@@ -13,7 +13,7 @@ You do **not** need a separate "clean Chrome", MCP, tab ids, ports, the Native H
+    ```
+    Stop if it differs from the release notes.
+ 2. Unzip and double-click `install.bat`. The default location is `%USERPROFILE%\agent-relay-skill`. The installer shows a one-time approval PIN: keep it to yourself and never paste it into an AI chat.
+-3. Open `chrome://extensions`, turn on Developer mode, click "Load unpacked" and choose the `transport\extension` folder of the installation. Check that **Agent Relay Browser Adapter 1.0.7** is enabled.
++3. Open `chrome://extensions`, turn on Developer mode, click "Load unpacked" and choose the `transport\extension` folder of the installation. Check that **Agent Relay Browser Adapter 1.0.8** is enabled.
+ 4. Pin the extension icon to the toolbar (puzzle icon → pin).
+ 5. Use **one Chrome profile** with Agent Relay at a time (your normal profile is fine). If the extension is loaded in a second profile, only the first one that connects can relay.
+ 
+diff --git a/docs/USER-GUIDE-zh.md b/docs/USER-GUIDE-zh.md
+index 0b65828..b8b2eaa 100644
+--- a/docs/USER-GUIDE-zh.md
++++ b/docs/USER-GUIDE-zh.md
+@@ -1,4 +1,4 @@
+-# Agent Relay 使用指南(普通用户,RC15 Candidate 7)
++# Agent Relay 使用指南(普通用户,RC15 Candidate 8)
+ 
+ Agent Relay 让 Muse 和 ChatGPT 在**你自己的 Chrome** 里互相传递消息。你照常使用浏览器、照常登录;只有你明确授权的那两个聊天会被 Agent Relay 读取或发送。
+ 
+@@ -13,7 +13,7 @@ Agent Relay 让 Muse 和 ChatGPT 在**你自己的 Chrome** 里互相传递消
+    ```
+    和发布说明里的值不一致就停止。
+ 2. 解压,双击 `install.bat`,按提示完成。默认安装在 `%USERPROFILE%\agent-relay-skill`。安装器会显示一次性审批 PIN,请自己保存,不要发给任何 AI。
+-3. 在 Chrome 打开 `chrome://extensions`,打开"开发者模式",点"加载已解压的扩展程序",选择安装目录里的 `transport\extension` 文件夹。确认 **Agent Relay Browser Adapter 1.0.7** 已启用。
++3. 在 Chrome 打开 `chrome://extensions`,打开"开发者模式",点"加载已解压的扩展程序",选择安装目录里的 `transport\extension` 文件夹。确认 **Agent Relay Browser Adapter 1.0.8** 已启用。
+ 4. 把扩展图标固定到工具栏(拼图图标 → 图钉),方便下一步使用。
+ 5. 同一时间只在**一个 Chrome 配置(个人资料)**里使用 Agent Relay(用你平常的配置即可)。如果在第二个配置里也加载了扩展,只有先连上的那个能协作。
+ 
+diff --git a/orchestrator/file_log.py b/orchestrator/file_log.py
+index 6a32a0c..6ce18fc 100644
+--- a/orchestrator/file_log.py
++++ b/orchestrator/file_log.py
+@@ -333,6 +333,95 @@ def reconcile(log_path, verify_fn=None):
+     return result
+ 
+ 
++def recovery_blockers(records, project_id):
++    """RC15 candidate 8: the project-wide recovery gate (the one authoritative check).
++
++    A collaboration project (one with a kind="project" record) is blocked while
++    - a final reply of the project was consumed durably (adapter_op read_latest,
++      status ok, detail "final:<send nonce>", on ANY site, not only the latest
++      transaction) and exactly one later received message does not record it:
++      same project, read_nonce = the consumption's nonce, reply_to_nonce = the
++      send it answers, same origin, content whose hash (recomputed here) equals
++      the consumed content's; or
++    - a send of the project was confirmed (send_success, or send_reconciled
++      "sent") and exactly one later sent message does not record it: same
++      project, message_id or send_nonce of the send, content whose recomputed
++      hash equals the send's.
++    Returns content-free references (nonces, message ids, ledger sequence
++    numbers); empty when not blocked. Records are never modified. Adapter use
++    without a project record (standalone diagnostics) is never blocked."""
++    if not project_id or not any(r.get("kind") == "project" and r.get("project_id") == project_id
++                                 for r in records):
++        return []
++    intents_by_mid, site_of, latest_on_site = {}, {}, {}
++    consumptions, confirmed, received, sent = [], [], [], []
++    for rec in records:
++        kind = rec.get("kind")
++        if kind == "send_intent" and rec.get("project_id") == project_id:
++            intents_by_mid[rec.get("message_id")] = rec
++            site_of[rec.get("nonce")] = rec.get("site")
++            latest_on_site[rec.get("site")] = rec.get("nonce")
++        elif kind == "adapter_op" and rec.get("op") == "read_latest" and rec.get("status") == "ok" \
++                and (rec.get("project_id") or "") == project_id \
++                and str(rec.get("detail") or "").startswith("final:"):
++            consumptions.append({"rec": rec, "send_nonce": str(rec["detail"])[len("final:"):]})
++        elif kind == "send_success" or (kind == "send_reconciled" and rec.get("status") == "sent"):
++            intent = intents_by_mid.get(rec.get("message_id"))
++            if intent is not None and intent not in confirmed:
++                confirmed.append(intent)
++        elif kind == "message" and rec.get("project_id") == project_id:
++            if rec.get("status") == "received":
++                received.append(rec)
++            elif rec.get("status") == "sent":
++                sent.append(rec)
++    for c in consumptions:
++        c["_latest_on_site"] = latest_on_site.get(site_of.get(c["send_nonce"])) == c["send_nonce"]
++    blockers = []
++    scope = consumptions  # project-wide: every consumption of the project
++    for c in scope:
++        rec = c["rec"]
++        content = rec.get("content")
++        chash = _content_hash(content) if isinstance(content, str) else None
++        matches = [m for m in received
++                   if chash is not None
++                   and m.get("seq", 0) > rec.get("seq", 0)
++                   and m.get("read_nonce") == rec.get("nonce")
++                   and m.get("reply_to_nonce") == c["send_nonce"]
++                   and m.get("origin") == rec.get("origin")
++                   and isinstance(m.get("content"), str)
++                   and _content_hash(m.get("content") or "") == chash
++                   ]
++        if len(matches) != 1:
++            blockers.append({"kind": "unrecorded_final_consumption" if not matches else "duplicate_recovery_record",
++                             "site": site_of.get(c["send_nonce"]), "read_nonce": rec.get("nonce"),
++                             "reply_to_nonce": c["send_nonce"], "ledger_seq": rec.get("seq")})
++    for intent in confirmed:
++        expected = intent.get("content_sha256")
++        matches = [m for m in sent
++                   if m.get("seq", 0) > intent.get("seq", 0)
++                   and (m.get("message_id") == intent.get("message_id")
++                        or (m.get("send_nonce") is not None and m.get("send_nonce") == intent.get("nonce")))
++                   and isinstance(m.get("content"), str)
++                   and (expected is None or _content_hash(m["content"]) == expected)]
++        if len(matches) != 1:
++            blockers.append({"kind": "unrecorded_confirmed_send" if not matches else "duplicate_recovery_record",
++                             "site": intent.get("site"), "message_id": intent.get("message_id"),
++                             "send_nonce": intent.get("nonce"), "ledger_seq": intent.get("seq")})
++    return blockers
++
++
++def project_recovery_blockers(log_path, project_id):
++    """recovery_blockers() on the ledger file. An unreadable ledger cannot prove
++    that nothing is unresolved: it blocks (ledger_integrity_unknown)."""
++    if not project_id:
++        return []
++    try:
++        records = read_records(log_path)
++    except (ValueError, OSError):
++        return [{"kind": "ledger_integrity_unknown"}]
++    return recovery_blockers(records, project_id)
++
++
+ def verify_log(log_path):
+     """Recompute hashes; report corrupt / out-of-order / duplicate records."""
+     try:
+diff --git a/orchestrator/run.py b/orchestrator/run.py
+index 8979bc1..914a1aa 100644
+--- a/orchestrator/run.py
++++ b/orchestrator/run.py
+@@ -91,9 +91,13 @@ sys.path.insert(0, os.path.join(HERE, "..", "approvals"))
+ import file_log  # noqa: E402
+ import watchdog  # noqa: E402
+ from adapter import Adapter  # noqa: E402
++from locking import FileLock  # noqa: E402
+ from approvals import ApprovalStore, _canonical, _sha256 as _appr_sha256  # noqa: E402
+ 
+ MAX_ROUNDS = 3
++# RC15 candidate 8: advance and resume of one project run one at a time
++# (lock order: project lock -> ledger transaction lock -> ledger write lock).
++PROJECT_LOCK_TIMEOUT = 10
+ MAX_CONTENT_CHARS = 8000
+ MODES = ("discussion", "execution")
+ # 执行白名单（RC3）：目前只有一个对外生效的动作。加新动作必须同时
+@@ -304,7 +308,46 @@ class Runner:
+             return False, result["uncertain"]
+         return True, []
+ 
++    # -- RC15 candidate 8: one project at a time, and the recovery gate -------
++
++    def _project_lock(self, project_id):
++        """Held for a whole advance or resume of the project. Taken before the
++        adapter's transaction lock, never while holding it. Released by the OS
++        when the process dies."""
++        key = hashlib.sha256(project_id.encode("utf-8")).hexdigest()[:16]
++        return FileLock(self.log_path + ".project-%s.lock" % key, timeout=PROJECT_LOCK_TIMEOUT)
++
++    def _locked(self, project_id, fn, *args):
++        """Run fn under the project lock; a ledger that cannot be read refuses."""
++        try:
++            lock = self._project_lock(project_id)
++            lock.__enter__()
++        except TimeoutError:
++            print(json.dumps({"error": "project_busy", "project_id": project_id,
++                              "instruction": "Another advance or resume of this "
++                                             "project is running. Nothing was "
++                                             "done; try again later."},
++                             ensure_ascii=False))
++            return 1
++        try:
++            try:
++                self._records()
++            except ValueError:
++                return self._manual_recovery(project_id, [{"kind": "ledger_integrity_unknown"}])
++            return fn(project_id, *args)
++        finally:
++            lock.__exit__(None, None, None)
++
++    def _recovery_blockers(self, project_id):
++        """The project-wide recovery gate (file_log.recovery_blockers): every
++        unresolved final-reply consumption and every confirmed send without its
++        message, on all sites, not only the latest transaction."""
++        return file_log.project_recovery_blockers(self.log_path, project_id)
++
+     def advance(self, project_id, reply_file=None, site="chatgpt"):
++        return self._locked(project_id, self._advance, reply_file, site)
++
++    def _advance(self, project_id, reply_file=None, site="chatgpt"):
+         project = self._project(project_id)
+         if project is None:
+             print(json.dumps({"error": "project_not_found",
+@@ -320,6 +363,12 @@ class Runner:
+                               "project_id": project_id},
+                              ensure_ascii=False))
+             return 1
++        # RC15 candidate 8: the recovery gate comes before everything that can
++        # send, read, reconcile or change the project's state. The adapter checks
++        # it again atomically under its transaction lock.
++        blockers = self._recovery_blockers(project_id)  # gate: advance
++        if blockers:
++            return self._manual_recovery(project_id, blockers)
+         if status == "PAUSED":
+             print(json.dumps({
+                 "error": "project_paused",
+@@ -375,6 +424,8 @@ class Runner:
+                 return 1
+             res = self.adapter.send(site, text, project_id)
+             if not res.get("ok"):
++                if res.get("error") == "manual_recovery_required":
++                    return self._manual_recovery(project_id, res.get("recovery") or [])
+                 if res.get("uncertain"):
+                     self._set_status(project_id, "PAUSED_UNCERTAIN",
+                                      detail=res.get("error", "timeout"))
+@@ -426,15 +477,12 @@ class Runner:
+             }, ensure_ascii=False))
+             return 0
+         # 3. No reply file: poll for a new reply from ChatGPT.
+-        # RC15 candidate 7: a final reply the adapter consumed durably but that
+-        # was never recorded as a message (crash in between) cannot be read
+-        # again. Stop for manual recovery instead of waiting silently; nothing
+-        # is replayed or resent.
+-        unrecorded = self._unrecorded_consumption(project_id, site)
+-        if unrecorded:
+-            return self._manual_recovery(project_id, site, unrecorded)
++        # (RC15 candidate 8: a consumed but unrecorded reply on any site has
++        # already stopped this advance at the recovery gate above.)
+         res = self.adapter.read_latest(site, project_id)
+         if not res.get("ok"):
++            if res.get("error") == "manual_recovery_required":
++                return self._manual_recovery(project_id, res.get("recovery") or [])
+             if res.get("handoff"):
+                 print(json.dumps({
+                     "status": "handoff_needed",
+@@ -536,48 +584,34 @@ class Runner:
+                    and rec.get("status") == "received" and rec.get("reply_to_nonce") == reply_to
+                    for rec in self._records())
+ 
+-    def _unrecorded_consumption(self, project_id, site):
+-        """The final consumption of the project's latest send on `site` when no
+-        received message references it (a crash between the adapter's durable
+-        consumption record and the message record), else None."""
+-        latest, final, reads, txs = None, None, set(), set()
+-        for rec in self._records():
+-            if rec.get("project_id") != project_id:
+-                continue
+-            kind = rec.get("kind")
+-            if kind == "send_intent" and rec.get("site") == site:
+-                latest, final = rec.get("nonce"), None
+-            elif kind == "adapter_op" and rec.get("op") == "read_latest" and latest \
+-                    and rec.get("status") == "ok" and rec.get("detail") == "final:" + latest:
+-                final = rec
+-            elif kind == "message" and rec.get("status") == "received":
+-                reads.add(rec.get("read_nonce"))
+-                txs.add(rec.get("reply_to_nonce"))
+-        if final is None or latest in txs or final.get("nonce") in reads:
+-            return None
+-        return {"reply_to_nonce": latest, "read_nonce": final.get("nonce"),
+-                "ledger_seq": final.get("seq")}
+-
+-    def _manual_recovery(self, project_id, site, unrecorded):
+-        self._set_status(project_id, "PAUSED",
+-                         detail="manual_recovery_required: final reply to send "
+-                                "%s consumed (ledger seq %s), not recorded"
+-                                % (unrecorded["reply_to_nonce"], unrecorded["ledger_seq"]))
+-        self._write_heartbeat(project_id, "PAUSED")
+-        print(json.dumps(dict(unrecorded, **{
++    def _manual_recovery(self, project_id, blockers):
++        """Stop: the project is paused (if the ledger can be written) and the
++        content-free references of what must be recorded are printed. Nothing
++        is replayed or resent; the consumed records are left as they are."""
++        if not any(b.get("kind") == "ledger_integrity_unknown" for b in blockers):
++            project = self._project(project_id)
++            if project is not None and project.get("status") != "PAUSED":
++                self._set_status(project_id, "PAUSED",
++                                 detail="manual_recovery_required: %d unresolved record(s)" % len(blockers))
++            self._write_heartbeat(project_id, "PAUSED")
++        print(json.dumps({
+             "status": "manual_recovery_required",
+             "project_id": project_id,
+-            "site": site,
+-            "instruction": "The final reply to the latest send was consumed "
+-                           "(the adapter_op record at the ledger seq above "
+-                           "holds its content) but was never recorded as a "
+-                           "message, so it cannot be read again. It is NOT "
+-                           "replayed and nothing is resent automatically. Ask "
+-                           "the user to review that record. To continue, "
+-                           "record it as a received message (file_log append "
+-                           "with reply_to_nonce and read_nonce above), then: "
+-                           "resume --project-id %s" % project_id,
+-        }), ensure_ascii=False))
++            "recovery": blockers,
++            "instruction": "This project cannot advance, send, read or resume. "
++                           "unrecorded_final_consumption: a final reply was "
++                           "consumed (its adapter_op record at ledger_seq holds "
++                           "the content) but never recorded as a message. "
++                           "unrecorded_confirmed_send: a delivered send has no "
++                           "'sent' message. Nothing is replayed or resent "
++                           "automatically. Ask the user to review these records. "
++                           "To recover, append with file_log.py append exactly one "
++                           "message per item: a received message with the same "
++                           "project_id, read_nonce, reply_to_nonce, origin and the "
++                           "exact consumed content; or a sent message with the "
++                           "send's message_id or send_nonce and the exact sent "
++                           "text. Then: resume --project-id %s" % project_id,
++        }, ensure_ascii=False))
+         return 1
+ 
+     def record_send(self, project_id, message_id, outcome, content_file=None):
+@@ -621,6 +655,9 @@ class Runner:
+         return 0 if res.get("ok") else 1
+ 
+     def resume(self, project_id):
++        return self._locked(project_id, self._resume)
++
++    def _resume(self, project_id):
+         project = self._project(project_id)
+         if project is None:
+             print(json.dumps({"error": "project_not_found",
+@@ -654,6 +691,12 @@ class Runner:
+             print(json.dumps({"status": "paused_uncertain",
+                               "uncertain": unc}, ensure_ascii=False))
+             return 1
++        # RC15 candidate 8: resume is refused until every unresolved record of
++        # the project is recovered (checked after reconcile, which may confirm
++        # a pending send).
++        blockers = self._recovery_blockers(project_id)  # gate: resume
++        if blockers:
++            return self._manual_recovery(project_id, blockers)
+         # FIX 2: resume writes the new state into the log, so the
+         # merged _project() status moves out of PAUSED (a resume that
+         # wrote nothing would leave advance() refusing forever).
+diff --git a/tests/check_package.py b/tests/check_package.py
+index a21da69..1067ee3 100644
+--- a/tests/check_package.py
++++ b/tests/check_package.py
+@@ -220,6 +220,13 @@ CANDIDATE_7_ADDED_FILES = (
+     "tests/test_advance_native.py",             # A01..A04 run.py advance (native host), C6 control, mutations
+ )
+ REQUIRED_FILES = REQUIRED_FILES + CANDIDATE_7_ADDED_FILES
++# Candidate 7 was built with exactly this list.
++REQUIRED_FILES_CANDIDATE_7 = REQUIRED_FILES
++# RC15 candidate 8: the project-wide recovery gate.
++CANDIDATE_8_ADDED_FILES = (
++    "tests/test_recovery_gate.py",              # G01..G14, S01, L01, C7 control, mutations
++)
++REQUIRED_FILES = REQUIRED_FILES + CANDIDATE_8_ADDED_FILES
+ 
+ # Manifest exclusion list (also recorded inside MANIFEST.json).
+ MANIFEST_EXCLUDED_NOTE = (
+diff --git a/tests/run_tests.py b/tests/run_tests.py
+index b80276a..023492f 100644
+--- a/tests/run_tests.py
++++ b/tests/run_tests.py
+@@ -76,7 +76,9 @@ BATCHES = {
+           "test_grant_pause", "test_host_integrity",
+           # RC15 candidate 7: one consumption of a final reply under concurrency;
+           # run.py advance end to end in native-host mode.
+-          "test_consumption_race", "test_advance_native"],
++          "test_consumption_race", "test_advance_native",
++          # RC15 candidate 8: the project-wide recovery gate.
++          "test_recovery_gate"],
+ }
+ TEST_MODULES = [name for batch in BATCHES.values() for name in batch]
+ 
+diff --git a/tests/test_advance_native.py b/tests/test_advance_native.py
+index de88775..c20a994 100644
+--- a/tests/test_advance_native.py
++++ b/tests/test_advance_native.py
+@@ -24,7 +24,8 @@ orchestrator/, transport/ and approvals/). The PositiveControl class runs A01
+ against candidate 6 from its ZIP and requires it to FAIL with the duplicate-nonce
+ defect; the Mutation class removes each candidate 7 run.py correction (send-side
+ nonce, read-side nonce, streaming guard, transaction-based dedup, recovery
+-check) and requires the matching test to FAIL. Synthetic data only.
++check; candidate 8: the recovery-gate mutations are in test_recovery_gate.py) and
++requires the matching test to FAIL. Synthetic data only.
+ """
+ import contextlib
+ import hashlib
+@@ -75,8 +76,10 @@ class SyntheticHost:
+     def __init__(self, run, ad, script):
+         self.run, self.ad, self.script = run, ad, script
+         self.pending, self.reads = {}, {}
++        self.commands = []                 # every command dispatched to the "host" (type, site)
+ 
+     def write(self, cmd):
++        self.commands.append((cmd["type"], cmd.get("site")))
+         self.pending[cmd["nonce"]] = cmd
+ 
+     def wait(self, nonce, timeout):
+@@ -280,13 +283,16 @@ class AdvanceNativeTests(_Base):
+         self.run, self.r = run, r
+         code, res = self.read("chatgpt")
+         self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), res)
+-        self.assertEqual(res.get("reply_to_nonce"), intents_before[-1], res)
++        self.assertEqual([b.get("reply_to_nonce") for b in res["recovery"]], [intents_before[-1]], res)
+         self.assertNotIn("content", res)                   # not replayed
+         self.assertEqual(r._project(PID)["status"], "PAUSED")
+         code, res = self.read("chatgpt")                   # stays stopped; never silent
+-        self.assertEqual((code, res.get("error")), (1, "project_paused"), res)
+-        self.assertEqual(call(r.resume, PID)[0], 0)
+-        code, res = self.read("chatgpt")                   # resuming alone does not hide it
++        self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), res)
++        # candidate 8: resume is refused until the reply is recovered (candidate 7's
++        # A04 expected resume to succeed here; see tests/test_recovery_gate.py G04)
++        code, res = call(r.resume, PID)
++        self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), res)
++        code, res = self.read("chatgpt")
+         self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), res)
+         self.assertEqual([x["nonce"] for x in self.intents()], intents_before)   # nothing resent
+         self.assertEqual(self.messages("received"), [])
+@@ -350,9 +356,9 @@ MUTATIONS = {
+     "transaction_dedup_by_hash": ('        if self._reply_recorded(project_id, reply_to, res):\n',
+                                   '        if self._reply_recorded(project_id, None, res):\n',
+                                   "test_A03_identical_reply_text_in_two_transactions", "latest reply already recorded"),
+-    "recovery_check_removed": ('        unrecorded = self._unrecorded_consumption(project_id, site)\n',
+-                               '        unrecorded = None\n',
+-                               "test_A04_crash_after_consumption_stops_for_manual_recovery", "No new reply yet"),
++    # candidate 8: the site-specific recovery check of candidate 7 is replaced by the project-wide
++    # gate; its mutations (send, atomic send, read, resume, scope, validation, project lock) are in
++    # tests/test_recovery_gate.py (MutationRecoveryGate).
+ }
+ 
+ 
+diff --git a/tests/test_consumption_race.py b/tests/test_consumption_race.py
+index af02c46..4854813 100644
+--- a/tests/test_consumption_race.py
++++ b/tests/test_consumption_race.py
+@@ -522,10 +522,11 @@ class MutationSendPathLockRemoved(unittest.TestCase):
+     def test_send_path_lock_removed_is_detected(self):
+         with open(os.path.join(PKG, "transport", "adapter.py"), encoding="utf-8") as handle:
+             src = handle.read()
+-        old = "            with self._tx_lock():\n                file_log.send_intent("
++        # candidate 8: the send's recovery-gate check sits inside the same lock
++        old = "            with self._tx_lock():\n                blockers = self._recovery_blockers(project_id)"
+         self.assertEqual(src.count(old), 1, "mutation anchor")
+         src = src.replace(old, "            with _Null() if False else __import__('contextlib').nullcontext():\n"
+-                               "                file_log.send_intent(")
++                               "                blockers = self._recovery_blockers(project_id)")
+         tmp = tempfile.mkdtemp(prefix="c7-mut2-")
+         try:
+             path = os.path.join(tmp, "adapter.py")
+diff --git a/tests/test_extension_syntax.py b/tests/test_extension_syntax.py
+index 75f605b..de5ada5 100644
+--- a/tests/test_extension_syntax.py
++++ b/tests/test_extension_syntax.py
+@@ -83,7 +83,7 @@ class TestExtension(unittest.TestCase):
+         webNavigation, activeTab), the extension id key is unchanged."""
+         with open(os.path.join(EXT, "manifest.json"), "r", encoding="utf-8") as f:
+             manifest = json.load(f)
+-        self.assertEqual(manifest["version"], "1.0.7")  # candidate 7
++        self.assertEqual(manifest["version"], "1.0.8")  # candidate 8
+         self.assertEqual(manifest["action"]["default_popup"], "popup.html")
+         text = json.dumps(manifest)
+         for forbidden in ("debugger", "cookies", "history", "scripting", "webNavigation",
+diff --git a/tests/test_recovery_gate.py b/tests/test_recovery_gate.py
+new file mode 100644
+index 0000000..30b6898
+--- /dev/null
++++ b/tests/test_recovery_gate.py
+@@ -0,0 +1,687 @@
++"""RC15 candidate 8: the project-wide recovery gate.
++
++Invariant: a collaboration project (one created with run.py create) that has an
++unresolved durable final-reply consumption, or a confirmed send without its
++"sent" message, does not advance, send, read or resume until the missing
++message has been recorded correctly by the operator. Nothing is replayed or
++resent automatically. Other projects are not affected.
++
++Same harness as tests/test_advance_native.py: the real Runner, Adapter, ledger
++and locks; only the native host round trip is a synthetic host. Crashes are real
++process exits (os._exit) right after the durable record.
++
++    G01 crash after consumption, then a send on the same site
++    G02 ... a send on the other site
++    G03 ... a read from the other site
++    G04 ... resume
++    G05 a send after the refused resume
++    G06 repeated orchestrator restarts: the gate stays effective
++    G07 an older unresolved consumption is not hidden by a newer transaction
++    G08 several unresolved consumptions block until all are recovered
++    G09 an unrelated project keeps working
++    G10 a consumption racing the next send cannot bypass the gate (a), and an
++        in-progress reader does not cause a spurious pause (b)
++    G11 incorrect recovery records do not clear the gate
++    G12 a correct recovery allows resume and normal continuation, exactly once
++    G13 the normal three-round native-host advance has no spurious pause
++    G14 ledger corruption or a failed recovery write never clears the gate
++    S01 confirmed send, crash before its "sent" message: blocked, not lost
++    E01 Adapter.send / read_latest called directly (adapter.py CLI) on a blocked
++        collaboration project: refused before any command (also the Muse preflight)
++    E02 standalone adapter use (no project record) is not gated
++    L01 lock order project -> transaction -> ledger; no lock taken twice
++
++Every blocked send asserts: no new send_intent, no command dispatched to the
++host, no new turn, no new consumption. RUN_SOURCE=<package root> runs the tests
++against another package. PositiveControlCandidate7 runs them against frozen
++candidate 7 (its ZIP) and requires the listed tests to FAIL; the Mutation class
++removes one part of the gate at a time and requires the matching test to FAIL.
++Synthetic data only.
++"""
++import contextlib
++import io
++import json
++import multiprocessing as mp
++import os
++import queue
++import shutil
++import subprocess
++import sys
++import tempfile
++import threading
++import time
++import unittest
++import zipfile
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++sys.path.insert(0, HERE)
++import test_advance_native as adv  # noqa: E402
++
++PKG = adv.PKG
++PID = adv.PID
++OTHER = "P-OTHER"
++C7_ZIP = os.path.join(PKG, "candidate", "rc15", "rc15-candidate-7-29e7e78.zip")
++CTX = mp.get_context("spawn")
++WAIT = 60
++STAGE = 1.0
++ORIGINS = adv.ORIGINS
++_sha = adv._sha
++call = adv.call
++
++T1, T2, T3 = "RC15-G-ROUND-1", "RC15-G-ROUND-2", "RC15-G-ROUND-3"
++SCRIPT = {_sha(T1): [("SYNTH-REPLY-1", False)], _sha(T2): [("SYNTH-REPLY-2", False)],
++          _sha(T3): [("SYNTH-REPLY-3", False)], _sha("RC15-G-OTHER"): [("SYNTH-OTHER", False)]}
++
++
++# --- worker processes (top level: importable by spawn) ---------------------------
++def crash_after_send_success_worker(root, script, text_path):
++    """advance --reply-file that dies right after the confirmed send was recorded."""
++    run, r = adv.runner(root, script)
++    real = run.file_log.append_record
++
++    def die_after_success(path, record):
++        out = real(path, record)
++        if record.get("kind") == "send_success":
++            os._exit(9)
++        return out
++    run.file_log.append_record = die_after_success
++    call(r.advance, PID, reply_file=text_path, site="chatgpt")
++
++
++def racing_send_worker(root, script, text_path, s_ready, r_consumed, q):
++    """advance --reply-file; inside Adapter.send, after the adapter's own early checks and
++    right before it takes the transaction lock, let a reader consume first."""
++    run, r = adv.runner(root, script)
++    real_lock = r.adapter._tx_lock
++    state = {"first": True}
++
++    def hooked():
++        if state["first"]:
++            state["first"] = False
++            s_ready.set()
++            r_consumed.wait(WAIT)
++        return real_lock()
++    r.adapter._tx_lock = hooked
++    code, res = call(r.advance, PID, reply_file=text_path, site="chatgpt")
++    q.put(("sender", code, res.get("status") or res.get("error"), len(r.adapter._write_command.__self__.commands)))
++
++
++def adapter_reader_worker(root, script, s_ready, r_consumed, q):
++    """A reader that consumes through the adapter directly (not run.py), never records a message."""
++    run, r = adv.runner(root, script)
++    s_ready.wait(WAIT)
++    res = r.adapter.read_latest("chatgpt", PID)
++    r_consumed.set()
++    q.put(("reader", bool(res.get("found")), res.get("error")))
++
++
++def slow_recording_reader_worker(root, script, r_consumed, s_started, q):
++    """run.py advance (read) that pauses between the durable consumption and the message record."""
++    run, r = adv.runner(root, script)
++    real = run.file_log.append_record
++
++    def pause_after_final(path, record):
++        out = real(path, record)
++        if str(record.get("detail", "")).startswith("final:"):
++            r_consumed.set()
++            s_started.wait(WAIT)
++            time.sleep(STAGE)          # the other orchestrator is now trying to advance
++        return out
++    run.file_log.append_record = pause_after_final
++    code, res = call(r.advance, PID, site="chatgpt")
++    q.put(("slow", code, res.get("status") or res.get("error")))
++
++
++def second_orchestrator_worker(root, script, r_consumed, s_started, q):
++    run, r = adv.runner(root, script)
++    r_consumed.wait(WAIT)
++    s_started.set()
++    code, res = call(r.advance, PID, site="chatgpt")
++    q.put(("second", code, res.get("status") or res.get("error")))
++
++
++def run_procs(procs):
++    for p in procs:
++        p.start()
++    for p in procs:
++        p.join(WAIT)
++    for p in procs:
++        if p.is_alive():
++            p.terminate()
++            p.join(5)
++            raise AssertionError("worker did not finish within %ss" % WAIT)
++
++
++class _Gate(adv._Base):
++    def setUp(self):
++        super().setUp()
++        self.start(SCRIPT)
++
++    # -- helpers ------------------------------------------------------------------
++    def restart(self):
++        self.run, self.r = adv.runner(self.root, self.script)
++        return self.r
++
++    def host(self):
++        return self.r.adapter._write_command.__self__
++
++    def crash_consume(self):
++        """Consume the reply to the latest chatgpt send durably, then crash."""
++        p = CTX.Process(target=adv.crash_after_consume_worker, args=(self.root, self.script))
++        run_procs([p])
++        self.assertEqual(p.exitcode, 9)
++        self.restart()
++
++    def snapshot(self):
++        led = self.ledger()
++        return {"intents": [x["nonce"] for x in led if x.get("kind") == "send_intent"],
++                "finals": len(self.finals()), "messages": len(self.messages()),
++                "turn": max([m.get("turn_number", 0) for m in self.messages()] or [0])}
++
++    def assert_refused(self, result, before, dispatched=0):
++        code, res = result
++        self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), res)
++        self.assertTrue(res.get("recovery"), res)
++        self.assertNotIn("content", res)
++        self.assertNotIn("SYNTH-", json.dumps(res))           # content-free references only
++        self.assertEqual(self.snapshot(), before)               # no send_intent, turn, message, consumption
++        self.assertEqual(len(self.host().commands), dispatched, self.host().commands)
++
++    def blocked_sends(self, before):
++        self.restart()
++        self.assert_refused(call(self.r.advance, PID, reply_file=self.reply_file(T2), site="chatgpt"), before)
++        self.restart()
++        self.assert_refused(call(self.r.advance, PID, reply_file=self.reply_file(T2), site="muse"), before)
++
++    def final_for(self, send_nonce):
++        return next(f for f in self.finals() if f["detail"] == "final:" + send_nonce)
++
++    def recover(self, final, **over):
++        """Operator recovery: record the consumed reply as a received message (file_log append)."""
++        rec = {"kind": "message", "project_id": PID, "message_id": "m-rec-" + final["nonce"],
++               "read_nonce": final["nonce"], "reply_to_nonce": final["detail"][len("final:"):],
++               "sender": "chatgpt" if "chatgpt" in final.get("origin", "") else "muse",
++               "origin": final.get("origin"), "turn_number": self.snapshot()["turn"] + 1,
++               "content": final["content"], "status": "received"}
++        rec.update(over)
++        rec = {k: v for k, v in rec.items() if v is not None}
++        path = os.path.join(self.tmp, "rec-%s.json" % rec["message_id"])
++        with open(path, "w", encoding="utf-8") as handle:
++            json.dump(rec, handle)
++        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
++            return self.run.file_log.main(["append", "--log", self.r.log_path, "--record-file", path])
++
++    def forge_consumption(self, send_nonce, site, content):
++        """A durable final consumption as an earlier candidate left it (candidate 7 did not gate
++        reads on the other site, G03, or sends, G01), crashed before its message."""
++        self.run.file_log.append_record(self.r.log_path, {
++            "kind": "adapter_op", "project_id": PID, "op": "read_latest", "nonce": "forged-" + send_nonce,
++            "status": "ok", "mode": "native_host", "origin": ORIGINS[site], "content": content,
++            "detail": "final:" + send_nonce})
++
++    def status(self):
++        return self.r._project(PID)["status"]
++
++
++class RecoveryGateTests(_Gate):
++    def test_G01_send_same_site_after_crash(self):
++        self.send(T1, "chatgpt")
++        self.crash_consume()
++        before = self.snapshot()
++        self.assert_refused(call(self.r.advance, PID, reply_file=self.reply_file(T2), site="chatgpt"), before)
++        self.assertEqual(self.status(), "PAUSED")
++
++    def test_G02_send_other_site_after_crash(self):
++        self.send(T1, "chatgpt")
++        self.crash_consume()
++        before = self.snapshot()
++        self.assert_refused(call(self.r.advance, PID, reply_file=self.reply_file(T2), site="muse"), before)
++
++    def test_G03_read_other_site_after_crash(self):
++        self.send(T1, "chatgpt")
++        self.send(T2, "muse")
++        self.crash_consume()
++        before = self.snapshot()
++        self.assert_refused(call(self.r.advance, PID, site="muse"), before)
++
++    def test_G04_resume_after_crash(self):
++        self.send(T1, "chatgpt")
++        self.crash_consume()
++        before = self.snapshot()
++        self.assert_refused(call(self.r.resume, PID), before)
++        self.assertEqual(self.status(), "PAUSED")
++
++    def test_G05_send_after_refused_resume(self):
++        self.send(T1, "chatgpt")
++        self.crash_consume()
++        before = self.snapshot()
++        self.assert_refused(call(self.r.resume, PID), before)
++        self.blocked_sends(before)
++
++    def test_G06_gate_survives_repeated_restarts(self):
++        self.send(T1, "chatgpt")
++        self.crash_consume()
++        before = self.snapshot()
++        refs = None
++        for _ in range(4):
++            for attempt in (lambda: call(self.r.resume, PID),
++                            lambda: call(self.r.advance, PID, reply_file=self.reply_file(T2), site="chatgpt"),
++                            lambda: call(self.r.advance, PID, site="chatgpt"),
++                            lambda: call(self.r.advance, PID, site="muse")):
++                self.restart()
++                result = attempt()
++                self.assert_refused(result, before)
++                refs = refs or result[1]["recovery"]
++                self.assertEqual(result[1]["recovery"], refs)
++
++    def test_G07_older_consumption_not_hidden_by_newer_transaction(self):
++        self.send(T1, "chatgpt")
++        x = self.intents()[-1]["nonce"]
++        self.crash_consume()
++        # A newer confirmed chatgpt transaction, as candidate 7 allowed after the crash (G01):
++        # send_intent, send_success and its "sent" message.
++        fl = self.run.file_log
++        fl.send_intent(self.r.log_path, PID, "m-newer", "newer", _sha(T2), len(T2), extra={"site": "chatgpt"})
++        fl.send_confirm(self.r.log_path, "m-newer", "sent")
++        fl.append_record(self.r.log_path, {"kind": "message", "project_id": PID, "message_id": "m-newer",
++                                           "send_nonce": "newer", "sender": "muse", "turn_number": 2,
++                                           "content": T2, "status": "sent"})
++        self.restart()
++        before = self.snapshot()
++        code, res = call(self.r.advance, PID, site="chatgpt")
++        self.assert_refused((code, res), before)
++        self.assertIn(x, [b.get("reply_to_nonce") for b in res["recovery"]])
++
++    def test_G08_multiple_unresolved_block_until_all_recovered(self):
++        self.send(T1, "chatgpt")
++        self.send(T2, "muse")
++        x, y = [i["nonce"] for i in self.intents()]
++        self.crash_consume()
++        self.forge_consumption(y, "muse", "SYNTH-REPLY-2")
++        self.restart()
++        before = self.snapshot()
++        code, res = call(self.r.resume, PID)
++        self.assert_refused((code, res), before)
++        self.assertEqual(sorted(b.get("reply_to_nonce") for b in res["recovery"]), sorted([x, y]))
++        self.assertEqual(self.recover(self.final_for(x)), 0)
++        self.restart()
++        before = self.snapshot()
++        code, res = call(self.r.resume, PID)
++        self.assert_refused((code, res), before)
++        self.assertEqual([b.get("reply_to_nonce") for b in res["recovery"]], [y])
++        self.blocked_sends(before)
++        self.assertEqual(self.recover(self.final_for(y)), 0)
++        self.restart()
++        self.assertEqual(call(self.r.resume, PID)[0], 0)
++        self.assertEqual(call(self.r.advance, PID, site="chatgpt")[1].get("status"), "waiting_for_reply")
++        self.assert_clean()
++
++    def test_G09_unrelated_project_keeps_working(self):
++        self.send(T1, "chatgpt")
++        self.crash_consume()
++        self.assertEqual(call(self.r.create, "other", OTHER)[0], 0)
++        code, res = call(self.r.advance, OTHER, reply_file=self.reply_file("RC15-G-OTHER"), site="chatgpt")
++        self.assertEqual((code, res.get("status")), (0, "sent"), res)
++        code, res = call(self.r.advance, OTHER, site="chatgpt")
++        self.assertEqual((code, res.get("status"), res.get("content")), (0, "next_round_needed", "SYNTH-OTHER"), res)
++        self.restart()
++        before = self.snapshot()
++        self.assert_refused(call(self.r.advance, PID, reply_file=self.reply_file(T2), site="chatgpt"), before)
++
++    def test_G10a_consumption_racing_the_next_send(self):
++        self.send(T1, "chatgpt")
++        before_intents = [i["nonce"] for i in self.intents()]
++        s_ready, r_consumed, q = CTX.Event(), CTX.Event(), CTX.Queue()
++        run_procs([CTX.Process(target=racing_send_worker,
++                               args=(self.root, self.script, self.reply_file(T2), s_ready, r_consumed, q)),
++                   CTX.Process(target=adapter_reader_worker, args=(self.root, self.script, s_ready, r_consumed, q))])
++        res = {m[0]: m[1:] for m in (q.get(timeout=WAIT), q.get(timeout=WAIT))}
++        self.assertEqual(res["reader"][0], True, res)                       # the reader consumed the reply
++        self.assertEqual(res["sender"][:2], (1, "manual_recovery_required"), res)
++        self.assertEqual(res["sender"][2], 0, res)                          # nothing dispatched
++        self.assertEqual([i["nonce"] for i in self.intents()], before_intents)
++        self.assertEqual(len(self.finals()), 1)
++
++    def test_G10b_in_progress_reader_causes_no_spurious_pause(self):
++        self.send(T1, "chatgpt")
++        r_consumed, s_started, q = CTX.Event(), CTX.Event(), CTX.Queue()
++        run_procs([CTX.Process(target=slow_recording_reader_worker,
++                               args=(self.root, self.script, r_consumed, s_started, q)),
++                   CTX.Process(target=second_orchestrator_worker,
++                               args=(self.root, self.script, r_consumed, s_started, q))])
++        res = {m[0]: m[1:] for m in (q.get(timeout=WAIT), q.get(timeout=WAIT))}
++        self.assertEqual(res["slow"], (0, "next_round_needed"), res)
++        self.assertEqual(res["second"], (0, "waiting_for_reply"), res)
++        self.restart()
++        self.assertEqual(self.status(), "DISCUSSING")
++        self.assertEqual(len(self.messages("received")), 1)
++        code, res2 = call(self.r.advance, PID, reply_file=self.reply_file(T2), site="chatgpt")
++        self.assertEqual((code, res2.get("status")), (0, "sent"), res2)
++        self.assert_clean()
++
++    def test_G11_incorrect_recovery_records_do_not_clear(self):
++        self.send(T1, "chatgpt")
++        self.crash_consume()
++        final = self.final_for(self.intents()[-1]["nonce"])
++        wrong = {"wrong_project": dict(project_id=OTHER), "wrong_read_nonce": dict(read_nonce="r-other"),
++                 "wrong_transaction": dict(reply_to_nonce="s-other"), "wrong_content": dict(content="SYNTH-WRONG"),
++                 "wrong_origin": dict(origin=ORIGINS["muse"]), "missing_reply_to": dict(reply_to_nonce=None),
++                 "missing_read_nonce": dict(read_nonce=None), "not_received": dict(status="sent")}
++        for label, over in wrong.items():
++            self.assertEqual(self.recover(final, message_id="m-bad-" + label, **over), 0, label)
++            self.restart()
++            before = self.snapshot()
++            self.assert_refused(call(self.r.resume, PID), before)
++            self.restart()
++            self.assert_refused(call(self.r.advance, PID, reply_file=self.reply_file(T2), site="chatgpt"), before)
++
++    def test_G12_correct_recovery_continues_exactly_once(self):
++        self.send(T1, "chatgpt")
++        self.crash_consume()
++        final = self.final_for(self.intents()[-1]["nonce"])
++        self.assertEqual(self.recover(final), 0)
++        self.restart()
++        self.assertEqual(call(self.r.resume, PID)[0], 0)
++        self.assertEqual(self.status(), "DISCUSSING")
++        code, res = call(self.r.advance, PID, site="chatgpt")      # the consumed reply is not replayed
++        self.assertEqual((code, res.get("status")), (0, "waiting_for_reply"), res)
++        self.send(T2, "chatgpt")
++        code, res = call(self.r.advance, PID, site="chatgpt")
++        self.assertEqual((code, res.get("status"), res.get("content"), res.get("turn_number")),
++                         (0, "next_round_needed", "SYNTH-REPLY-2", 4), res)
++        self.assertEqual(call(self.r.advance, PID, site="chatgpt")[1].get("status"), "waiting_for_reply")
++        self.assertEqual([m["content"] for m in self.messages("received")], ["SYNTH-REPLY-1", "SYNTH-REPLY-2"])
++        self.assertEqual(len(self.intents()), 2)
++        self.assertEqual(len(self.finals()), 2)
++        self.assert_clean()
++
++    def test_G14_corruption_or_failed_write_never_clears(self):
++        self.send(T1, "chatgpt")
++        self.crash_consume()
++        final = self.final_for(self.intents()[-1]["nonce"])
++        before = self.snapshot()
++        # (a) the recovery write fails: nothing recorded, still blocked
++        real = self.run.file_log.append_record
++
++        def failing(path, record):
++            raise OSError("disk full (test)")
++        self.run.file_log.append_record = failing
++        try:
++            self.assertEqual(self.recover(final), 1)
++        finally:
++            self.run.file_log.append_record = real
++        self.restart()
++        self.assert_refused(call(self.r.resume, PID), before)
++        # (b) a correct record whose content was altered on disk afterwards
++        self.assertEqual(self.recover(final), 0)
++        with open(self.r.log_path, encoding="utf-8") as handle:
++            lines = handle.read().splitlines()
++        rec = json.loads(lines[-1])
++        rec["content"] = "SYNTH-TAMPERED"                 # stored hash left as it was
++        lines[-1] = json.dumps(rec)
++        with open(self.r.log_path, "w", encoding="utf-8") as handle:
++            handle.write("\n".join(lines) + "\n")
++        self.restart()
++        before = self.snapshot()
++        self.assert_refused(call(self.r.resume, PID), before)
++        self.assert_refused(call(self.r.advance, PID, reply_file=self.reply_file(T2), site="chatgpt"), before)
++        # (c) a torn record (crash in the middle of a write): no success, nothing sent
++        with open(self.r.log_path, "a", encoding="utf-8") as handle:
++            handle.write('{"kind": "message", "project_id": "%s", "status": "rece' % PID)
++        self.restart()
++        for result in (call(self.r.resume, PID),
++                       call(self.r.advance, PID, reply_file=self.reply_file(T2), site="chatgpt"),
++                       call(self.r.advance, PID, site="chatgpt")):
++            self.assertEqual(result[0], 1, result)
++            self.assertNotIn(result[1].get("status"), ("resumed", "sent", "next_round_needed"), result)
++        self.assertEqual(self.host().commands, [])
++        with open(self.r.log_path, encoding="utf-8") as handle:
++            self.assertEqual(sum('"send_intent"' in line for line in handle), 1)
++
++    def test_S01_confirmed_send_crash_before_message(self):
++        p = CTX.Process(target=crash_after_send_success_worker, args=(self.root, self.script, self.reply_file(T1)))
++        run_procs([p])
++        self.assertEqual(p.exitcode, 9)                    # delivered and confirmed, "sent" message not written
++        self.restart()
++        before = self.snapshot()
++        code, res = call(self.r.advance, PID, site="chatgpt")
++        self.assert_refused((code, res), before)
++        intent = self.intents()[-1]
++        self.assertEqual([(b.get("kind"), b.get("message_id")) for b in res["recovery"]],
++                         [("unrecorded_confirmed_send", intent["message_id"])])
++        self.assert_refused(call(self.r.resume, PID), before)
++        # operator recovery: the delivered text, linked to the send (its hash must match the send's)
++        for label, content in (("bad", "SYNTH-NOT-WHAT-WAS-SENT"), ("good", T1)):
++            rec = {"kind": "message", "project_id": PID, "message_id": "m-rec-sent-" + label,
++                   "send_nonce": intent["nonce"], "sender": "muse", "turn_number": 1, "content": content,
++                   "status": "sent"}
++            path = os.path.join(self.tmp, "sent-%s.json" % label)
++            with open(path, "w", encoding="utf-8") as handle:
++                json.dump(rec, handle)
++            with contextlib.redirect_stdout(io.StringIO()):
++                self.assertEqual(self.run.file_log.main(["append", "--log", self.r.log_path, "--record-file", path]), 0)
++            self.restart()
++            if label == "bad":
++                self.assert_refused(call(self.r.resume, PID), self.snapshot())
++        self.assertEqual(call(self.r.resume, PID)[0], 0)
++        code, res = call(self.r.advance, PID, site="chatgpt")
++        self.assertEqual((code, res.get("status"), res.get("content")), (0, "next_round_needed", "SYNTH-REPLY-1"), res)
++        self.assertEqual(len(self.intents()), 1)                 # never resent
++        self.assert_clean()
++
++
++class AdapterEntryTests(_Gate):
++    def test_E01_direct_adapter_calls_on_a_blocked_project(self):
++        self.send(T1, "chatgpt")
++        self.send(T2, "muse")
++        self.crash_consume()
++        before = self.snapshot()
++        ad = self.r.adapter
++        for site in ("chatgpt", "muse"):
++            res = ad.send(site, "RC15-G-DIRECT", PID)
++            self.assertEqual((res.get("ok"), res.get("error"), res.get("delivery")),
++                             (False, "manual_recovery_required", "not_sent"), res)
++            res = ad.read_latest(site, PID)
++            self.assertEqual((res.get("ok"), res.get("error")), (False, "manual_recovery_required"), res)
++            self.assertNotIn("content", res)
++        self.assertEqual(self.host().commands, [])            # nothing dispatched, no Muse preflight either
++        self.assertEqual(self.snapshot(), before)
++
++    def test_E02_standalone_adapter_use_is_not_gated(self):
++        self.send(T1, "chatgpt")
++        self.crash_consume()                                   # PID is blocked
++        ad = self.r.adapter
++        self.assertTrue(ad.send("chatgpt", T3, "P-STANDALONE").get("ok"))   # no project record: diagnostics
++        res = ad.read_latest("chatgpt", "P-STANDALONE")
++        self.assertEqual((res.get("found"), res.get("content")), (True, "SYNTH-REPLY-3"), res)
++        self.assertTrue(ad.send("chatgpt", T3, "").get("ok"))
++
++
++class NormalRoundsTests(adv._Base):
++    def test_G13_normal_three_rounds_no_spurious_pause(self):
++        adv.AdvanceNativeTests.test_A01_three_rounds_through_advance(self)
++        self.assertEqual(self.r._project(PID)["status"], "DISCUSSING")
++        self.assertFalse([x for x in self.ledger() if x.get("kind") == "project_status"
++                          and x.get("status") in ("PAUSED", "PAUSED_UNCERTAIN")])
++
++
++
++class LockOrderTests(adv._Base):
++    def test_L01_lock_order_and_no_nested_acquisition(self):
++        sys.path.insert(0, os.path.join(self.root, "orchestrator"))
++        import locking
++        events, held = [], {}
++        lock = threading.Lock()
++        real_enter, real_release = locking.FileLock.__enter__, locking.FileLock.release
++
++        def rank(path):
++            if ".project-" in path:
++                return 0
++            if path.endswith(".tx.lock"):
++                return 1
++            return 2
++
++        def enter(self_):
++            tid = threading.get_ident()
++            with lock:
++                mine = held.setdefault(tid, [])
++                events.append(("acquire", self_.lock_path, list(mine)))
++            out = real_enter(self_)
++            with lock:
++                held[tid].append(self_.lock_path)
++            return out
++
++        def release(self_):
++            tid = threading.get_ident()
++            if self_._fd is not None:
++                with lock:
++                    if self_.lock_path in held.get(tid, []):
++                        held[tid].remove(self_.lock_path)
++            return real_release(self_)
++        locking.FileLock.__enter__, locking.FileLock.release = enter, release
++        try:
++            adv.AdvanceNativeTests.test_A01_three_rounds_through_advance(self)
++            # and a blocked project: resume and send refused by the gate
++            self.run.file_log.append_record(self.r.log_path, {
++                "kind": "adapter_op", "project_id": PID, "op": "read_latest", "nonce": "forged-l01",
++                "status": "ok", "mode": "native_host", "origin": ORIGINS["chatgpt"], "content": "SYNTH-L01",
++                "detail": "final:" + self.intents()[-1]["nonce"]})
++            call(self.r.resume, PID)
++            call(self.r.advance, PID, reply_file=self.reply_file(T2), site="muse")
++            call(self.r.advance, PID, site="chatgpt")
++        finally:
++            locking.FileLock.__enter__, locking.FileLock.release = real_enter, real_release
++        self.assertTrue(events)
++        for _, path, outer in events:
++            self.assertNotIn(path, outer, "lock taken twice: %s" % path)
++            for o in outer:
++                self.assertLess(rank(o), rank(path), "order: %s taken while holding %s" % (path, o))
++        self.assertTrue(any(rank(p) == 0 for _, p, _ in events) or os.environ.get("RUN_SOURCE"),
++                        "run.py takes the project lock")
++
++
++def run_named(source, names):
++    out = {}
++    for name in names:
++        proc = subprocess.run([sys.executable, os.path.abspath(__file__), name], capture_output=True, text=True,
++                              timeout=600, env=dict(os.environ, RUN_SOURCE=source))
++        out[name] = (proc.returncode == 0, proc.stdout + proc.stderr)
++    return out
++
++
++def _extract(zip_path, dest):
++    with zipfile.ZipFile(zip_path) as zf:
++        for n in zf.namelist():
++            if n.split("/")[0] in ("orchestrator", "transport", "approvals") and not n.endswith("/"):
++                zf.extract(n, dest)
++
++
++# Must FAIL on candidate 7 (the confirmed bypasses), with a marker of the defect.
++C7_DETECTING = {
++    "RecoveryGateTests.test_G01_send_same_site_after_crash": "'sent'",
++    "RecoveryGateTests.test_G02_send_other_site_after_crash": "'sent'",
++    "RecoveryGateTests.test_G03_read_other_site_after_crash": "next_round_needed",
++    "RecoveryGateTests.test_G04_resume_after_crash": "resumed",
++    "RecoveryGateTests.test_G05_send_after_refused_resume": "resumed",
++    "RecoveryGateTests.test_G06_gate_survives_repeated_restarts": "resumed",
++    "RecoveryGateTests.test_G07_older_consumption_not_hidden_by_newer_transaction": "next_round_needed",
++    "RecoveryGateTests.test_G08_multiple_unresolved_block_until_all_recovered": "resumed",
++    "RecoveryGateTests.test_G10a_consumption_racing_the_next_send": "'sent'",
++    "RecoveryGateTests.test_G10b_in_progress_reader_causes_no_spurious_pause": "manual_recovery_required",
++    "RecoveryGateTests.test_G11_incorrect_recovery_records_do_not_clear": "resumed",
++    "RecoveryGateTests.test_S01_confirmed_send_crash_before_message": "next_round_needed",
++    "AdapterEntryTests.test_E01_direct_adapter_calls_on_a_blocked_project": "message_sent",
++}
++
++
++@unittest.skipIf(os.environ.get("RUN_SOURCE"), "controls run against the repository package only")
++class PositiveControlCandidate7(unittest.TestCase):
++    def test_candidate_7_bypasses_are_detected(self):
++        if not os.path.isfile(C7_ZIP):
++            self.skipTest("candidate 7 ZIP not present (release directory)")
++        tmp = tempfile.mkdtemp(prefix="c8-c7-")
++        try:
++            _extract(C7_ZIP, tmp)
++            res = run_named(tmp, list(C7_DETECTING))
++        finally:
++            shutil.rmtree(tmp, ignore_errors=True)
++        missed = {n: out[-1500:] for n, (ok, out) in res.items() if ok or C7_DETECTING[n] not in out}
++        self.assertEqual(missed, {})
++
++
++# One part of the gate removed at a time: (file, anchor, replacement, test that must FAIL, marker).
++MUTATIONS = {
++    "send_guard_removed": [
++        ("orchestrator/run.py", "        blockers = self._recovery_blockers(project_id)  # gate: advance\n",
++         "        blockers = [] if reply_file else self._recovery_blockers(project_id)  # gate: advance\n"),
++        ("transport/adapter.py", "            blockers = self._recovery_blockers(project_id)  # gate: send (early)\n",
++         "            blockers = []  # gate: send (early)\n"),
++        ("transport/adapter.py", "                blockers = self._recovery_blockers(project_id)  # gate: send (atomic)\n",
++         "                blockers = []  # gate: send (atomic)\n"),
++        "RecoveryGateTests.test_G01_send_same_site_after_crash", "'sent'"],
++    "atomic_send_check_removed": [
++        ("transport/adapter.py", "                blockers = self._recovery_blockers(project_id)  # gate: send (atomic)\n",
++         "                blockers = []  # gate: send (atomic)\n"),
++        "RecoveryGateTests.test_G10a_consumption_racing_the_next_send", "'sent'"],
++    "read_guard_removed": [
++        ("orchestrator/run.py", "        blockers = self._recovery_blockers(project_id)  # gate: advance\n",
++         "        blockers = self._recovery_blockers(project_id) if reply_file else []  # gate: advance\n"),
++        ("transport/adapter.py", "            blockers = self._recovery_blockers(project_id)  # gate: read (early)\n",
++         "            blockers = []  # gate: read (early)\n"),
++        ("transport/adapter.py", "            blockers = self._recovery_blockers(project_id)  # gate: read (atomic)\n",
++         "            blockers = []  # gate: read (atomic)\n"),
++        "RecoveryGateTests.test_G03_read_other_site_after_crash", "next_round_needed"],
++    "adapter_early_checks_removed": [
++        ("transport/adapter.py", "            blockers = self._recovery_blockers(project_id)  # gate: send (early)\n",
++         "            blockers = []  # gate: send (early)\n"),
++        ("transport/adapter.py", "            blockers = self._recovery_blockers(project_id)  # gate: read (early)\n",
++         "            blockers = []  # gate: read (early)\n"),
++        "AdapterEntryTests.test_E01_direct_adapter_calls_on_a_blocked_project", "health"],
++    "resume_guard_removed": [
++        ("orchestrator/run.py", "        blockers = self._recovery_blockers(project_id)  # gate: resume\n",
++         "        blockers = []  # gate: resume\n"),
++        "RecoveryGateTests.test_G04_resume_after_crash", "resumed"],
++    "project_scope_reduced_to_latest_site_transaction": [
++        ("orchestrator/file_log.py", "    scope = consumptions  # project-wide: every consumption of the project\n",
++         "    scope = [c for c in consumptions if c['_latest_on_site']]  # project-wide: every consumption of the project\n"),
++        "RecoveryGateTests.test_G07_older_consumption_not_hidden_by_newer_transaction", "next_round_needed"],
++    "recovery_content_check_removed": [
++        ("orchestrator/file_log.py", "                   and _content_hash(m.get(\"content\") or \"\") == chash\n",
++         "                   and True\n"),
++        "RecoveryGateTests.test_G11_incorrect_recovery_records_do_not_clear", "resumed"],
++    "project_lock_removed": [
++        ("orchestrator/run.py", "        return FileLock(self.log_path + \".project-%s.lock\" % key, timeout=PROJECT_LOCK_TIMEOUT)\n",
++         "        import contextlib\n        return contextlib.nullcontext()\n"),
++        "RecoveryGateTests.test_G10b_in_progress_reader_causes_no_spurious_pause", "manual_recovery_required"],
++}
++
++
++@unittest.skipIf(os.environ.get("RUN_SOURCE"), "controls run against the repository package only")
++class MutationRecoveryGate(unittest.TestCase):
++    def test_each_removed_part_is_detected(self):
++        survived = {}
++        for label, spec in MUTATIONS.items():
++            edits, test, marker = spec[:-2], spec[-2], spec[-1]
++            tmp = tempfile.mkdtemp(prefix="c8-mut-")
++            try:
++                for d in ("orchestrator", "transport", "approvals"):
++                    shutil.copytree(os.path.join(PKG, d), os.path.join(tmp, d),
++                                    ignore=shutil.ignore_patterns("__pycache__", "state", "*.exe", "extension",
++                                                                  "native_host"))
++                for rel, old, new in edits:
++                    path = os.path.join(tmp, rel)
++                    with open(path, encoding="utf-8") as handle:
++                        src = handle.read().replace("\r\n", "\n")
++                    self.assertEqual(src.count(old), 1, "mutation anchor %s in %s" % (label, rel))
++                    with open(path, "w", encoding="utf-8") as handle:
++                        handle.write(src.replace(old, new))
++                (passed, output), = run_named(tmp, [test]).values()
++            finally:
++                shutil.rmtree(tmp, ignore_errors=True)
++            if passed or marker not in output:
++                survived[label] = (test, passed, output[-1500:])
++        self.assertEqual(survived, {}, "mutations not detected")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/transport/adapter.py b/transport/adapter.py
+index d486f59..bc07779 100644
+--- a/transport/adapter.py
++++ b/transport/adapter.py
+@@ -333,6 +333,12 @@ class Adapter:
+         returned as usable.
+         """
+         nonce = secrets.token_hex(8)
++        # RC15 candidate 8: a collaboration project with an unresolved consumption or
++        # an unrecorded confirmed send reads nothing (no command is dispatched).
++        if project_id:
++            blockers = self._recovery_blockers(project_id)  # gate: read (early)
++            if blockers:
++                return {"ok": False, "error": "manual_recovery_required", "recovery": blockers, "nonce": nonce}
+         if self.mode == "browser_task" or not self.native_host_connected():
+             return {"ok": False, "mode": self.mode,
+                     "error": "native_host_not_connected",
+@@ -384,6 +390,11 @@ class Adapter:
+         except TimeoutError:
+             return {"ok": False, "error": "transaction_lock_timeout", "nonce": nonce}
+         try:
++            # RC15 candidate 8: the gate again, inside the transaction lock (atomic with
++            # the consumption record): nothing is consumed while the project is blocked.
++            blockers = self._recovery_blockers(project_id)  # gate: read (atomic)
++            if blockers:
++                return {"ok": False, "error": "manual_recovery_required", "recovery": blockers, "nonce": nonce}
+             refusal = self._reply_refusal(project_id, site, reply_to, env)
+             if refusal == "reply_already_consumed":
+                 self._record_op(project_id, "read_latest", nonce, "not_found", detail=refusal)
+@@ -423,6 +434,15 @@ class Adapter:
+                 "strategy": env.get("strategy"),
+                 "nonce": nonce}
+ 
++    def _recovery_blockers(self, project_id):
++        """RC15 candidate 8: the project-wide recovery gate (file_log.recovery_blockers)
++        for a collaboration project; standalone use (no project id, or no project
++        record) is never blocked. An unreadable ledger is left to the existing
++        integrity handling (read: ledger_integrity_unknown, no content; send: the
++        send_intent cannot be written, nothing is dispatched)."""
++        blockers = file_log.project_recovery_blockers(self.log_path, project_id) if project_id else []
++        return [b for b in blockers if b.get("kind") != "ledger_integrity_unknown"]
++
+     def _tx_lock(self):
+         """The ledger's transaction lock: held while a final reply is consumed and
+         while a new send_intent is written. Test hook: TX_LOCK_TIMEOUT."""
+@@ -546,6 +566,13 @@ class Adapter:
+         """
+         if not text or not text.strip():
+             return {"ok": False, "error": "empty_text"}
++        # RC15 candidate 8: a blocked collaboration project sends nothing: no preflight,
++        # no send_intent, no command. Checked again under the transaction lock below.
++        if project_id:
++            blockers = self._recovery_blockers(project_id)  # gate: send (early)
++            if blockers:
++                return {"ok": False, "error": "manual_recovery_required", "delivery": "not_sent",
++                        "recovery": blockers}
+         # Fail closed before creating a send intent if Muse's content script
+         # cannot answer a read-only probe (e.g., after extension reload).
+         # This is only a pre-dispatch gate; post-dispatch uncertainty remains
+@@ -567,13 +594,20 @@ class Adapter:
+         content_hash = _sha256(text)
+         # RC15 candidate 7: a new transaction begins under the transaction lock
+         # (see read_latest). Timeout -> nothing recorded, nothing dispatched.
++        # RC15 candidate 8: the recovery gate is checked inside the same lock, so a reply
++        # consumed concurrently (before this send_intent) always blocks this send.
+         try:
+             with self._tx_lock():
+-                file_log.send_intent(self.log_path, project_id, message_id, nonce,
+-                                     content_hash, len(text), extra={"site": site})
++                blockers = self._recovery_blockers(project_id)  # gate: send (atomic)
++                if not blockers:
++                    file_log.send_intent(self.log_path, project_id, message_id, nonce,
++                                         content_hash, len(text), extra={"site": site})
+         except TimeoutError:
+             return {"ok": False, "error": "transaction_lock_timeout", "delivery": "not_sent",
+                     "message_id": message_id, "nonce": nonce}
++        if blockers:
++            return {"ok": False, "error": "manual_recovery_required", "delivery": "not_sent",
++                    "recovery": blockers}
+         if self.mode == "browser_task" or not self.native_host_connected():
+             self._record_op(project_id, "send", nonce, "handoff",
+                             detail="native_host_not_connected")
+diff --git a/transport/extension/README.md b/transport/extension/README.md
+index 97a9e92..3c5b19f 100644
+--- a/transport/extension/README.md
++++ b/transport/extension/README.md
+@@ -1,4 +1,4 @@
+-# Agent Relay Browser Adapter — Chrome 扩展（RC15 Candidate 7，扩展版本 1.0.7）
++# Agent Relay Browser Adapter — Chrome 扩展（RC15 Candidate 8，扩展版本 1.0.8）
+ 
+ > **用户授权(Candidate 4)**:只有用户在扩展弹窗(`popup.html`)里点"授权当前聊天"的那个聊天才会被读取或发送;唯一标签页、Host 给的 `tab_id`、内容脚本主动发来的消息都不再是授权。内容脚本在未授权页面完全休眠。设计见 `docs/AUTHORIZATION-MODEL.md`,用户步骤见 `docs/USER-GUIDE-zh.md` / `USER-GUIDE-en.md`。
+ >
+diff --git a/transport/extension/manifest.json b/transport/extension/manifest.json
+index fc74d32..a5deede 100644
+--- a/transport/extension/manifest.json
++++ b/transport/extension/manifest.json
+@@ -1,7 +1,7 @@
+ {
+     "manifest_version":  3,
+     "name":  "Agent Relay Browser Adapter",
+-    "version":  "1.0.7",
++    "version":  "1.0.8",
+     "description":  "Agent Relay skill Ã§Å¡â€žÃ¦ÂµÂÃ¨Â§Ë†Ã¥â„¢Â¨Ã©â‚¬Å¡Ã¤Â¿Â¡Ã§Å½Â¯Ã¨Å â€šÃ¯Â¼Å¡Ã¥Å“Â¨Ã¥Â·Â²Ã§â„¢Â»Ã¥Â½â€¢Ã§Å¡â€ž ChatGPT / Muse Ã¦Â â€¡Ã§Â­Â¾Ã©Â¡ÂµÃ©â€¡Å’Ã¥ÂÅ¡Ã¥ÂÅ½Ã¥ÂÂ° DOM Ã¦â€Â¶Ã¥Ââ€˜Ã¯Â¼Å’Ã¤Â¸ÂÃ¦Å Â¢Ã¥â€°ÂÃ¥ÂÂ°Ã£â‚¬ÂÃ¤Â¸ÂÃ§Â¢Â°Ã©â€Â®Ã§â€ºËœÃ©Â¼Â Ã¦Â â€¡Ã£â‚¬â€šÃ¥ÂÂªÃ¨Â¯Â»Ã£â‚¬ÂÃ¥ÂÂªÃ¥Ââ€˜Ã£â‚¬ÂÃ¥ÂÂªÃ¦Â£â‚¬Ã¦Âµâ€¹Ã§Å Â¶Ã¦â‚¬ÂÃ¢â‚¬â€Ã¢â‚¬â€Ã¤Â¸ÂÃ¥ÂÅ¡Ã¥Ë†Â«Ã§Å¡â€žÃ£â‚¬â€š",
+     "key":  "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqka7LGFJjMNqZjjyHK3pS4mFWkVEOsmoC+xOP2QUpCbL8+lFq+a3iFznqVeJl9UhKTBJS2yo3RvKmOyag3vJFIghlIr+4fJNoIrh4fCRC+ws3S0Qqlh1P8P5IESvcB+4myCc9T+rCAzks8a6MIiWjsicV9OLtamzGPdzu9uKxwE4Rto8ikXHR3EN9Uc7EWyiYFcjo8GLoqSBA6G53FK+BU/NNJF+QTLXrho5Jga4S+TFzBlN3pv1k2ZZolnOUmYQxWBiN4A+9uoxciMAK3QbQ59ozqVXKY5Ye5FOo6K6VSouq2dOQC29fw0fi4u1skM9w4ftPQcH+7aMKmbt+kzlBwIDAQAB",
+     "permissions":  [
+@@ -33,5 +33,5 @@
+                                 "all_frames":  false
+                             }
+                         ],
+-    "version_name":  "RC15-candidate-7"
++    "version_name":  "RC15-candidate-8"
+ }
+\ No newline at end of file
