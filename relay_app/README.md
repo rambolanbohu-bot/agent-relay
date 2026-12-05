@@ -29,6 +29,31 @@ Release: HOLD.**
 Chrome profile. Agent Relay itself only reads and writes in the chat tabs you bound, and only
 with three tools. Click **Disconnect** when you are done.
 
+## Identity and @ (since the first-experience fixes)
+
+- Every message sent into a chat starts with a header: sender (always the Agent Relay
+  coordinator, optionally "forwarding a question from X"), recipient `@Name (role)`, round,
+  message type, the participant list, the question and the goal. Other agents' text is quoted
+  with its real sender, e.g. `【ChatGPT Plus（总指挥） · 第1轮发言】`.
+- A reply's sender is the bound chat it came from, never a name the model writes. The ledger
+  records `sender`, `sender_name`, `sender_role`, `recipient`, `round`, `msg_type`,
+  `asked_by`, `mentions` and `reply_to_nonce`; user input is a separate `user_input` record.
+  The console, the history and the Markdown export show the same identities.
+- **@:** an agent (or you, in the input bar) writes `@Name: question` or `@所有Agent` / `@All`.
+  Only exact participant names count; anything else is ignored (for users it is refused). The
+  next round then goes only to the @-mentioned agents (a directed round), with the question and
+  the asker's latest position. Each pair of agents can forward at most 2 questions per
+  discussion, and the round limit still applies, so @ ping-pong cannot loop. The first round of
+  Independent review stays blind.
+- **New-chat URLs:** a chat bound at a new-chat page (for example `https://chatgpt.com/`)
+  gets a conversation URL after the first message. Agent Relay follows that change only in the
+  same tab, only from a new-chat URL to a conversation URL on the same site that no other agent
+  holds, and only if that tab's last user message is the text it just sent. Any other change is
+  treated as a chat switch and refused.
+- **Missing replies:** a missing reply pauses the discussion (Resume keeps waiting; nothing is
+  re-sent). Only the user can remove an agent. A final solution needs at least two
+  participants' replies.
+
 ## Modes
 
 | Mode | What happens |
@@ -96,7 +121,14 @@ python relay_app/tests/e2e_chrome.py --chrome <chrome>   # real Chrome + real MC
 ```
 
 Results on this branch:
-- **`test_engine` 9/9:** 2 and 3 agents (two chats of the same platform), all three modes, review
+- **First-experience fixes:** `test_engine` 13/13 (adds identity, agent @, user @, Chinese)
+  and `test_browser` 8/8 (adds the new-chat URL change: followed when verified; refused for
+  another chat, an unverified text, a URL held by another agent, a non-new start URL). The E2E
+  run uses a ChatGPT-like page at `/` that changes to `/c/<id>` after the first message, and
+  an @ question from agent A in round 1. Results: URL followed, a directed round 2 for Muse
+  only, the identity header visible in the chat text, both discussions completed. Screenshots
+  are in `tests/evidence/console-*.png` (zh and en).
+- **`test_engine` 9/9 (first version):** 2 and 3 agents (two chats of the same platform), all three modes, review
   isolation, convergence, round limit, End & synthesize, continuing after completion, requirements,
   pause/resume/stop, dropping an unresponsive agent, crash → Recover → resume without resending, an
   uncertain send never resent, context limited to the others' latest positions.

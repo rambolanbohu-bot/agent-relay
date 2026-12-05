@@ -58,9 +58,12 @@ def find_entry(data_dir):
 
 
 class Browser:
-    def __init__(self, agents, platforms, ledger_path, file_log, send_confirm_s=20.0, stable_s=2.0):
-        """agents(): {agent_id: agent dict with 'url' and 'platform'} (live view of the registry)."""
-        self.agents, self.platforms = agents, platforms
+    def __init__(self, agents, platforms, ledger_path, file_log, send_confirm_s=20.0, stable_s=2.0,
+                 rebind=None):
+        """agents(): {agent_id: agent dict with 'url' and 'platform'} (live view of the registry);
+        rebind(agent_id, new_url): persists a verified new-chat -> conversation URL change."""
+        self.agents, self.platforms, self.rebind = agents, platforms, rebind
+        self.pins, self.events = {}, []          # agent_id -> MCP page id of its tab (this connection)
         self.ledger_path, self.file_log = ledger_path, file_log
         self.send_confirm_s, self.stable_s = send_confirm_s, stable_s
         self.client, self.mode, self.error = None, None, None
@@ -104,6 +107,7 @@ class Browser:
                 except Exception:
                     pass
             self.client, self.mode = None, None
+            self.pins = {}                       # page ids belong to one MCP connection
 
     def connected(self):
         return self.client is not None and self.client.alive()
@@ -130,12 +134,25 @@ class Browser:
 
     def bindable_tabs(self):
         """Open tabs on known AI platforms only (other tabs are not shown or stored)."""
+        bound = {a["url"]: aid for aid, a in self.agents().items()}
+        pinned = {pid: aid for aid, pid in self.pins.items()}
         out = []
-        for _, url in self.pages():
+        for pid, url in self.pages():
             key = P.platform_for_url(self.platforms, url)
             if key:
-                out.append({"url": url, "platform": key})
+                out.append({"page": pid, "url": url, "platform": key, "new_chat": P.classify(self.platforms[key], url) == "new",
+                            "bound_to": pinned.get(pid) or bound.get(url)})
         return out
+
+    def pin(self, agent_id, page):
+        """Bind an agent to the exact tab the user picked (needed for new-chat pages, whose URL changes)."""
+        a, _ = self._agent(agent_id)
+        if dict(self.pages()).get(page) != a["url"]:
+            raise Refused("chat_tab_not_found")
+        for other, pid in list(self.pins.items()):
+            if pid == page and other != agent_id:
+                raise Refused("tab_bound_to_another_agent")
+        self.pins[agent_id] = page
 
     def _agent(self, agent_id):
         a = self.agents().get(agent_id)
@@ -146,16 +163,55 @@ class Browser:
             raise Refused("platform_not_configured")
         return a, cfg
 
-    def page_id(self, agent_id):
-        a, _ = self._agent(agent_id)
-        ids = [pid for pid, url in self.pages() if url == a["url"]]
+    def page_id(self, agent_id, expect=None):
+        """The agent's tab. A new-chat page (e.g. https://chatgpt.com/) becomes a conversation
+        URL after the first message; the binding follows it ONLY in the same tab (pinned page
+        id), from a new-chat URL to a conversation URL on the same site that no other agent
+        holds, and only when that tab's last user message is the text we sent (`expect`).
+        Any other URL change is a chat switch: refused, never guessed."""
+        a, cfg = self._agent(agent_id)
+        pages = dict(self.pages())
+        pin = self.pins.get(agent_id)
+        if pin is not None and pin in pages:
+            url = pages[pin]
+            if url == a["url"]:
+                return pin
+            if self._transition_ok(agent_id, a, cfg, url):
+                if expect is not None:
+                    st = _json_of(self._call("evaluate_script", {"pageId": pin, "function": P.state(cfg)}, agent_id))
+                    if st.get("last_user") and norm(st["last_user"]) == norm(expect):
+                        old = a["url"]
+                        if self.rebind:
+                            self.rebind(agent_id, url)
+                        self.events.append({"t": time.time(), "agent": agent_id, "event": "chat_url_followed",
+                                            "from": P.split_url(old)[1], "to": P.split_url(url)[1]})
+                        return pin
+                raise Refused("chat_url_changed_unverified")
+            self.pins.pop(agent_id, None)        # this tab now shows another chat: never used
+        ids = [pid for pid, url in pages.items() if url == a["url"]]
         if len(ids) != 1:
             raise Refused("chat_tab_not_found" if not ids else "chat_tab_ambiguous")
+        if ids[0] in self.pins.values():
+            raise Refused("tab_bound_to_another_agent")
+        self.pins[agent_id] = ids[0]
         return ids[0]
 
-    def script(self, agent_id, fn, arg=None):
+    def _transition_ok(self, agent_id, a, cfg, url):
+        old_origin, _ = P.split_url(a["url"])
+        new_origin, _ = P.split_url(url)
+        if old_origin != new_origin or P.classify(cfg, a["url"]) != "new" or P.classify(cfg, url) != "chat":
+            return False
+        return not any(o["url"] == url for aid, o in self.agents().items() if aid != agent_id)
+
+    def _last_sent(self, agent_id, project_id):
+        sends = [r for r in self.file_log.read_records(self.ledger_path)
+                 if r.get("kind") == "message" and r.get("status") == "sent" and r.get("project_id") == project_id
+                 and r.get("recipient") == agent_id]
+        return sends[-1] if sends else None
+
+    def script(self, agent_id, fn, arg=None, expect=None):
         _, cfg = self._agent(agent_id)
-        pid = self.page_id(agent_id)
+        pid = self.page_id(agent_id, expect)
         out = self._call("evaluate_script", {"pageId": pid, "function": fn(cfg, arg)}, agent_id)
         return pid, _json_of(out)
 
@@ -180,8 +236,9 @@ class Browser:
 
     def _send(self, cmd):
         agent_id, text = cmd["site"], cmd["text"]
+        prev = self._last_sent(agent_id, cmd.get("session_id"))
         try:                                   # nothing typed yet: a refusal is definitely not sent
-            pid, st = self.script(agent_id, P.insert, text)
+            pid, st = self.script(agent_id, P.insert, text, expect=prev and prev.get("content"))
         except Refused as error:
             return {"ok": False, "error": "no_tab_for_site:" + str(error), "delivery": "not_sent"}
         if not st.get("ok"):
@@ -194,10 +251,11 @@ class Browser:
             return {"ok": True, "delivery": "uncertain", "error": "submit_unconfirmed"}
         deadline = time.monotonic() + self.send_confirm_s
         while time.monotonic() < deadline:
-            try:
-                _, now = self.script(agent_id, P.state)
+            try:                               # the page may be navigating (new chat -> conversation)
+                _, now = self.script(agent_id, P.state, expect=text)
             except Refused:
-                break
+                time.sleep(0.5)
+                continue
             if now["user_turns"] > before and norm(now["last_user"]) == norm(text):
                 return {"ok": True, "delivery": "message_sent", "message_id": "mcp-" + cmd["nonce"]}
             time.sleep(0.5)
@@ -205,20 +263,19 @@ class Browser:
 
     def _read_latest(self, cmd):
         agent_id = cmd["site"]
-        _, a = self.script(agent_id, P.state)
+        last = self._last_sent(agent_id, cmd.get("session_id"))
+        expect = last and last.get("content")
+        _, a = self.script(agent_id, P.state, expect=expect)
         if not a.get("reply"):
             return {"found": False}
         time.sleep(self.stable_s)
-        _, b = self.script(agent_id, P.state)
+        _, b = self.script(agent_id, P.state, expect=expect)
         if not b.get("reply"):
             return {"found": False}
         # bound to our send only if the page's last user turn is exactly the text we sent
         reply_to = None
-        sends = [r for r in self.file_log.read_records(self.ledger_path)
-                 if r.get("kind") == "message" and r.get("status") == "sent" and r.get("project_id") == cmd.get("session_id")
-                 and r.get("recipient") == agent_id]
-        if sends and norm(b["last_user"]) == norm(sends[-1].get("content")):
-            reply_to = sends[-1].get("send_nonce")
+        if last and norm(b["last_user"]) == norm(expect):
+            reply_to = last.get("send_nonce")
         streaming = bool(a["streaming"] or b["streaming"] or a["reply"] != b["reply"])
         return {"found": True, "content": b["reply"], "streaming": streaming, "reply_to_nonce": reply_to,
                 "strategy": "mcp_evaluate_script"}

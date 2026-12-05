@@ -7,10 +7,15 @@
   },
   "bindable_tabs": 4,
   "agents_added": 3,
+  "agent_a_bound_to_new_chat": true,
   "two_agents": {
     "status": "completed",
-    "rounds": 2,
+    "rounds": 3,
     "final_has_sections": true,
+    "agent_status": {
+      "ChatGPT A": "done",
+      "Muse B": "done"
+    },
     "agreed": [
       "start with a pilot"
     ],
@@ -20,20 +25,47 @@
     "dropped": {},
     "blockers": [],
     "duplicate_sends": [],
-    "replies": 4,
+    "replies": 5,
     "events": [
       "running",
-      "round 1",
-      "round 2",
+      "round 1 (full: ChatGPT A, Muse B)",
+      "round 2 (directed: Muse B)",
+      "round 3 (full: ChatGPT A, Muse B)",
       "rounds finished (converged)",
       "final solution ready"
     ]
   },
+  "new_chat_url_followed": {
+    "agent_a_url_now": "/c/conv-v9hh34",
+    "events": [
+      {
+        "event": "chat_url_followed",
+        "from": "/",
+        "to": "/c/conv-v9hh34"
+      }
+    ]
+  },
+  "directed_round": [
+    [
+      "agent-a09554",
+      [
+        "agent-e5d8aa"
+      ],
+      2,
+      "reply"
+    ]
+  ],
+  "chat_shows_identity": true,
   "three_agents_pause": "paused",
   "three_agents_debate": {
     "status": "completed",
     "rounds": 2,
     "final_has_sections": true,
+    "agent_status": {
+      "ChatGPT A": "done",
+      "Muse B": "done",
+      "ChatGPT C": "done"
+    },
     "agreed": [
       "start with a pilot"
     ],
@@ -45,10 +77,10 @@
     "duplicate_sends": [],
     "replies": 6,
     "events": [
+      "pause requested",
       "paused",
       "running",
-      "round 1",
-      "round 2",
+      "round 2 (full: ChatGPT A, Muse B, ChatGPT C)",
       "rounds finished (converged)",
       "final solution ready"
     ]

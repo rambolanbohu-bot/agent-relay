@@ -9,6 +9,7 @@ other tabs, cookies, storage or credentials.
 """
 import json
 import os
+import re
 
 _ROLE = lambda r: ["[data-message-author-role='%s']" % r, "[data-author-role='%s']" % r,  # noqa: E731
                    "[data-role='%s']" % r, "[data-sender='%s']" % r,
@@ -16,20 +17,24 @@ _ROLE = lambda r: ["[data-message-author-role='%s']" % r, "[data-author-role='%s
 
 BUILTIN = {
     "chatgpt": {"name": "ChatGPT", "hosts": ["chatgpt.com"], "verified": False,
+                "new_chat": [r"^/(\?.*)?$", r"^/g/[^/]+/?(\?.*)?$"], "chat": [r"^/c/[\w-]+", r"^/g/[^/]+/c/[\w-]+"],
                 "composer": ["#prompt-textarea", "form textarea", "[contenteditable='true']"],
                 "stop": ["button[data-testid='stop-button']", "button[aria-label='Stop']",
                          "button[aria-label='Stop generating']", "button[aria-label='停止']",
                          "button[aria-label='停止生成']"],
                 "user": _ROLE("user"), "assistant": _ROLE("assistant")},
     "muse": {"name": "Muse", "hosts": ["muse.ai"], "verified": False,
+             "new_chat": [r"^/(new|chat)?/?(\?.*)?$"], "chat": [r"^/(chat|c)/[\w-]+"],
              "composer": ["textarea", "[contenteditable='true']"],
              "stop": ["button[aria-label='Stop']", "button[aria-label='停止']"],
              "user": _ROLE("user"), "assistant": _ROLE("assistant")},
     "claude": {"name": "Claude", "hosts": ["claude.ai"], "verified": False,
+               "new_chat": [r"^/new/?(\?.*)?$", r"^/(\?.*)?$"], "chat": [r"^/chat/[\w-]+"],
                "composer": ["div[contenteditable='true'].ProseMirror", "[contenteditable='true']"],
                "stop": ["button[aria-label='Stop response']", "[data-is-streaming='true']"],
                "user": ["[data-testid='user-message']"], "assistant": [".font-claude-response"]},
     "gemini": {"name": "Gemini", "hosts": ["gemini.google.com"], "verified": False,
+               "new_chat": [r"^/app/?(\?.*)?$", r"^/(\?.*)?$"], "chat": [r"^/app/[0-9a-f]{8,}"],
                "composer": ["rich-textarea [contenteditable='true']", "[contenteditable='true']"],
                "stop": ["button[aria-label='Stop response']"],
                "user": ["user-query"], "assistant": ["model-response"]},
@@ -52,6 +57,26 @@ def platform_for_url(platforms, url):
     for key, cfg in platforms.items():
         if any(host == h or host.endswith("." + h) for h in cfg.get("hosts", [])):
             return key
+    return None
+
+
+def split_url(url):
+    m = re.match(r"^(https?)://([^/?#]+)(.*)$", url or "")
+    if not m:
+        return None, None
+    return m.group(1) + "://" + m.group(2), (m.group(3) or "/")
+
+
+def classify(cfg, url):
+    """'new' (a new-chat landing page whose URL changes on the first message), 'chat' (one
+    conversation) or None."""
+    _, path = split_url(url)
+    if path is None:
+        return None
+    if any(re.match(p, path) for p in cfg.get("new_chat", [])):
+        return "new"
+    if any(re.match(p, path) for p in cfg.get("chat", [])):
+        return "chat"
     return None
 
 

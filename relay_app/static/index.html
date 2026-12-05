@@ -1,106 +1,131 @@
 <!doctype html>
-<html lang="en" data-theme="light">
+<html lang="zh-CN" data-theme="light">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Agent Relay</title>
 <link rel="stylesheet" href="/vendor/pico.min.css">
 <style>
-  body > main { max-width: 1200px; }
-  .grid-2 { display: grid; grid-template-columns: 360px 1fr; gap: 1.5rem; }
-  @media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } }
-  .pill { display: inline-block; padding: .1rem .55rem; border-radius: 1rem; font-size: .8rem; background: #eef; }
-  .ok { background: #d8f5d8; } .bad { background: #fde0e0; } .warn { background: #fff1c9; }
-  .agent { border: 1px solid #ddd; border-radius: .5rem; padding: .5rem .75rem; margin-bottom: .5rem; }
-  .agent small { display: block; color: #666; overflow-wrap: anywhere; }
-  .reply { border-left: 3px solid #99c; padding-left: .75rem; margin: .5rem 0 1rem; }
-  .reply .md { max-height: 22rem; overflow: auto; }
-  .row { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }
-  .row > * { margin-bottom: 0; }
-  #final .md { border: 2px solid #6a6; border-radius: .5rem; padding: 1rem; }
-  details > summary { cursor: pointer; }
-  .events { font-size: .8rem; color: #555; max-height: 10rem; overflow: auto; }
-  button.small { padding: .25rem .6rem; font-size: .85rem; width: auto; }
+  body > main { max-width: 1280px; padding-top: .5rem; }
+  nav { margin-bottom: .5rem; }
+  .cols { display: grid; grid-template-columns: 340px 1fr; gap: 1.25rem; }
+  @media (max-width: 900px) { .cols { grid-template-columns: 1fr; } }
+  .pill { display: inline-block; padding: .05rem .55rem; border-radius: 1rem; font-size: .78rem; background: #eef1f6; white-space: nowrap; }
+  .ok { background: #d9f4dc; } .bad { background: #fde1e1; } .warn { background: #fff0c4; } .busy { background: #dde9ff; }
+  .note { padding: .55rem .75rem; border-radius: .5rem; margin: .5rem 0; font-size: .9rem; }
+  .steps { display: flex; gap: .4rem; flex-wrap: wrap; margin: 0 0 1rem; padding: 0; list-style: none; }
+  .steps li { font-size: .82rem; padding: .2rem .6rem; border-radius: 1rem; background: #f1f3f6; }
+  .steps li.done { background: #d9f4dc; }
+  .av { width: 2rem; height: 2rem; border-radius: 50%; color: #fff; display: inline-flex; align-items: center; justify-content: center; font-weight: 700; flex: none; }
+  .agent { display: flex; gap: .6rem; align-items: center; border: 1px solid #e3e6ea; border-radius: .6rem; padding: .45rem .6rem; margin-bottom: .45rem; }
+  .agent .meta { flex: 1; min-width: 0; } .agent .meta small { display: block; color: #6b7280; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; } .row > * { margin-bottom: 0; }
+  button.small, a.small { padding: .25rem .65rem; font-size: .85rem; width: auto; margin-bottom: 0; }
+  .chips { display: flex; gap: .4rem; flex-wrap: wrap; margin: .5rem 0; }
+  .chip { display: inline-flex; gap: .35rem; align-items: center; border: 1px solid #e3e6ea; border-radius: 1rem; padding: .15rem .55rem .15rem .2rem; font-size: .85rem; }
+  .chip .av { width: 1.4rem; height: 1.4rem; font-size: .7rem; }
+  .stream { display: flex; flex-direction: column; gap: .7rem; margin-top: .75rem; }
+  .msg { display: flex; gap: .55rem; align-items: flex-start; }
+  .msg .bubble { flex: 1; border: 1px solid #e3e6ea; border-radius: .7rem; padding: .5rem .8rem; background: #fff; min-width: 0; }
+  .msg.user { flex-direction: row-reverse; } .msg.user .bubble { background: #eef6ff; }
+  .msg .who { font-size: .85rem; margin-bottom: .2rem; } .msg .who b { margin-right: .3rem; }
+  .msg .who .sub { color: #6b7280; }
+  .msg .md { overflow-wrap: anywhere; } .msg .md > :last-child { margin-bottom: 0; }
+  .sys { font-size: .8rem; color: #6b7280; text-align: center; }
+  .sys details { display: inline-block; text-align: left; } .sys pre { white-space: pre-wrap; font-size: .75rem; max-height: 18rem; overflow: auto; }
+  #final .md { border: 2px solid #4caf50; border-radius: .6rem; padding: .9rem 1rem; background: #fbfffb; }
+  .bar { background: #fff; padding: .6rem 0; border-top: 1px solid #eee; margin-top: .75rem; }
+  .mention { color: #2563eb; font-weight: 600; }
+  .muted { color: #6b7280; font-size: .85rem; }
+  fieldset label { display: inline-flex; margin-right: 1rem; }
 </style>
 </head>
 <body>
 <main class="container">
-  <nav><ul><li><strong>Agent Relay</strong> <small>multi-agent collaboration</small></li></ul>
-       <ul><li id="conn"></li></ul></nav>
+  <nav>
+    <ul><li><strong>Agent Relay</strong> <span class="muted" data-t="tagline"></span></li></ul>
+    <ul><li id="conn"></li><li><button class="small outline" id="lang"></button></li></ul>
+  </nav>
+  <ol class="steps" id="steps"></ol>
 
   <article id="connect-box" hidden>
-    <h4>Connect your Chrome</h4>
-    <ol>
-      <li>Use Chrome 144 or newer. Open <code>chrome://inspect/#remote-debugging</code> and turn on remote debugging.</li>
-      <li>Click <b>Connect</b> below, then click <b>Allow</b> in the dialog Chrome shows.</li>
-    </ol>
-    <p class="warn" style="padding:.5rem"><b>Access notice:</b> while connected, the Chrome DevTools connection could
-      control every tab of this Chrome profile. Agent Relay itself only touches the chat tabs you bind below, and only
-      reads their messages and writes into their message box. Click <b>Disconnect</b> when you are done, and turn remote
-      debugging off again in <code>chrome://inspect</code> if you like.</p>
+    <h5 data-t="connect_title"></h5>
+    <ol><li data-t="connect_1"></li><li data-t="connect_2"></li></ol>
+    <p class="note warn" data-t="access_notice"></p>
     <div class="row">
-      <button id="btn-connect">Connect</button>
-      <input id="connect-url" placeholder="optional: http://127.0.0.1:9222 (test browser)" style="max-width:22rem">
+      <button id="btn-connect" data-t="connect"></button>
+      <details style="margin:0"><summary class="muted" data-t="advanced"></summary>
+        <input id="connect-url" placeholder="http://127.0.0.1:9222" style="max-width:20rem"></details>
     </div>
-    <p id="connect-err" class="bad" hidden></p>
+    <p id="connect-err" class="note bad" hidden></p>
   </article>
 
-  <div class="grid-2">
+  <div class="cols">
     <section>
-      <h4>Agents</h4>
+      <h5 data-t="agents"></h5>
       <div id="agents"></div>
+      <div id="found"></div>
       <details id="add-agent">
-        <summary>Add / bind an agent</summary>
-        <label>Open AI chat tab <select id="tab"><option value="">— pick an open chat tab —</option></select></label>
-        <button class="small secondary" id="btn-tabs">Refresh tabs</button>
-        <label>or paste the chat URL <input id="a-url" placeholder="https://chatgpt.com/c/…"></label>
-        <label>Platform <select id="a-platform"></select></label>
-        <label>Name <input id="a-name" placeholder="e.g. ChatGPT Plus"></label>
-        <label>Role (optional) <input id="a-role" placeholder="e.g. architect, critic, cost reviewer"></label>
-        <button id="btn-add">Save agent</button>
-        <small>Use a new, non-sensitive chat for each agent. Agent Relay works only in that exact chat.</small>
+        <summary data-t="add_manual"></summary>
+        <label><span data-t="chat_url"></span><input id="a-url" placeholder="https://chatgpt.com/c/…"></label>
+        <label><span data-t="platform"></span><select id="a-platform"></select></label>
+        <label><span data-t="name"></span><input id="a-name"></label>
+        <label><span data-t="role"></span><input id="a-role" data-tp="role_ph"></label>
+        <button id="btn-add" data-t="save"></button>
       </details>
-      <h4 style="margin-top:1.5rem">History</h4>
+      <p class="muted" data-t="new_chat_hint"></p>
+      <h5 data-t="history"></h5>
       <div id="history"></div>
     </section>
 
     <section>
       <article id="new">
-        <h4>New discussion</h4>
-        <label>Question <textarea id="q" rows="4" placeholder="What should the agents work on?"></textarea></label>
-        <label>Goal (optional) <input id="goal" placeholder="e.g. an executable plan within 2 weeks"></label>
-        <div class="grid">
-          <label>Mode <select id="mode"></select></label>
-          <label>Max rounds <input id="rounds" type="number" min="1" max="10" value="3"></label>
-          <label>Max minutes <input id="minutes" type="number" min="1" max="240" value="30"></label>
-        </div>
-        <fieldset id="pick"><legend>Participants (2 or more)</legend></fieldset>
-        <label>Writes the final solution <select id="syn"></select></label>
-        <button id="btn-start">Start discussion</button>
-        <p id="start-err" class="bad" hidden></p>
+        <h5 data-t="new_discussion"></h5>
+        <label><span data-t="question"></span><textarea id="q" rows="4" data-tp="question_ph"></textarea></label>
+        <label><span data-t="mode"></span><select id="mode"></select></label>
+        <small class="muted" id="mode-help"></small>
+        <fieldset id="pick"></fieldset>
+        <details><summary data-t="advanced"></summary>
+          <label><span data-t="goal"></span><input id="goal" data-tp="goal_ph"></label>
+          <div class="grid">
+            <label><span data-t="max_rounds"></span><input id="rounds" type="number" min="1" max="10" value="3"></label>
+            <label><span data-t="max_minutes"></span><input id="minutes" type="number" min="1" max="240" value="30"></label>
+            <label><span data-t="reply_timeout"></span><input id="timeout" type="number" min="30" max="1800" value="300"></label>
+          </div>
+          <div class="grid">
+            <label><span data-t="disc_lang"></span><select id="dlang"><option value="auto" data-t="lang_auto"></option><option value="zh">中文</option><option value="en">English</option></select></label>
+            <label><span data-t="synthesizer"></span><select id="syn"></select></label>
+            <label><span data-t="context"></span><input id="ctx" type="number" min="300" max="6000" step="100" value="1800"></label>
+          </div>
+        </details>
+        <button id="btn-start" data-t="start"></button>
+        <p id="start-err" class="note bad" hidden></p>
       </article>
 
       <article id="disc" hidden>
-        <header class="row">
-          <strong id="d-title" style="flex:1"></strong>
-          <span id="d-status" class="pill"></span>
+        <header>
+          <div class="row"><strong id="d-title" style="flex:1"></strong><span id="d-status" class="pill"></span></div>
+          <div class="chips" id="chips"></div>
+          <div class="row" id="controls">
+            <button class="small" data-act="pause" data-t="pause"></button>
+            <button class="small" data-act="resume" data-t="resume"></button>
+            <button class="small secondary" data-act="finish" data-t="finish"></button>
+            <button class="small contrast" data-act="stop" data-t="stop"></button>
+            <a class="small" id="export" href="#" download data-t="export"></a>
+            <button class="small outline" id="btn-new" data-t="new_discussion"></button>
+          </div>
         </header>
-        <div class="row" id="controls">
-          <button class="small" data-act="pause">Pause</button>
-          <button class="small" data-act="resume">Resume</button>
-          <button class="small secondary" data-act="finish">End &amp; synthesize</button>
-          <button class="small contrast" data-act="stop">Stop</button>
-          <a class="small" id="export" href="#" download>Export Markdown</a>
-          <button class="small outline" id="btn-new">New discussion</button>
-        </div>
         <div id="alerts"></div>
-        <div class="row" style="margin-top:.75rem">
-          <input id="req" placeholder="Add a requirement for the next round…" style="flex:1">
-          <button class="small" id="btn-req">Add</button>
-        </div>
-        <div id="final"></div>
+        <div class="stream" id="stream"></div>
         <div class="grid" id="notes"></div>
-        <div id="rounds"></div>
-        <details><summary>Events</summary><div class="events" id="events"></div></details>
+        <div id="final"></div>
+        <div class="bar">
+          <div class="row" id="at-buttons"></div>
+          <div class="row" style="margin-top:.35rem">
+            <input id="req" data-tp="req_ph" style="flex:1">
+            <button class="small" id="btn-req" data-t="send"></button>
+          </div>
+        </div>
+        <details><summary class="muted" data-t="log"></summary><div class="muted" id="events"></div></details>
       </article>
     </section>
   </div>
@@ -108,6 +133,7 @@
 <script>window.RELAY_TOKEN = "__RELAY_TOKEN__";</script>
 <script src="/vendor/marked.min.js"></script>
 <script src="/vendor/purify.min.js"></script>
+<script src="/i18n.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

@@ -6,6 +6,9 @@ B3 a reply is bound to our send only if the page's last user turn is our sent te
 B4 a refusal before anything is typed is "not sent" (never UNCERTAIN), and nothing is typed
 B5 the tab list shown to the user contains AI-platform tabs only
 B6 page scripts embed the relay's text as a JSON literal (no script injection by quotes)
+B7 new chat (https://chatgpt.com/) -> conversation URL after the first message: followed only in the
+   pinned tab, only when its last user message is our text; a switch to another chat, a non-new
+   start URL, or another tab with the same text is refused
 """
 import json
 import os
@@ -85,6 +88,42 @@ class Tests(unittest.TestCase):
     def test_B6_text_is_a_json_literal(self):
         src = P.insert(P.load()["chatgpt"], 'a"; alert(1); "')
         self.assertIn(json.dumps('a"; alert(1); "'), src)
+
+
+class Transition(unittest.TestCase):
+    NEW, CONV = "https://chatgpt.com/", "https://chatgpt.com/c/abc-123"
+
+    def make(self, url_after, last_user, bound=None, others=()):
+        agents = {"a1": {"url": bound or self.NEW, "platform": "chatgpt"}}
+        agents.update({"o%d" % i: {"url": u, "platform": "chatgpt"} for i, u in enumerate(others)})
+        moved = []
+        b = Browser(lambda: agents, P.load(), "/nonexistent", file_log, send_confirm_s=0.2, stable_s=0,
+                    rebind=lambda aid, url: (agents[aid].update(url=url), moved.append(url)))
+        b.client = FakeClient([bound or self.NEW, "https://chatgpt.com/c/other"],
+                              {"user_turns": 1, "last_user": last_user, "reply": None, "streaming": False})
+        self.assertEqual(b.page_id("a1"), 1)               # pinned on first unique match
+        b.client.pages[0] = url_after                      # the tab navigated
+        return b, agents, moved
+
+    def test_B7_followed_when_verified(self):
+        b, agents, moved = self.make(self.CONV, "our task")
+        self.assertEqual(b.page_id("a1", expect="our task"), 1)
+        self.assertEqual((agents["a1"]["url"], moved), (self.CONV, [self.CONV]))
+        self.assertEqual(b.page_id("a1"), 1)               # now an exact match
+
+    def test_B7_refused_cases(self):
+        for after, last, bound, others, why in (
+                (self.CONV, "someone else's text", None, (), "chat_url_changed_unverified"),
+                (self.CONV, "our task", None, (self.CONV,), "chat_tab_not_found"),          # held by another agent
+                ("https://chatgpt.com/c/zzz", "our task", "https://chatgpt.com/c/start", (), "chat_tab_not_found"),
+                ("https://chatgpt.com/library", "our task", None, (), "chat_tab_not_found")):
+            b, agents, moved = self.make(after, last, bound, others)
+            with self.assertRaises(Refused) as ctx:
+                b.page_id("a1", expect="our task")
+            self.assertEqual(str(ctx.exception), why, (after, bound, others))
+            self.assertEqual(moved, [])
+        with self.assertRaises(Refused):                   # without any expected text: never followed
+            self.make(self.CONV, "our task")[0].page_id("a1")
 
 
 if __name__ == "__main__":

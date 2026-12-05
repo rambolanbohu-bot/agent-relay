@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 
 from . import platforms as P
 from .browser import Browser, Refused, find_entry
-from .engine import MODES, Engine, file_log
+from .engine import MODES, MODE_ZH, Engine, UserError, file_log
 from .registry import Registry
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -29,7 +29,8 @@ class App:
         self.platforms = P.load(data_dir)
         self.registry = Registry(data_dir, self.platforms)
         self.engine = Engine(data_dir, self.registry)
-        self.browser = Browser(self.registry.all, self.platforms, self.engine.log_path, file_log)
+        self.browser = Browser(self.registry.all, self.platforms, self.engine.log_path, file_log,
+                               rebind=self.registry.rebind)
         self.engine.set_hooks(None)
         self.token = secrets.token_urlsafe(24)
 
@@ -40,25 +41,41 @@ class App:
                 "agents": list(self.registry.all().values()),
                 "platforms": {k: {"name": v["name"], "verified": v.get("verified", False), "hosts": v["hosts"]}
                               for k, v in self.platforms.items()},
-                "modes": MODES,
+                "modes": MODES, "modes_zh": MODE_ZH, "browser_events": self.browser.events[-20:],
                 "discussions": [{k: d.get(k) for k in ("id", "question", "status", "mode", "created", "round")}
                                 for d in self.engine.list()]}
 
     def discussion(self, did):
         v = self.engine.view(did)
         d = v["discussion"]
-        rounds = []
-        for r in sorted(x for x in v["rounds"] if isinstance(x, int)):
-            rounds.append({"n": r, "entries": [{"agent": a, "name": v["names"][a], **{
-                k: v["rounds"][r].get(a, {}).get(k) for k in ("sent", "reply", "status", "agreed", "disagree")}}
-                for a in d["agents"]]})
+        cur, plan = d.get("round", 0), d.get("plans", {}).get(str(d.get("round", 0)), {})
+        final_label = "final-%d" % cur
+        status = {}
+        for a in d["agents"]:
+            e = v["rounds"].get(cur, {}).get(a, {})
+            if a in d.get("dropped", {}):
+                st = "left"
+            elif a in d.get("issues", {}):
+                st = "error"
+            elif d["phase"] == "synthesis" and v["rounds"].get(final_label, {}).get(a, {}).get("sent") \
+                    and not v["final_current"]:
+                st = "thinking"
+            elif a in plan.get("targets", []) and e.get("reply"):
+                st = "done"
+            elif a in plan.get("targets", []) and e.get("sent"):
+                st = "thinking"
+            elif a in plan.get("targets", []) and d["status"] in ("running", "pausing"):
+                st = "waiting"
+            else:
+                st = "idle"
+            status[a] = {"state": st, "issue": d.get("issues", {}).get(a)}
         agreed = sorted({x for n in v["notes"].values() for x in n.get("agreed", [])})
         disagree = sorted({x for n in v["notes"].values() for x in n.get("disagree", [])})
-        return {"d": {k: d.get(k) for k in ("id", "question", "goal", "mode", "agents", "status", "phase", "round",
-                                            "max_rounds", "max_minutes", "synthesizer", "requirements",
-                                            "dropped", "events")},
-                "names": v["names"], "rounds": rounds, "final": v["final"], "agreed": agreed,
-                "disagree": disagree, "blockers": v["blockers"], "uncertain": v["uncertain"],
+        return {"d": {k: d.get(k) for k in ("id", "question", "goal", "mode", "agents", "names", "roles", "platforms",
+                                            "lang", "status", "phase", "round", "max_rounds", "max_minutes",
+                                            "synthesizer", "requirements", "dropped", "issues", "incomplete", "events")},
+                "plan": plan, "agent_status": status, "stream": v["stream"], "final": v["final"],
+                "agreed": agreed, "disagree": disagree, "blockers": v["blockers"], "uncertain": v["uncertain"],
                 "rejected": v["rejected"]}
 
     def connect(self, mode):
@@ -80,15 +97,19 @@ class App:
         elif parts == ["disconnect"]:
             self.disconnect()
         elif parts == ["agents"]:
-            return {"agent": self.registry.upsert(body)}
+            agent = self.registry.upsert(body)
+            if body.get("page") is not None and self.browser.connected():
+                self.browser.pin(agent["id"], int(body["page"]))
+            return {"agent": agent}
         elif parts[:1] == ["agents"] and body.get("delete"):
             self.registry.delete(parts[1])
         elif parts == ["discussions"]:
             if not self.browser.connected() and self.engine.hooks is None:
-                raise ValueError("connect Chrome first")
+                raise UserError("not_connected", "connect Chrome first")
             did = e.create(body.get("question", ""), body.get("agents") or [], body.get("mode", "collaborate"),
                            body.get("goal", ""), body.get("max_rounds", 3), body.get("max_minutes", 30),
-                           body.get("synthesizer"), body.get("reply_timeout_s", 300))
+                           body.get("synthesizer"), body.get("reply_timeout_s", 300), body.get("lang", "auto"),
+                           body.get("context_chars", 1800))
             e.start(did)
             return {"id": did}
         elif len(parts) == 3 and parts[0] == "discussions":
@@ -101,6 +122,8 @@ class App:
                 e.add_requirement(did, body.get("text", ""))
             elif action == "uncertain":
                 e.resolve_uncertain(did, body["agent"], bool(body.get("arrived")))
+            elif action == "drop":
+                e.drop(did, body["agent"])
             else:
                 raise ValueError("unknown action")
         else:
@@ -143,7 +166,7 @@ def make_handler(app, port):
                 if path.startswith("/api/discussions/"):
                     return self._send(200, app.discussion(path.split("/")[3]))
             except (Refused, ValueError, OSError, KeyError) as error:
-                return self._send(400, {"error": str(error)})
+                return self._send(400, {"error": str(error), "code": getattr(error, "code", None) or str(error)})
             name = "index.html" if path == "/" else path.lstrip("/")
             full = os.path.normpath(os.path.join(STATIC, name))
             if not full.startswith(STATIC) or not os.path.isfile(full):
@@ -162,7 +185,7 @@ def make_handler(app, port):
                 body = json.loads(self.rfile.read(n) or b"{}") if n else {}
                 return self._send(200, app.post(urlparse(self.path).path, body))
             except (Refused, ValueError, OSError, KeyError, TypeError) as error:
-                return self._send(400, {"error": str(error)})
+                return self._send(400, {"error": str(error), "code": getattr(error, "code", None) or str(error)})
 
     return H
 
