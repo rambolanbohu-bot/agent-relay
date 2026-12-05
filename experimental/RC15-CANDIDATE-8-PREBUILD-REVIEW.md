@@ -2,9 +2,13 @@
 
 Status: **HOLD. No ZIP built.** Branch `kiro/rc15-candidate-8` (from `11d182d`). Candidates 1–7 unchanged (Candidate 7 ZIP `c2c73a5b…0690` verified). No change to `main`, no merge, release or deployment, no real customer browser operation.
 
-**Source commit for review: `51f6dca53aeab6b7e37acd2659a4439f2c9647f4`.** Both reviewers should review this commit. Later commits on the branch (this document) change only `experimental/`; `git diff 51f6dca HEAD -- executors orchestrator approvals transport install.py uninstall.py install.bat uninstall.bat protocol windows_e2e_test tests docs README.md SKILL.md LICENSE` is empty.
+**Source commit for review: `8ebee528415b97eed0ddd2de91d92b9ab1acb5d4`** (supersedes `51f6dca`, which both reviewers reviewed; section 8 lists what changed and why). Both reviewers should review this commit. Later commits on the branch (this document) change only `experimental/`: `git diff 8ebee52 HEAD -- executors orchestrator approvals transport install.py uninstall.py install.bat uninstall.bat protocol windows_e2e_test tests docs README.md SKILL.md LICENSE` is empty.
 
-Complete package diff from the Candidate 7 build commit: `experimental/c8-review/source-diff-c7-build-to-c8.patch` (`git diff 29e7e78 51f6dca -- <package paths>`; 17 files, +960/−71). Product code: `orchestrator/file_log.py`, `orchestrator/run.py`, `transport/adapter.py`. Extension: version 1.0.7 → 1.0.8 only (manifest version and README); same ID, same permissions, no code change. Native Host (`native_host.py`, exe) unchanged.
+Diffs:
+- **Focused, since the reviewed commit:** `experimental/c8-review/source-diff-51f6dca-to-8ebee52.patch` (5 files, +511/−85). It touches `file_log.py`, `run.py`, `test_recovery_gate.py` and two docs.
+- **Complete package diff from the Candidate 7 build commit:** `experimental/c8-review/source-diff-c7-build-to-c8.patch` (`git diff 29e7e78 8ebee52 -- <package paths>`; 17 files, +1399/−84).
+
+Sections 1–7 describe the gate as reviewed at `51f6dca`; the numbers in sections 5 and 7 are updated to `8ebee52`. Product code: `orchestrator/file_log.py`, `orchestrator/run.py`, `transport/adapter.py`. Extension: version 1.0.7 → 1.0.8 only (manifest version and README); same ID, same permissions, no code change. Native Host (`native_host.py`, exe) unchanged.
 
 ## 1. Dynamic reproduction against frozen Candidate 7
 
@@ -81,14 +85,14 @@ Recovery is explicit and manual: the operator appends one correct message per re
 
 | Set | Result |
 |---|---|
-| G01–G14, S01, E01, E02, L01 (`tests/test_recovery_gate.py`, 21 tests incl. controls) | all pass |
+| G01–G14, S01, E01, E02, L01, V01–V08 (`tests/test_recovery_gate.py`, 29 tests incl. controls) | all pass |
 | Candidate 7 positive control (13 tests: G01–G08, G10a, G10b, G11, S01, E01) | all 13 fail on frozen Candidate 7, each with its defect marker |
-| Mutations (8) | each detected by its test with its marker: send guard removed (G01); atomic send check removed (G10a); read guard removed (G03); adapter early checks removed (E01: Muse preflight dispatched); resume guard removed (G04); scope reduced to the latest transaction per site (G07); recovery content check removed (G11); project lock removed (G10b) |
+| Mutations (12) | each detected by its test with its marker: send guard removed (G01); atomic send check removed (G10a); read guard removed (G03); adapter early checks removed (E01: Muse preflight dispatched); resume guard removed (G04); scope reduced to the latest transaction per site (G07); recovery content check removed (G11); project lock removed (G10b); recovery turn check removed (V01); recovery integrity check removed (V03); rejected records counted as messages (V02); recovery sender check removed (V05) |
 | Extra mutations (`experimental/c8-review/extra-mutations.txt`, against the RecoveryGateTests set before E01/E02 were added) | `run.py` entry gate alone removed: G05, G06, G08, G11, G14 fail. Adapter early checks alone removed: no RecoveryGateTests fail, because `run.py` refuses first; E01 now covers this. Both removed: 9 tests fail |
 | Existing targeted (source tree) | `test_advance_native` 6, `test_consumption_race` 14, `test_run` 15, `test_e2e` 14, `test_file_log` 18, `test_adapter_nonce` 7, `test_adapter_late_receipt` 11, `test_adapter_collect_dom` 10, `test_health_read_only` 2, `test_locking` 2, `test_approvals` 29, `test_host_integrity` 28, `test_host_replay` 15, `test_authorization_controls` 36 (positive controls and mutations M1–M22): all pass |
-| Core batches 1–4, source tree (at `d48d381`; `51f6dca` adds only E01/E02 to `test_recovery_gate.py`) | 28 + 56 + 162 + 325 = 571 run, 0 failures, 0 errors, 24 skipped |
+| Core batches 1–4, source tree at `8ebee52` | 28 + 56 + 162 + 335 = 581 run, 0 failures, 0 errors, 24 skipped |
 | `experimental/windows-handoff/test_w_harness.py` | 145 run, 3 failures, all expected: the Candidate 7 identity pins (package differs from the C7 build commit; W0 `package_unchanged_since_build`; repository extension 1.0.8, not 1.0.7). They are re-pinned only in a Candidate 8 acceptance-tools commit, after approval and build |
-| CI at `51f6dca` | 15/15 product jobs passed on the first attempt (section 7) |
+| CI at `8ebee52` | 15/15 product jobs after one re-run of a latent `test_local_page` timing bug unrelated to Candidate 8 (section 8.4); `51f6dca`: 15/15 on the first attempt (section 7) |
 
 Changes to existing tests:
 
@@ -101,9 +105,10 @@ Changes to existing tests:
 
 ## 6. Remaining limitations
 
-- **Records stay in the ledger.** A wrong recovery record does not clear the gate, but the append-only ledger keeps it as a message, so it appears in the transcript and in `_turn_number`. The operator then appends a correct record with a new `message_id`. The turn number of a recovery record is not validated.
+- **Rejected records stay in the ledger.** Rejected recovery records are kept as append-only history (they are never deleted or rewritten), but they are not part of the transcript and do not count for turns or the round limit (section 8).
 - **Changed behaviour:**
-  - `record-send --outcome sent` without `--content-file`, and an UNCERTAIN send later reconciled as delivered, block the project until the sent message is recorded.
+  - `record-send --outcome sent` without `--content-file`, and an UNCERTAIN send later reconciled as delivered, block the project until the sent message is recorded (`run.py recover --content-file`).
+  - A message without any reference fields, appended by hand while nothing is open, still counts, as in older ledgers. The gate is not affected, but such a message is not validated.
   - Ledgers from Candidate 6 or earlier in native-host mode can hold unrecorded consumptions and will block after an upgrade. This follows from the code; it is not tested.
 - **Transient adapter refusals.** Direct `adapter.py send`/`read_latest` on a collaboration project does not take the project lock. During another orchestrator's normal step between its durable record and its message (milliseconds), such a call is refused with `manual_recovery_required`. The adapter does not pause the project, and nothing is sent or consumed.
 - **`project_busy`.** A send can wait for the host longer than the 10 s project-lock timeout, so a concurrent `advance` of the same project returns `project_busy`.
@@ -115,12 +120,76 @@ Changes to existing tests:
 - **Candidate 6 W1** (`test_run.TestTwoModes`, `KeyError: 'status'`) stays unresolved. Its root cause is unknown.
 - **Not built.** The Candidate 8 Native Host name, task book, harness pins and handoff are not prepared. They follow approval: build commit = the reviewed source commit, then a tools commit.
 
-## 7. CI at the source commit
+## 7. CI at the source commit (`51f6dca`)
 
 - **Run 47455202404 at `51f6dca`:** all 15 product jobs passed on the first attempt, with no re-runs.
   - The jobs are core batches 1–4 on Ubuntu and Windows, Windows single process, clean release directory on both systems, real Chrome on both systems, and repeat under load on both systems.
   - Windows batch 4 ran all 21 `test_recovery_gate` tests, including the Candidate 7 control and the mutations: 21 ok, batch total 327 run, 0 failures.
 - **Experimental jobs (Ubuntu, Windows):** failed by design, with exactly the 3 Candidate 7 identity pins listed in section 5.
 - **Run 47452707088 at `d48d381`** (the same code without E01/E02): the same result, 15/15 product jobs passing on the first attempt.
+
+GitHub Actions results are not customer acceptance.
+
+## 8. Recovery-integrity correction (Plus and Business findings on `51f6dca`; H01–H10)
+
+### 8.1 Reproduction on `51f6dca`
+
+Script: `experimental/c8-review/recovery_integrity_repro.py <package root>`. It runs the real code of that package, makes a real crash after the consumption, and follows the operator procedure: next turn = the current turn from `status` + 1. Output on `51f6dca`: `recovery-integrity-51f6dca.txt`; output on the fix: `recovery-integrity-fixed.txt`.
+
+| Finding | `51f6dca` |
+|---|---|
+| Correct record with `turn_number` 99 | accepted; `resume` ok; the next send hits the round cap. The follow-up correct record became a "duplicate" and blocked the project for good |
+| Wrong content, then correct recovery | both counted: the transcript has `SYNTH-WRONG` as turn 2; the following turns are 4 and 5 |
+| Consumed record altered on disk (stale stored hash), recovery matching the altered text | accepted |
+| Recovery line whose stored hash does not match its content | accepted |
+| Wrong sender, wrong send references or direction (V05, V07), noise records with large turns (V08) | accepted, or counted in `_turn_number` |
+
+### 8.2 Correction
+
+- **One in-order replay** (`file_log.project_view`) produces the effective transcript and the gate. A message is effective only if it closes an open item (a final consumption or a confirmed send) and all of these hold:
+  - its own stored hash and length match its content;
+  - it names the item: `read_nonce` for a received message; `send_nonce` or `message_id` for a sent one;
+  - it has the same `reply_to_nonce` and `origin`;
+  - its `sender` is the one derived from the origin (received) or `muse` (sent);
+  - its content hash equals the consumed content's or the send's;
+  - its `turn_number` is exactly the last effective turn + 1.
+- **A consumption that fails its own integrity check** (stored hash or length does not match its content) can never be closed (`consumption_integrity_failed`).
+- **Every other message is rejected:** it is kept in the ledger, not effective, and listed content-free as `rejected_recovery_records`. This covers a duplicate for an item already closed and any message written while an item is open that it does not close.
+- **`run.py`:** turns, the last message and the already-recorded check use only the effective transcript, so the round limit also counts only effective turns.
+- **`run.py recover --project-id P --ledger-seq N [--content-file F]`**, the explicit operator procedure:
+  - It derives project, direction, sender, origin, nonces, message id, content (a consumed reply comes from its own ledger record) and the next turn from the ledger.
+  - A confirmed send needs the exact sent text, checked against the send's hash.
+  - Validation and the write happen under the project lock, and the replay must then accept the written record.
+  - A refusal writes a content-free `recovery_rejected` audit event and no message.
+  - An item that cannot be recovered unambiguously stops with instructions; no turn is invented. That is either a source record that fails integrity, or an older send without a hash.
+  - Nothing is sent or read, and nothing is replayed or resent automatically.
+- **No changes to the record format of existing messages, the adapter, the extension or the Native Host.** No database. Records are never deleted or rewritten.
+
+### 8.3 H01–H10 evidence (reusing existing tests where equivalent)
+
+| Req | Test(s) | `51f6dca` (positive control) |
+|---|---|---|
+| H01 wrong or excessive turn | V01 (turns 99, 1, 0, 3 rejected; turn 2 accepted; continuation turns 3, 4) | fails: turn 99 accepted |
+| H02 wrong sender | V05 (`muse`, missing) | fails: accepted |
+| H03 wrong content, then correct | V02, S01 | fails: wrong record counted |
+| H04 wrong metadata, then correct | V05 (transaction, origin), G11 (8 variants), then `recover` | fails: accepted (V05) |
+| H05 corrupted consumption or metadata | V03 (altered consumption, bad stored hash, `recover` refused with audit event), G14 | fails: accepted |
+| H06 two concurrent recoveries | V06 (two `recover` processes on a barrier: one `recovered`, one `recovery_refused` + audit event, one message); V04 (two hand-written records: the second is not counted) | fails (no `recover`; V04: no view) |
+| H07 send recovery, wrong references or direction | V07 (wrong `send_nonce`, received direction, wrong sender, wrong text; `recover` without or with wrong text refused; correct text accepted; never resent), S01 | fails: the wrong-nonce record counted as turn 1 |
+| H08 several items in sequence | V08 (Muse item, then ChatGPT item: turns 3, 4), G08 | fails: noise counted (turn 99) |
+| H09 rejected records do not affect transcript, turns or round limit | V08 (turns 1–6 exactly, `round_cap_reached` at 7 despite records with turns 50 and 99), V01, V02 | fails |
+| H10 correct recovery, then normal continuation once | G12, V01/V02/V04/V05 (resume, send turn 3, reply turn 4, transcript exactly 4 messages), V07 | — |
+
+All earlier tests are unchanged and still pass: G01–G14, S01, E01, E02, L01, R01–R14 (K01–K11, D tests), the Candidate 6 and Candidate 7 controls and the earlier 8 mutations. Results: `experimental/c8-review/recovery-integrity-tests.txt`, `controls-and-mutations.txt`.
+
+### 8.4 CI at `8ebee52`
+
+- **Run 47461971222, first attempt:** 14 of 15 product jobs passed. Windows batch 4 ran all 29 `test_recovery_gate` tests (V06's two concurrent `recover` processes included): 29 ok, batch 335 run, 0 failures.
+- **The failed job, Ubuntu core batch 2:** `test_local_page.TestLocalPage.test_full_flow_approve_then_gate_allows`, `UnboundLocalError: cannot access local variable 'time'`.
+  - Cause: a latent bug in that test's `setUp`, a file unchanged since `fac72d8` and not touched by Candidate 8. `import time` sits inside the wait loop, so `time` is local to the function. When the approval server is already bound at the first check, the import never runs and the later `time.sleep(0.05)` fails. It depends on timing.
+  - The job was re-run once (attempt 2) and passed: 15/15.
+  - Not fixed here (outside the approved scope). The one-line fix, moving `import time` to the top of `setUp` or of the module, is left to the reviewers.
+- **Run 47459340728 at `f7da22f`:** all 15 product jobs passed on the first attempt.
+- **Experimental jobs:** fail by design, with only the 3 Candidate 7 identity pins.
 
 GitHub Actions results are not customer acceptance.

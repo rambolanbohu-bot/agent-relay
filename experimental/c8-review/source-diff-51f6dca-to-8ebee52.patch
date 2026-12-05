@@ -1,0 +1,752 @@
+diff --git a/docs/AUTHORIZATION-MODEL.md b/docs/AUTHORIZATION-MODEL.md
+index 8fa4c0c..866e61f 100644
+--- a/docs/AUTHORIZATION-MODEL.md
++++ b/docs/AUTHORIZATION-MODEL.md
+@@ -183,6 +183,6 @@ Candidate 4 的问题:转发记录从 `inbox.jsonl` 重建,Host 重启后历史
+ 
+ **只有一个检查函数**(`file_log.recovery_blockers`),在这些位置调用:`run.py advance` 开始时(发送、读取、对账、状态变更之前)、`run.py resume`(对账之后)、`Adapter.send` 与 `Adapter.read_latest`(派发任何命令之前一次,再在账本事务锁内、写 `send_intent` 或消费记录之前一次)。被拒绝时:不写 `send_intent`、不派发命令(包括 Muse 的预检)、不增加轮次、不消费回复;`run.py` 把项目设为 PAUSED,输出 `manual_recovery_required` 和不含正文的引用(nonce、message_id、账本序号)。原始消费记录不修改;不重放回复,不自动重发。没有项目记录的适配器调用(独立诊断,例如 W15 的 `P-W15`)不受影响;其他项目不受影响。
+ 
+-**恢复由操作员显式完成。** 用 `file_log.py append` 为每一项追加且只追加一条消息:收到消息须与消费记录的 `project_id`、`read_nonce`、`reply_to_nonce`、`origin` 一致,内容哈希(重新计算)等于被消费的内容;发出消息须带该发送的 `message_id` 或 `send_nonce`,内容哈希等于该发送的哈希。项目、事务、内容或来源不对,字段缺失,或同一项有两条匹配记录,都不能解除。然后 `resume`。
++**恢复由操作员显式完成。** 用 `file_log.py append` 为每一项追加且只追加一条消息:收到消息须与消费记录的 `project_id`、`read_nonce`、`reply_to_nonce`、`origin` 一致,内容哈希(重新计算)等于被消费的内容;发出消息须带该发送的 `message_id` 或 `send_nonce`,内容哈希等于该发送的哈希。恢复用 `run.py recover --project-id <P> --ledger-seq <N>`(已确认发送另加 `--content-file`,其哈希必须等于发送记录的哈希):项目、方向、发送者、来源、nonce、message_id、内容与轮次全部由账本推出,在项目锁内校验并写入;拒绝时只写不含正文的 `recovery_rejected` 审计事件,不写消息;两个同时的恢复只产生一条消息。手工追加的恢复消息同样要通过校验:发送者必须与来源相符(收到)或为 muse(发出),`turn_number` 必须是有效对话的下一轮(`status` 显示的当前轮次 + 1)。项目、事务、内容、来源或轮次不对,字段缺失,记录自身保存的哈希与内容不符,或同一项的第二条记录,都不能解除:这些记录作为历史留在只追加的账本里,但**不属于有效对话**,不计入轮次(`resume` 在 `rejected_recovery_records` 里列出,不含正文)。被消费记录本身的哈希或长度与内容不符时,这一项永远不能这样恢复(`consumption_integrity_failed`)。有效对话与恢复门来自对账本的同一次按顺序回放(`file_log.project_view`)。然后 `resume`。
+ 
+ **锁的顺序:** 项目锁(`discussion.jsonl.project-<哈希>.lock`,`run.py` 在一次 advance 或 resume 的全过程持有)→ 账本事务锁(`discussion.jsonl.tx.lock`,适配器)→ 账本写锁(`file_log`)。从不在持有内层锁时取外层锁,同一把锁不嵌套获取。项目锁让同一项目的两个协调器依次执行,所以正在记录回复的读取者不会让另一个协调器误判为崩溃而暂停项目;另一个协调器最多等 10 秒,拿不到就返回 `project_busy`,什么都不做。
+diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
+index b5ceb38..51179fa 100644
+--- a/docs/KNOWN-LIMITATIONS.md
++++ b/docs/KNOWN-LIMITATIONS.md
+@@ -127,9 +127,10 @@ Hotfix7 修了：命令与参数分开存（`PY=py` + `PYARGS=-3`，兜底 `PY=p
+ ## RC15 Candidate 8: project-wide recovery gate (extension 1.0.8)
+ 
+ - A collaboration project (created with `run.py create`) with any unresolved record cannot advance, send, read or resume on either site: a final reply consumed but never recorded as a received message, or a confirmed send without its "sent" message. `run.py` pauses the project and prints `manual_recovery_required` with nonces, message ids and ledger sequence numbers (no content). This replaces the Candidate 7 behaviour, where only the selected site's latest transaction was checked and `--reply-file` sends and `resume` were not checked.
+-- Recovery is manual: append exactly one matching message per item with `file_log.py append` (received: same `project_id`, `read_nonce`, `reply_to_nonce`, `origin` and the exact consumed content; sent: the send's `message_id` or `send_nonce` and the exact sent text), then `resume`. A wrong record stays in the append-only ledger and does not clear the gate; append a correct one with a new `message_id`.
++- Recovery is manual and explicit: for each `ledger_seq` reported, run `run.py recover --project-id <P> --ledger-seq <N>` (a confirmed send also needs `--content-file` with the exact sent text, checked against the send's hash; a consumed reply is taken from its own ledger record). The command derives project, direction, sender, origin, nonces, message id, content and the next turn from the ledger, validates and writes under the project lock, and writes a content-free `recovery_rejected` audit event (no message) when it refuses; two concurrent calls give exactly one message. Then `resume`. A message appended by hand that does not match (wrong reference, direction, sender, content, origin or turn, a stored hash that does not match its content, a second record for the same item) stays in the append-only ledger as history but is not part of the transcript and does not count for turns or the round limit; `resume` lists it under `rejected_recovery_records`.
++- A confirmed send from an older ledger without a recorded content hash cannot be recovered unambiguously; `recover` refuses (`send_hash_missing`) and the project stays paused.
++- A consumed reply whose own ledger record no longer matches its stored hash (altered on disk) can never be recovered this way; the project stays blocked (`consumption_integrity_failed`).
+ - `record-send --outcome sent` without `--content-file` in a collaboration project leaves a confirmed send without its message, so the project blocks until the message is recorded. An UNCERTAIN send later reconciled as delivered also needs its message recorded.
+ - Ledgers written by Candidate 6 or earlier in native-host mode can contain consumptions that were never recorded (those candidates raised `duplicate nonce` before the message was written); such projects report `manual_recovery_required` after the upgrade (follows from the code; not tested).
+ - Only one `advance` or `resume` of a project runs at a time; a second one waits up to 10 s, then returns `project_busy` without doing anything.
+ - Using `adapter.py read_latest` directly on a collaboration project consumes the reply without recording it, so the project blocks until the operator records it. Standalone adapter use (no project record) is not gated.
+-- The turn number of a recovery record is chosen by the operator and is not validated.
+diff --git a/orchestrator/file_log.py b/orchestrator/file_log.py
+index 6ce18fc..88186b9 100644
+--- a/orchestrator/file_log.py
++++ b/orchestrator/file_log.py
+@@ -333,28 +333,58 @@ def reconcile(log_path, verify_fn=None):
+     return result
+ 
+ 
+-def recovery_blockers(records, project_id):
+-    """RC15 candidate 8: the project-wide recovery gate (the one authoritative check).
+-
+-    A collaboration project (one with a kind="project" record) is blocked while
+-    - a final reply of the project was consumed durably (adapter_op read_latest,
+-      status ok, detail "final:<send nonce>", on ANY site, not only the latest
+-      transaction) and exactly one later received message does not record it:
+-      same project, read_nonce = the consumption's nonce, reply_to_nonce = the
+-      send it answers, same origin, content whose hash (recomputed here) equals
+-      the consumed content's; or
+-    - a send of the project was confirmed (send_success, or send_reconciled
+-      "sent") and exactly one later sent message does not record it: same
+-      project, message_id or send_nonce of the send, content whose recomputed
+-      hash equals the send's.
+-    Returns content-free references (nonces, message ids, ledger sequence
+-    numbers); empty when not blocked. Records are never modified. Adapter use
+-    without a project record (standalone diagnostics) is never blocked."""
++def _integrity_ok(rec):
++    """The stored content hash and length match the stored content."""
++    content = rec.get("content")
++    return isinstance(content, str) and rec.get("content_sha256") == _content_hash(content) \
++        and rec.get("content_len") == len(content)
++
++
++def sender_for_origin(origin):
++    """The sender a reply from this page origin has (as the adapter derives it)."""
++    origin = origin or ""
++    return "chatgpt" if "chatgpt.com" in origin else "muse" if "muse.ai" in origin else None
++
++
++SENT_MESSAGE_SENDER = "muse"   # run.py records every sent message as the Muse session's
++
++
++def _expected_sender(key, item):
++    return sender_for_origin(item.get("_origin")) if key[0] == "consumption" else SENT_MESSAGE_SENDER
++
++
++def project_view(records, project_id):
++    """RC15 candidate 8: the effective transcript and the recovery gate of a project,
++    from ONE replay of the append-only ledger in order.
++
++    For a collaboration project (one with a kind="project" record):
++    - every final consumption (adapter_op read_latest, status ok, detail
++      "final:<send nonce>") and every confirmed send (send_success, or
++      send_reconciled "sent") of the project, on any site, opens an item;
++    - a message becomes EFFECTIVE (part of the transcript, counted in turns) only
++      if it closes an open item: its stored hash/length match its content, it
++      names the item (received: read_nonce; sent: send_nonce or message_id), and
++      received: same reply_to_nonce and origin, the sender of that origin, content
++      hash equal to the consumed content's; sent: sender "muse", content hash equal
++      to the send's; and its turn_number is
++      exactly the last effective turn + 1. A consumption whose own stored hash or
++      length does not match its content can never be closed;
++    - any other message is REJECTED (kept in the ledger as audit history, not
++      effective): wrong reference, content, origin or turn, integrity failure,
++      a duplicate of an item already closed, or any message while an item is
++      open that it does not close. Only a message without any reference, written
++      while nothing is open, is accepted as before (older ledgers).
++    The items still open are the blockers. Everything returned is content-free
++    except "effective" (the message records themselves). Records are never
++    modified. A project without a project record is returned unchanged."""
++    msgs = [r for r in records if r.get("kind") == "message" and r.get("project_id") == project_id]
+     if not project_id or not any(r.get("kind") == "project" and r.get("project_id") == project_id
+                                  for r in records):
+-        return []
++        return {"collaboration": False, "effective": msgs, "rejected": [], "blockers": []}
+     intents_by_mid, site_of, latest_on_site = {}, {}, {}
+-    consumptions, confirmed, received, sent = [], [], [], []
++    open_items, closed = {}, set()
++    effective, rejected = [], []
++    turn = 0
+     for rec in records:
+         kind = rec.get("kind")
+         if kind == "send_intent" and rec.get("project_id") == project_id:
+@@ -364,50 +394,76 @@ def recovery_blockers(records, project_id):
+         elif kind == "adapter_op" and rec.get("op") == "read_latest" and rec.get("status") == "ok" \
+                 and (rec.get("project_id") or "") == project_id \
+                 and str(rec.get("detail") or "").startswith("final:"):
+-            consumptions.append({"rec": rec, "send_nonce": str(rec["detail"])[len("final:"):]})
++            x = str(rec["detail"])[len("final:"):]
++            ok = _integrity_ok(rec)
++            open_items[("consumption", rec.get("nonce"))] = {
++                "kind": "unrecorded_final_consumption" if ok else "consumption_integrity_failed",
++                "site": site_of.get(x), "read_nonce": rec.get("nonce"), "reply_to_nonce": x,
++                "ledger_seq": rec.get("seq"), "_origin": rec.get("origin"),
++                "_hash": _content_hash(rec["content"]) if ok else None}
+         elif kind == "send_success" or (kind == "send_reconciled" and rec.get("status") == "sent"):
+             intent = intents_by_mid.get(rec.get("message_id"))
+-            if intent is not None and intent not in confirmed:
+-                confirmed.append(intent)
++            if intent is not None and ("send", intent.get("nonce")) not in closed:
++                open_items.setdefault(("send", intent.get("nonce")), {
++                    "kind": "unrecorded_confirmed_send", "site": intent.get("site"),
++                    "message_id": intent.get("message_id"), "send_nonce": intent.get("nonce"),
++                    "ledger_seq": intent.get("seq"), "_hash": intent.get("content_sha256")})
+         elif kind == "message" and rec.get("project_id") == project_id:
+-            if rec.get("status") == "received":
+-                received.append(rec)
++            key = None
++            if rec.get("status") == "received" and rec.get("read_nonce"):
++                key = ("consumption", rec.get("read_nonce"))
+             elif rec.get("status") == "sent":
+-                sent.append(rec)
+-    for c in consumptions:
+-        c["_latest_on_site"] = latest_on_site.get(site_of.get(c["send_nonce"])) == c["send_nonce"]
+-    blockers = []
+-    scope = consumptions  # project-wide: every consumption of the project
+-    for c in scope:
+-        rec = c["rec"]
+-        content = rec.get("content")
+-        chash = _content_hash(content) if isinstance(content, str) else None
+-        matches = [m for m in received
+-                   if chash is not None
+-                   and m.get("seq", 0) > rec.get("seq", 0)
+-                   and m.get("read_nonce") == rec.get("nonce")
+-                   and m.get("reply_to_nonce") == c["send_nonce"]
+-                   and m.get("origin") == rec.get("origin")
+-                   and isinstance(m.get("content"), str)
+-                   and _content_hash(m.get("content") or "") == chash
+-                   ]
+-        if len(matches) != 1:
+-            blockers.append({"kind": "unrecorded_final_consumption" if not matches else "duplicate_recovery_record",
+-                             "site": site_of.get(c["send_nonce"]), "read_nonce": rec.get("nonce"),
+-                             "reply_to_nonce": c["send_nonce"], "ledger_seq": rec.get("seq")})
+-    for intent in confirmed:
+-        expected = intent.get("content_sha256")
+-        matches = [m for m in sent
+-                   if m.get("seq", 0) > intent.get("seq", 0)
+-                   and (m.get("message_id") == intent.get("message_id")
+-                        or (m.get("send_nonce") is not None and m.get("send_nonce") == intent.get("nonce")))
+-                   and isinstance(m.get("content"), str)
+-                   and (expected is None or _content_hash(m["content"]) == expected)]
+-        if len(matches) != 1:
+-            blockers.append({"kind": "unrecorded_confirmed_send" if not matches else "duplicate_recovery_record",
+-                             "site": intent.get("site"), "message_id": intent.get("message_id"),
+-                             "send_nonce": intent.get("nonce"), "ledger_seq": intent.get("seq")})
+-    return blockers
++                if rec.get("send_nonce"):
++                    key = ("send", rec.get("send_nonce"))
++                elif rec.get("message_id") in intents_by_mid:
++                    key = ("send", intents_by_mid[rec["message_id"]].get("nonce"))
++            item = open_items.get(key) if key else None
++            reason = None
++            if not _integrity_ok(rec):
++                reason = "message_integrity_failed"
++            elif item is not None:
++                if item["kind"] == "consumption_integrity_failed":
++                    reason = "consumption_integrity_failed"
++                elif key[0] == "consumption" and rec.get("reply_to_nonce") != item["reply_to_nonce"]:
++                    reason = "wrong_transaction"
++                elif key[0] == "consumption" and rec.get("origin") != item["_origin"]:
++                    reason = "wrong_origin"
++                elif _expected_sender(key, item) is None or rec.get("sender") != _expected_sender(key, item):  # sender check
++                    reason = "wrong_sender"
++                elif item["_hash"] is not None and _content_hash(rec["content"]) != item["_hash"]:  # recovery content check
++                    reason = "wrong_content"
++                elif rec.get("turn_number") != turn + 1:
++                    reason = "wrong_turn"
++            elif key in closed:
++                reason = "duplicate_recovery_record"
++            elif key is not None:
++                reason = "no_matching_record"
++            elif open_items:
++                reason = "project_blocked"
++            if reason:
++                rejected.append({"message_id": rec.get("message_id"), "ledger_seq": rec.get("seq"),
++                                 "reason": reason})
++                continue
++            effective.append(rec)
++            if item is not None:
++                del open_items[key]
++                closed.add(key)
++                turn = rec["turn_number"]
++            elif isinstance(rec.get("turn_number"), int):
++                turn = max(turn, rec["turn_number"])
++    for key, item in open_items.items():
++        item["_latest_on_site"] = key[0] != "consumption" or latest_on_site.get(item["site"]) == item["reply_to_nonce"]
++    scope = list(open_items.values())  # project-wide: every unresolved item of the project
++    blockers = [{k: v for k, v in item.items() if not k.startswith("_")} for item in scope]
++    return {"collaboration": True, "effective": effective, "rejected": rejected, "blockers": blockers}
++
++
++def recovery_blockers(records, project_id):
++    """RC15 candidate 8: the project-wide recovery gate (the one authoritative check):
++    the items of project_view() that no effective message has closed. Content-free
++    references; empty when not blocked; standalone use (no project record) is never
++    blocked."""
++    return project_view(records, project_id)["blockers"]
+ 
+ 
+ def project_recovery_blockers(log_path, project_id):
+diff --git a/orchestrator/run.py b/orchestrator/run.py
+index 914a1aa..3d96d1a 100644
+--- a/orchestrator/run.py
++++ b/orchestrator/run.py
+@@ -227,12 +227,14 @@ class Runner:
+         return project is not None and project.get("status") in (
+             "COMPLETED", "BLOCKED")
+ 
++    def _messages(self, project_id):
++        """RC15 candidate 8: the project's effective transcript. Rejected recovery
++        attempts stay in the ledger as history but are not messages of the
++        collaboration (file_log.project_view)."""
++        return file_log.project_view(self._records(), project_id)["effective"]
++
+     def _last_message(self, project_id, sender=None):
+-        for rec in reversed(self._records()):
+-            if rec.get("kind") != "message":
+-                continue
+-            if rec.get("project_id") != project_id:
+-                continue
++        for rec in reversed(self._messages(project_id)):
+             if sender and rec.get("sender") != sender:
+                 continue
+             return rec
+@@ -240,10 +242,8 @@ class Runner:
+ 
+     def _turn_number(self, project_id):
+         n = 0
+-        for rec in self._records():
+-            if rec.get("project_id") == project_id \
+-                    and rec.get("kind") == "message":
+-                n = max(n, rec.get("turn_number", 0))
++        for rec in self._messages(project_id):
++            n = max(n, rec.get("turn_number", 0))
+         return n
+ 
+     def _write_heartbeat(self, project_id, status):
+@@ -580,15 +580,16 @@ class Runner:
+         if reply_to is None:
+             last = self._last_message(project_id, sender="chatgpt")
+             return bool(last and last.get("content_sha256") == res.get("content_sha256"))
+-        return any(rec.get("kind") == "message" and rec.get("project_id") == project_id
+-                   and rec.get("status") == "received" and rec.get("reply_to_nonce") == reply_to
+-                   for rec in self._records())
++        return any(rec.get("status") == "received" and rec.get("reply_to_nonce") == reply_to
++                   for rec in self._messages(project_id))
+ 
+     def _manual_recovery(self, project_id, blockers):
+         """Stop: the project is paused (if the ledger can be written) and the
+         content-free references of what must be recorded are printed. Nothing
+         is replayed or resent; the consumed records are left as they are."""
++        rejected = []
+         if not any(b.get("kind") == "ledger_integrity_unknown" for b in blockers):
++            rejected = file_log.project_view(self._records(), project_id)["rejected"]
+             project = self._project(project_id)
+             if project is not None and project.get("status") != "PAUSED":
+                 self._set_status(project_id, "PAUSED",
+@@ -598,6 +599,8 @@ class Runner:
+             "status": "manual_recovery_required",
+             "project_id": project_id,
+             "recovery": blockers,
++            # content-free: message records that did not count as recovery (kept as history)
++            "rejected_recovery_records": rejected,
+             "instruction": "This project cannot advance, send, read or resume. "
+                            "unrecorded_final_consumption: a final reply was "
+                            "consumed (its adapter_op record at ledger_seq holds "
+@@ -605,15 +608,114 @@ class Runner:
+                            "unrecorded_confirmed_send: a delivered send has no "
+                            "'sent' message. Nothing is replayed or resent "
+                            "automatically. Ask the user to review these records. "
+-                           "To recover, append with file_log.py append exactly one "
+-                           "message per item: a received message with the same "
+-                           "project_id, read_nonce, reply_to_nonce, origin and the "
+-                           "exact consumed content; or a sent message with the "
+-                           "send's message_id or send_nonce and the exact sent "
+-                           "text. Then: resume --project-id %s" % project_id,
++                           "To recover each item: recover --project-id %s "
++                           "--ledger-seq <ledger_seq> (a consumed reply is taken "
++                           "from its ledger record; a confirmed send needs "
++                           "--content-file with the exact sent text). All "
++                           "message fields and the turn are derived from the "
++                           "ledger. A record that does not match stays in the "
++                           "ledger as history and does not count. Then: "
++                           "resume --project-id %s" % (project_id, project_id),
+         }, ensure_ascii=False))
+         return 1
+ 
++    def recover(self, project_id, ledger_seq, content_file=None):
++        """RC15 candidate 8: explicit operator recovery of ONE unresolved item (the
++        ledger_seq printed by manual_recovery_required). Every field of the message
++        is derived from the authoritative ledger records: project, direction,
++        sender, origin, read_nonce, reply_to_nonce, send_nonce, message_id, the
++        consumed content (from the consumption record itself) and the next turn.
++        For a confirmed send the sent text is not in the ledger: --content-file
++        must hold it and its hash must equal the send's. Validation and the write
++        happen under the project lock, and the replay (file_log.project_view) must
++        then accept the written message. A refusal writes a content-free
++        recovery_rejected audit event and no message. Nothing is sent or read."""
++        return self._locked(project_id, self._recover, ledger_seq, content_file)
++
++    def _recover_refused(self, project_id, ledger_seq, reason, instruction):
++        try:
++            file_log.append_record(self.log_path, {"kind": "recovery_rejected", "project_id": project_id,
++                                                   "ledger_seq": ledger_seq, "reason": reason})
++        except (ValueError, OSError):
++            pass
++        print(json.dumps({"status": "recovery_refused", "project_id": project_id, "ledger_seq": ledger_seq,
++                          "reason": reason, "instruction": instruction}, ensure_ascii=False))
++        return 1
++
++    def _recover(self, project_id, ledger_seq, content_file=None):
++        if self._project(project_id) is None:
++            print(json.dumps({"error": "project_not_found", "project_id": project_id}, ensure_ascii=False))
++            return 1
++        records = self._records()
++        view = file_log.project_view(records, project_id)
++        item = next((b for b in view["blockers"] if b.get("ledger_seq") == ledger_seq), None)
++        if item is None:
++            return self._recover_refused(
++                project_id, ledger_seq, "no_open_item_at_ledger_seq",
++                "No unresolved record of this project has this ledger_seq (already "
++                "recovered, or not a final consumption / confirmed send). Run "
++                "resume to see what is still open.")
++        if item["kind"] not in ("unrecorded_final_consumption", "unrecorded_confirmed_send"):
++            return self._recover_refused(
++                project_id, ledger_seq, item["kind"],
++                "The source record itself fails its integrity check, so the "
++                "message cannot be recovered unambiguously. Do not edit the "
++                "ledger; keep the project paused and report it.")
++        source = next(x for x in records if x.get("seq") == ledger_seq)
++        text = None
++        if content_file:
++            try:
++                with open(content_file, "r", encoding="utf-8") as f:
++                    text = f.read()
++            except OSError as e:
++                print(json.dumps({"error": f"cannot read content file: {e}"}, ensure_ascii=False))
++                return 2
++        if item["kind"] == "unrecorded_final_consumption":
++            content = source["content"]
++            if text is not None and text != content:
++                return self._recover_refused(
++                    project_id, ledger_seq, "content_differs_from_consumed_record",
++                    "The consumed reply is taken from its ledger record; omit "
++                    "--content-file or give exactly that text.")
++            ref = item["read_nonce"]
++            rec = {"kind": "message", "project_id": project_id, "message_id": "m-" + ref,
++                   "read_nonce": ref, "reply_to_nonce": item["reply_to_nonce"],
++                   "origin": source.get("origin"), "sender": file_log.sender_for_origin(source.get("origin")),
++                   "content": content, "status": "received"}
++        else:
++            if not source.get("content_sha256"):
++                return self._recover_refused(
++                    project_id, ledger_seq, "send_hash_missing",
++                    "This send has no recorded content hash (older ledger), so the "
++                    "sent text cannot be verified. Keep the project paused.")
++            if text is None or hashlib.sha256(text.encode("utf-8")).hexdigest() != source["content_sha256"]:
++                return self._recover_refused(
++                    project_id, ledger_seq, "content_does_not_match_send",
++                    "Give the exact text that was sent with --content-file; its "
++                    "SHA-256 must equal the send's recorded hash.")
++            ref = source["nonce"]
++            rec = {"kind": "message", "project_id": project_id, "message_id": source["message_id"],
++                   "send_nonce": ref, "sender": file_log.SENT_MESSAGE_SENDER, "content": text,
++                   "status": "sent"}
++        taken = {x.get("message_id") for x in records if x.get("kind") == "message"}
++        n = 0
++        while rec["message_id"] in taken:
++            n += 1
++            rec["message_id"] = "m-recovered-%s-%d" % (ref, n)
++        rec["turn_number"] = self._turn_number(project_id) + 1
++        rec["recovered_from_seq"] = ledger_seq
++        saved = file_log.append_record(self.log_path, rec)
++        after = file_log.project_view(self._records(), project_id)
++        if saved["message_id"] not in {m.get("message_id") for m in after["effective"]}:
++            return self._recover_refused(project_id, ledger_seq, "written_record_not_accepted",
++                                         "The recovery record was not accepted; report it.")
++        print(json.dumps({"status": "recovered", "project_id": project_id, "ledger_seq": ledger_seq,
++                          "message_id": saved["message_id"], "turn_number": saved["turn_number"],
++                          "remaining": after["blockers"],
++                          "next": ("resume --project-id %s" % project_id) if not after["blockers"]
++                          else "recover the remaining items"}, ensure_ascii=False))
++        return 0
++
+     def record_send(self, project_id, message_id, outcome, content_file=None):
+         """Record the outcome of a browser-task send (handoff completion).
+ 
+@@ -1033,6 +1135,10 @@ def main(argv=None):
+     p_adv.add_argument("--site", default="chatgpt")
+     p_res = sub.add_parser("resume")
+     p_res.add_argument("--project-id", required=True)
++    p_recover = sub.add_parser("recover")
++    p_recover.add_argument("--project-id", required=True)
++    p_recover.add_argument("--ledger-seq", required=True, type=int)
++    p_recover.add_argument("--content-file", default=None)
+     p_recsend = sub.add_parser("record-send")
+     p_recsend.add_argument("--project-id", required=True)
+     p_recsend.add_argument("--message-id", required=True)
+@@ -1098,6 +1204,8 @@ def main(argv=None):
+         return runner.advance(args.project_id, args.reply_file, args.site)
+     if args.command == "resume":
+         return runner.resume(args.project_id)
++    if args.command == "recover":
++        return runner.recover(args.project_id, args.ledger_seq, args.content_file)
+     if args.command == "record-send":
+         return runner.record_send(args.project_id, args.message_id,
+                                   args.outcome, args.content_file)
+diff --git a/tests/test_recovery_gate.py b/tests/test_recovery_gate.py
+index 30b6898..201d163 100644
+--- a/tests/test_recovery_gate.py
++++ b/tests/test_recovery_gate.py
+@@ -30,6 +30,20 @@ process exits (os._exit) right after the durable record.
+         collaboration project: refused before any command (also the Muse preflight)
+     E02 standalone adapter use (no project record) is not gated
+     L01 lock order project -> transaction -> ledger; no lock taken twice
++    V01 a correct recovery with a wrong turn_number is rejected; the correct turn
++        then closes it and the turns continue 3, 4
++    V02 an incorrect recovery, then a correct one: the incorrect record stays in
++        the ledger as history but is not in the transcript and not counted
++    V03 the consumed record's own stored hash/length and the recovery record's are
++        verified: neither an altered consumption nor a bad recovery line clears
++    V04 a second recovery of an item already recovered is not counted
++    V05 a wrong sender (otherwise correct), wrong transaction or origin is
++        rejected; run.py recover then derives every field and closes the item
++    V06 two concurrent run.py recover calls for one item: exactly one message
++    V07 confirmed-send recovery with wrong references, direction, sender or text
++        is rejected; the correct text closes it
++    V08 several items recovered in sequence: turns stay consecutive, the round
++        limit is reached exactly at turn 6
+ 
+ Every blocked send asserts: no new send_intent, no command dispatched to the
+ host, no new turn, no new consumption. RUN_SOURCE=<package root> runs the tests
+@@ -74,6 +88,13 @@ SCRIPT = {_sha(T1): [("SYNTH-REPLY-1", False)], _sha(T2): [("SYNTH-REPLY-2", Fal
+ 
+ 
+ # --- worker processes (top level: importable by spawn) ---------------------------
++def recover_worker(root, script, seq, barrier, q):
++    run, r = adv.runner(root, script)
++    barrier.wait(WAIT)
++    code, res = call(r.recover, PID, seq)
++    q.put((code, res.get("status") or res.get("error"), res.get("reason")))
++
++
+ def crash_after_send_success_worker(root, script, text_path):
+     """advance --reply-file that dies right after the confirmed send was recorded."""
+     run, r = adv.runner(root, script)
+@@ -201,7 +222,7 @@ class _Gate(adv._Base):
+         rec = {"kind": "message", "project_id": PID, "message_id": "m-rec-" + final["nonce"],
+                "read_nonce": final["nonce"], "reply_to_nonce": final["detail"][len("final:"):],
+                "sender": "chatgpt" if "chatgpt" in final.get("origin", "") else "muse",
+-               "origin": final.get("origin"), "turn_number": self.snapshot()["turn"] + 1,
++               "origin": final.get("origin"), "turn_number": self.r._turn_number(PID) + 1,
+                "content": final["content"], "status": "received"}
+         rec.update(over)
+         rec = {k: v for k, v in rec.items() if v is not None}
+@@ -470,6 +491,225 @@ class RecoveryGateTests(_Gate):
+         self.assert_clean()
+ 
+ 
++class RecoveryIntegrityTests(_Gate):
++    """Plus review of 51f6dca: rejected recovery attempts are audit history only."""
++
++    def refused_with(self, reason):
++        code, res = call(self.r.resume, PID)
++        self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), res)
++        self.assertIn(reason, [x["reason"] for x in res.get("rejected_recovery_records", [])], res)
++        self.assertNotIn("SYNTH-", json.dumps(res))
++
++    def continue_two_turns(self, first_turn):
++        self.restart()
++        code, res = call(self.r.resume, PID)
++        self.assertEqual((code, res.get("status")), (0, "resumed"), res)
++        code, res = call(self.r.advance, PID, reply_file=self.reply_file(T2), site="chatgpt")
++        self.assertEqual((code, res.get("status"), res.get("turn_number")), (0, "sent", first_turn), res)
++        code, res = call(self.r.advance, PID, site="chatgpt")
++        self.assertEqual((code, res.get("status"), res.get("turn_number")),
++                         (0, "next_round_needed", first_turn + 1), res)
++        self.assertEqual([(m["turn_number"], m["content"]) for m in self.r._messages(PID)],
++                         [(1, T1), (2, "SYNTH-REPLY-1"), (3, T2), (4, "SYNTH-REPLY-2")])
++        self.assert_clean()
++
++    def test_V01_wrong_turn_rejected_then_correct_turn(self):
++        self.send(T1, "chatgpt")
++        self.crash_consume()
++        final = self.final_for(self.intents()[-1]["nonce"])
++        for n, bad_turn in enumerate((99, 1, 0, 3)):
++            self.assertEqual(self.recover(final, message_id="m-turn-%d" % n, turn_number=bad_turn), 0)
++            self.restart()
++            self.refused_with("wrong_turn")
++            self.assertEqual(self.r._turn_number(PID), 1)
++        self.assertEqual(self.recover(final, message_id="m-turn-ok", turn_number=2), 0)
++        self.continue_two_turns(3)
++
++    def test_V02_incorrect_then_correct_recovery(self):
++        self.send(T1, "chatgpt")
++        self.crash_consume()
++        final = self.final_for(self.intents()[-1]["nonce"])
++        self.assertEqual(self.recover(final, message_id="m-bad", content="SYNTH-WRONG"), 0)
++        self.restart()
++        self.refused_with("wrong_content")
++        self.assertEqual(self.r._turn_number(PID), 1)               # the bad record is not counted
++        self.assertEqual(self.recover(final, message_id="m-good"), 0)
++        self.continue_two_turns(3)
++        raw = [m["message_id"] for m in self.messages()]
++        self.assertIn("m-bad", raw)                                  # kept as append-only history
++        self.assertNotIn("m-bad", [m["message_id"] for m in self.r._messages(PID)])
++
++    def test_V03_consumed_and_recovery_integrity_are_verified(self):
++        self.send(T1, "chatgpt")
++        self.crash_consume()
++        final = self.final_for(self.intents()[-1]["nonce"])
++        # (a) a recovery line whose stored hash does not match its content
++        rec = {"kind": "message", "project_id": PID, "message_id": "m-badhash", "read_nonce": final["nonce"],
++               "reply_to_nonce": final["detail"][len("final:"):], "sender": "chatgpt", "origin": final["origin"],
++               "turn_number": 2, "content": final["content"], "status": "received",
++               "content_sha256": "0" * 64, "content_len": len(final["content"]), "seq": 999, "ts": "x"}
++        with open(self.r.log_path, "a", encoding="utf-8") as handle:
++            handle.write(json.dumps(rec) + "\n")
++        self.restart()
++        self.refused_with("message_integrity_failed")
++        # (b) the consumed record altered on disk (its stored hash left): never cleared
++        with open(self.r.log_path, encoding="utf-8") as handle:
++            lines = handle.read().splitlines()
++        i = next(k for k, l in enumerate(lines) if '"adapter_op"' in l and final["nonce"] in l)
++        altered = json.loads(lines[i])
++        altered["content"] = "SYNTH-ALTERED"
++        lines[i] = json.dumps(altered)
++        with open(self.r.log_path, "w", encoding="utf-8") as handle:
++            handle.write("\n".join(lines[:-1]) + "\n")             # drop the bad line again
++        self.restart()
++        code, res = call(self.r.resume, PID)
++        self.assertEqual([b["kind"] for b in res.get("recovery", [])], ["consumption_integrity_failed"], res)
++        for n, content in enumerate(("SYNTH-ALTERED", final["content"])):
++            self.assertEqual(self.recover(dict(final, content=content), message_id="m-alt-%d" % n), 0)
++            self.restart()
++            self.refused_with("consumption_integrity_failed")
++        # run.py recover refuses it too, with a content-free audit event and no message
++        n_msgs = len(self.messages())
++        code, res = call(self.r.recover, PID, final["seq"])
++        self.assertEqual((code, res.get("status"), res.get("reason")),
++                         (1, "recovery_refused", "consumption_integrity_failed"), res)
++        self.assertEqual(len(self.messages()), n_msgs)
++        self.assertIn("consumption_integrity_failed",
++                      [x["reason"] for x in self.ledger() if x.get("kind") == "recovery_rejected"])
++
++    def test_V04_second_recovery_of_the_same_item_not_counted(self):
++        self.send(T1, "chatgpt")
++        self.crash_consume()
++        final = self.final_for(self.intents()[-1]["nonce"])
++        self.assertEqual(self.recover(final, message_id="m-first"), 0)
++        self.assertEqual(self.recover(final, message_id="m-again"), 0)     # same item, next turn
++        self.restart()
++        rejected = file_reasons = self.run.file_log.project_view(self.ledger(), PID)["rejected"]
++        self.assertEqual([(x["message_id"], x["reason"]) for x in file_reasons],
++                         [("m-again", "duplicate_recovery_record")], rejected)
++        self.continue_two_turns(3)
++
++
++class RecoveryCommandTests(RecoveryIntegrityTests):
++    """run.py recover: the operator names the item; every field is derived."""
++    test_V01_wrong_turn_rejected_then_correct_turn = None
++    test_V02_incorrect_then_correct_recovery = None
++    test_V03_consumed_and_recovery_integrity_are_verified = None
++    test_V04_second_recovery_of_the_same_item_not_counted = None
++
++    def recover_cmd(self, seq, content=None):
++        args = {}
++        if content is not None:
++            path = os.path.join(self.tmp, "content-%d.txt" % seq)
++            with open(path, "w", encoding="utf-8") as handle:
++                handle.write(content)
++            args["content_file"] = path
++        self.restart()
++        return call(self.r.recover, PID, seq, **args)
++
++    def test_V05_wrong_sender_or_metadata_then_correct(self):
++        self.send(T1, "chatgpt")
++        self.crash_consume()
++        final = self.final_for(self.intents()[-1]["nonce"])
++        for label, over, reason in (("sender", dict(sender="muse"), "wrong_sender"),
++                                    ("no-sender", dict(sender=None), "wrong_sender"),
++                                    ("tx", dict(reply_to_nonce="s-other"), "wrong_transaction"),
++                                    ("origin", dict(origin=ORIGINS["muse"]), "wrong_origin")):
++            self.assertEqual(self.recover(final, message_id="m-bad-" + label, **over), 0)
++            self.restart()
++            self.refused_with(reason)
++            self.assertEqual(self.r._turn_number(PID), 1)
++        code, res = self.recover_cmd(final["seq"])
++        self.assertEqual((code, res.get("status"), res.get("turn_number"), res.get("remaining")),
++                         (0, "recovered", 2, []), res)
++        got = [m for m in self.r._messages(PID) if m.get("status") == "received"]
++        self.assertEqual([(m["sender"], m["origin"], m["read_nonce"], m["reply_to_nonce"], m["content"])
++                          for m in got],
++                         [("chatgpt", ORIGINS["chatgpt"], final["nonce"], final["detail"][6:], "SYNTH-REPLY-1")])
++        self.assertNotIn("SYNTH-", json.dumps(res))
++        self.continue_two_turns(3)
++
++    def test_V06_two_concurrent_recover_calls(self):
++        self.send(T1, "chatgpt")
++        self.crash_consume()
++        final = self.final_for(self.intents()[-1]["nonce"])
++        barrier, q = CTX.Barrier(2), CTX.Queue()
++        run_procs([CTX.Process(target=recover_worker, args=(self.root, self.script, final["seq"], barrier, q))
++                   for _ in range(2)])
++        results = sorted(q.get(timeout=WAIT) for _ in range(2))
++        self.assertEqual(results, [(0, "recovered", None), (1, "recovery_refused", "no_open_item_at_ledger_seq")])
++        self.restart()
++        recovered = [m for m in self.messages() if m.get("recovered_from_seq") == final["seq"]]
++        self.assertEqual(len(recovered), 1)
++        self.assertEqual([x["reason"] for x in self.ledger() if x.get("kind") == "recovery_rejected"],
++                         ["no_open_item_at_ledger_seq"])
++        self.continue_two_turns(3)
++
++    def test_V07_confirmed_send_recovery_references_and_direction(self):
++        p = CTX.Process(target=crash_after_send_success_worker, args=(self.root, self.script, self.reply_file(T1)))
++        run_procs([p])
++        self.assertEqual(p.exitcode, 9)
++        self.restart()
++        intent = self.intents()[-1]
++        base = {"kind": "message", "project_id": PID, "sender": "muse", "turn_number": 1, "content": T1,
++                "status": "sent"}
++        bad = {"wrong-send-nonce": dict(send_nonce="s-other"),
++               "wrong-direction": dict(status="received", read_nonce=intent["nonce"], reply_to_nonce=intent["nonce"],
++                                       origin=ORIGINS["chatgpt"], sender="chatgpt"),
++               "wrong-sender": dict(send_nonce=intent["nonce"], sender="chatgpt"),
++               "wrong-text": dict(send_nonce=intent["nonce"], content="SYNTH-NOT-SENT")}
++        for label, over in bad.items():
++            rec = dict(base, message_id="m-bad-" + label, **over)
++            path = os.path.join(self.tmp, label + ".json")
++            with open(path, "w", encoding="utf-8") as handle:
++                json.dump(rec, handle)
++            with contextlib.redirect_stdout(io.StringIO()):
++                self.assertEqual(self.run.file_log.main(["append", "--log", self.r.log_path, "--record-file", path]), 0)
++            self.restart()
++            code, res = call(self.r.resume, PID)
++            self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), (label, res))
++            self.assertEqual(self.r._turn_number(PID), 0, label)
++        code, res = self.recover_cmd(intent["seq"])                       # no text given
++        self.assertEqual((code, res.get("reason")), (1, "content_does_not_match_send"), res)
++        code, res = self.recover_cmd(intent["seq"], "SYNTH-NOT-SENT")
++        self.assertEqual((code, res.get("reason")), (1, "content_does_not_match_send"), res)
++        code, res = self.recover_cmd(intent["seq"], T1)
++        self.assertEqual((code, res.get("status"), res.get("turn_number")), (0, "recovered", 1), res)
++        self.restart()
++        self.assertEqual(call(self.r.resume, PID)[0], 0)
++        code, res = call(self.r.advance, PID, site="chatgpt")
++        self.assertEqual((code, res.get("status"), res.get("turn_number")), (0, "next_round_needed", 2), res)
++        self.assertEqual(len(self.intents()), 1)                         # never resent
++        self.assert_clean()
++
++    def test_V08_several_items_in_sequence_and_round_limit(self):
++        self.send(T1, "chatgpt")
++        self.send(T2, "muse")
++        x, y = [i["nonce"] for i in self.intents()]
++        self.crash_consume()
++        self.forge_consumption(y, "muse", "SYNTH-REPLY-2")
++        # rejected attempts first: they must not move the turn or the round limit
++        for n, turn in enumerate((3, 50, 99)):
++            self.assertEqual(self.recover(self.final_for(y), message_id="m-noise-%d" % n, turn_number=turn,
++                                          content="SYNTH-NOISE"), 0)
++        self.restart()
++        self.assertEqual(self.r._turn_number(PID), 2)
++        # recover the muse item first, then the chatgpt one (any order; turns stay consecutive)
++        for nonce, turn in ((y, 3), (x, 4)):
++            code, res = self.recover_cmd(self.final_for(nonce)["seq"])
++            self.assertEqual((code, res.get("status"), res.get("turn_number")), (0, "recovered", turn), res)
++        self.restart()
++        self.assertEqual(call(self.r.resume, PID)[0], 0)
++        code, res = call(self.r.advance, PID, reply_file=self.reply_file(T3), site="chatgpt")
++        self.assertEqual((code, res.get("status"), res.get("turn_number")), (0, "sent", 5), res)
++        code, res = call(self.r.advance, PID, site="chatgpt")
++        self.assertEqual((code, res.get("status"), res.get("turn_number")), (0, "next_round_needed", 6), res)
++        code, res = call(self.r.advance, PID, reply_file=self.reply_file("RC15-G-OTHER"), site="chatgpt")
++        self.assertEqual((code, res.get("error")), (1, "round_cap_reached"), res)     # exactly at turn 6
++        self.assertEqual([m["turn_number"] for m in self.r._messages(PID)], [1, 2, 3, 4, 5, 6])
++        self.assert_clean()
++
++
+ class AdapterEntryTests(_Gate):
+     def test_E01_direct_adapter_calls_on_a_blocked_project(self):
+         self.send(T1, "chatgpt")
+@@ -637,17 +877,38 @@ MUTATIONS = {
+         ("transport/adapter.py", "            blockers = self._recovery_blockers(project_id)  # gate: read (early)\n",
+          "            blockers = []  # gate: read (early)\n"),
+         "AdapterEntryTests.test_E01_direct_adapter_calls_on_a_blocked_project", "health"],
++    "recovery_turn_check_removed": [
++        ("orchestrator/file_log.py", "                elif rec.get(\"turn_number\") != turn + 1:\n",
++         "                elif False:\n"),
++        "RecoveryIntegrityTests.test_V01_wrong_turn_rejected_then_correct_turn", "resumed"],
++    "recovery_integrity_check_removed": [
++        ("orchestrator/file_log.py",
++         "    return isinstance(content, str) and rec.get(\"content_sha256\") == _content_hash(content) \\\n"
++         "        and rec.get(\"content_len\") == len(content)\n",
++         "    return isinstance(content, str)\n"),
++        "RecoveryIntegrityTests.test_V03_consumed_and_recovery_integrity_are_verified", "resumed"],
++    "rejected_records_counted_as_messages": [
++        ("orchestrator/run.py", "        return file_log.project_view(self._records(), project_id)[\"effective\"]\n",
++         "        return [m for m in self._records() if m.get(\"kind\") == \"message\" "
++         "and m.get(\"project_id\") == project_id]\n"),
++        "RecoveryIntegrityTests.test_V02_incorrect_then_correct_recovery", "!= 1"],
++    "recovery_sender_check_removed": [
++        ("orchestrator/file_log.py",
++         "                elif _expected_sender(key, item) is None or rec.get(\"sender\") != _expected_sender(key, item):  # sender check\n",
++         "                elif False:  # sender check\n"),
++        "RecoveryCommandTests.test_V05_wrong_sender_or_metadata_then_correct", "resumed"],
+     "resume_guard_removed": [
+         ("orchestrator/run.py", "        blockers = self._recovery_blockers(project_id)  # gate: resume\n",
+          "        blockers = []  # gate: resume\n"),
+         "RecoveryGateTests.test_G04_resume_after_crash", "resumed"],
+     "project_scope_reduced_to_latest_site_transaction": [
+-        ("orchestrator/file_log.py", "    scope = consumptions  # project-wide: every consumption of the project\n",
+-         "    scope = [c for c in consumptions if c['_latest_on_site']]  # project-wide: every consumption of the project\n"),
++        ("orchestrator/file_log.py", "    scope = list(open_items.values())  # project-wide: every unresolved item of the project\n",
++         "    scope = [i for i in open_items.values() if i['_latest_on_site']]  # project-wide: every unresolved item of the project\n"),
+         "RecoveryGateTests.test_G07_older_consumption_not_hidden_by_newer_transaction", "next_round_needed"],
+     "recovery_content_check_removed": [
+-        ("orchestrator/file_log.py", "                   and _content_hash(m.get(\"content\") or \"\") == chash\n",
+-         "                   and True\n"),
++        ("orchestrator/file_log.py",
++         "                elif item[\"_hash\"] is not None and _content_hash(rec[\"content\"]) != item[\"_hash\"]:  # recovery content check\n",
++         "                elif False:  # recovery content check\n"),
+         "RecoveryGateTests.test_G11_incorrect_recovery_records_do_not_clear", "resumed"],
+     "project_lock_removed": [
+         ("orchestrator/run.py", "        return FileLock(self.log_path + \".project-%s.lock\" % key, timeout=PROJECT_LOCK_TIMEOUT)\n",
