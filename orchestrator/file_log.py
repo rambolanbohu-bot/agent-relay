@@ -333,28 +333,44 @@ def reconcile(log_path, verify_fn=None):
     return result
 
 
-def recovery_blockers(records, project_id):
-    """RC15 candidate 8: the project-wide recovery gate (the one authoritative check).
+def _integrity_ok(rec):
+    """The stored content hash and length match the stored content."""
+    content = rec.get("content")
+    return isinstance(content, str) and rec.get("content_sha256") == _content_hash(content) \
+        and rec.get("content_len") == len(content)
 
-    A collaboration project (one with a kind="project" record) is blocked while
-    - a final reply of the project was consumed durably (adapter_op read_latest,
-      status ok, detail "final:<send nonce>", on ANY site, not only the latest
-      transaction) and exactly one later received message does not record it:
-      same project, read_nonce = the consumption's nonce, reply_to_nonce = the
-      send it answers, same origin, content whose hash (recomputed here) equals
-      the consumed content's; or
-    - a send of the project was confirmed (send_success, or send_reconciled
-      "sent") and exactly one later sent message does not record it: same
-      project, message_id or send_nonce of the send, content whose recomputed
-      hash equals the send's.
-    Returns content-free references (nonces, message ids, ledger sequence
-    numbers); empty when not blocked. Records are never modified. Adapter use
-    without a project record (standalone diagnostics) is never blocked."""
+
+def project_view(records, project_id):
+    """RC15 candidate 8: the effective transcript and the recovery gate of a project,
+    from ONE replay of the append-only ledger in order.
+
+    For a collaboration project (one with a kind="project" record):
+    - every final consumption (adapter_op read_latest, status ok, detail
+      "final:<send nonce>") and every confirmed send (send_success, or
+      send_reconciled "sent") of the project, on any site, opens an item;
+    - a message becomes EFFECTIVE (part of the transcript, counted in turns) only
+      if it closes an open item: its stored hash/length match its content, it
+      names the item (received: read_nonce; sent: send_nonce or message_id), and
+      received: same reply_to_nonce and origin, content hash equal to the consumed
+      content's; sent: content hash equal to the send's; and its turn_number is
+      exactly the last effective turn + 1. A consumption whose own stored hash or
+      length does not match its content can never be closed;
+    - any other message is REJECTED (kept in the ledger as audit history, not
+      effective): wrong reference, content, origin or turn, integrity failure,
+      a duplicate of an item already closed, or any message while an item is
+      open that it does not close. Only a message without any reference, written
+      while nothing is open, is accepted as before (older ledgers).
+    The items still open are the blockers. Everything returned is content-free
+    except "effective" (the message records themselves). Records are never
+    modified. A project without a project record is returned unchanged."""
+    msgs = [r for r in records if r.get("kind") == "message" and r.get("project_id") == project_id]
     if not project_id or not any(r.get("kind") == "project" and r.get("project_id") == project_id
                                  for r in records):
-        return []
+        return {"collaboration": False, "effective": msgs, "rejected": [], "blockers": []}
     intents_by_mid, site_of, latest_on_site = {}, {}, {}
-    consumptions, confirmed, received, sent = [], [], [], []
+    open_items, closed = {}, set()
+    effective, rejected = [], []
+    turn = 0
     for rec in records:
         kind = rec.get("kind")
         if kind == "send_intent" and rec.get("project_id") == project_id:
@@ -364,50 +380,74 @@ def recovery_blockers(records, project_id):
         elif kind == "adapter_op" and rec.get("op") == "read_latest" and rec.get("status") == "ok" \
                 and (rec.get("project_id") or "") == project_id \
                 and str(rec.get("detail") or "").startswith("final:"):
-            consumptions.append({"rec": rec, "send_nonce": str(rec["detail"])[len("final:"):]})
+            x = str(rec["detail"])[len("final:"):]
+            ok = _integrity_ok(rec)
+            open_items[("consumption", rec.get("nonce"))] = {
+                "kind": "unrecorded_final_consumption" if ok else "consumption_integrity_failed",
+                "site": site_of.get(x), "read_nonce": rec.get("nonce"), "reply_to_nonce": x,
+                "ledger_seq": rec.get("seq"), "_origin": rec.get("origin"),
+                "_hash": _content_hash(rec["content"]) if ok else None}
         elif kind == "send_success" or (kind == "send_reconciled" and rec.get("status") == "sent"):
             intent = intents_by_mid.get(rec.get("message_id"))
-            if intent is not None and intent not in confirmed:
-                confirmed.append(intent)
+            if intent is not None and ("send", intent.get("nonce")) not in closed:
+                open_items.setdefault(("send", intent.get("nonce")), {
+                    "kind": "unrecorded_confirmed_send", "site": intent.get("site"),
+                    "message_id": intent.get("message_id"), "send_nonce": intent.get("nonce"),
+                    "ledger_seq": intent.get("seq"), "_hash": intent.get("content_sha256")})
         elif kind == "message" and rec.get("project_id") == project_id:
-            if rec.get("status") == "received":
-                received.append(rec)
+            key = None
+            if rec.get("status") == "received" and rec.get("read_nonce"):
+                key = ("consumption", rec.get("read_nonce"))
             elif rec.get("status") == "sent":
-                sent.append(rec)
-    for c in consumptions:
-        c["_latest_on_site"] = latest_on_site.get(site_of.get(c["send_nonce"])) == c["send_nonce"]
-    blockers = []
-    scope = consumptions  # project-wide: every consumption of the project
-    for c in scope:
-        rec = c["rec"]
-        content = rec.get("content")
-        chash = _content_hash(content) if isinstance(content, str) else None
-        matches = [m for m in received
-                   if chash is not None
-                   and m.get("seq", 0) > rec.get("seq", 0)
-                   and m.get("read_nonce") == rec.get("nonce")
-                   and m.get("reply_to_nonce") == c["send_nonce"]
-                   and m.get("origin") == rec.get("origin")
-                   and isinstance(m.get("content"), str)
-                   and _content_hash(m.get("content") or "") == chash
-                   ]
-        if len(matches) != 1:
-            blockers.append({"kind": "unrecorded_final_consumption" if not matches else "duplicate_recovery_record",
-                             "site": site_of.get(c["send_nonce"]), "read_nonce": rec.get("nonce"),
-                             "reply_to_nonce": c["send_nonce"], "ledger_seq": rec.get("seq")})
-    for intent in confirmed:
-        expected = intent.get("content_sha256")
-        matches = [m for m in sent
-                   if m.get("seq", 0) > intent.get("seq", 0)
-                   and (m.get("message_id") == intent.get("message_id")
-                        or (m.get("send_nonce") is not None and m.get("send_nonce") == intent.get("nonce")))
-                   and isinstance(m.get("content"), str)
-                   and (expected is None or _content_hash(m["content"]) == expected)]
-        if len(matches) != 1:
-            blockers.append({"kind": "unrecorded_confirmed_send" if not matches else "duplicate_recovery_record",
-                             "site": intent.get("site"), "message_id": intent.get("message_id"),
-                             "send_nonce": intent.get("nonce"), "ledger_seq": intent.get("seq")})
-    return blockers
+                if rec.get("send_nonce"):
+                    key = ("send", rec.get("send_nonce"))
+                elif rec.get("message_id") in intents_by_mid:
+                    key = ("send", intents_by_mid[rec["message_id"]].get("nonce"))
+            item = open_items.get(key) if key else None
+            reason = None
+            if not _integrity_ok(rec):
+                reason = "message_integrity_failed"
+            elif item is not None:
+                if item["kind"] == "consumption_integrity_failed":
+                    reason = "consumption_integrity_failed"
+                elif key[0] == "consumption" and rec.get("reply_to_nonce") != item["reply_to_nonce"]:
+                    reason = "wrong_transaction"
+                elif key[0] == "consumption" and rec.get("origin") != item["_origin"]:
+                    reason = "wrong_origin"
+                elif item["_hash"] is not None and _content_hash(rec["content"]) != item["_hash"]:  # recovery content check
+                    reason = "wrong_content"
+                elif rec.get("turn_number") != turn + 1:
+                    reason = "wrong_turn"
+            elif key in closed:
+                reason = "duplicate_recovery_record"
+            elif key is not None:
+                reason = "no_matching_record"
+            elif open_items:
+                reason = "project_blocked"
+            if reason:
+                rejected.append({"message_id": rec.get("message_id"), "ledger_seq": rec.get("seq"),
+                                 "reason": reason})
+                continue
+            effective.append(rec)
+            if item is not None:
+                del open_items[key]
+                closed.add(key)
+                turn = rec["turn_number"]
+            elif isinstance(rec.get("turn_number"), int):
+                turn = max(turn, rec["turn_number"])
+    for key, item in open_items.items():
+        item["_latest_on_site"] = key[0] != "consumption" or latest_on_site.get(item["site"]) == item["reply_to_nonce"]
+    scope = list(open_items.values())  # project-wide: every unresolved item of the project
+    blockers = [{k: v for k, v in item.items() if not k.startswith("_")} for item in scope]
+    return {"collaboration": True, "effective": effective, "rejected": rejected, "blockers": blockers}
+
+
+def recovery_blockers(records, project_id):
+    """RC15 candidate 8: the project-wide recovery gate (the one authoritative check):
+    the items of project_view() that no effective message has closed. Content-free
+    references; empty when not blocked; standalone use (no project record) is never
+    blocked."""
+    return project_view(records, project_id)["blockers"]
 
 
 def project_recovery_blockers(log_path, project_id):

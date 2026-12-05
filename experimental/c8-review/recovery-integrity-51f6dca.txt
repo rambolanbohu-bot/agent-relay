@@ -1,0 +1,28 @@
+package: /projects/sandbox/agent-relay
+== 1. correct recovery record with turn_number 99, then the correct turn
+   resume_after_99  (0, 'resumed')
+   resume           (1, 'manual_recovery_required')
+   send_turn        None
+   read_turn        None
+   ledger_messages  [(1, 'sent', 'RC15-V-ROUND-1'), (99, 'received', 'SYNTH-V-REPLY-1'), (100, 'received', 'SYNTH-V-REPLY-1')]
+   effective        (51f6dca has no separate view: every ledger message counts)
+== 2. incorrect recovery (wrong content), then correct recovery
+   resume           (0, 'resumed')
+   send_turn        4
+   read_turn        5
+   ledger_messages  [(1, 'sent', 'RC15-V-ROUND-1'), (2, 'received', 'SYNTH-WRONG'), (3, 'received', 'SYNTH-V-REPLY-1'), (4, 'sent', 'RC15-V-ROUND-2'), (5, 'received', 'SYNTH-V-REPLY-2')]
+   effective        (51f6dca has no separate view: every ledger message counts)
+== 4a. consumed record altered on disk, recovery matches the altered content
+   resume           (0, 'resumed')
+   send_turn        3
+   read_turn        4
+   ledger_messages  [(1, 'sent', 'RC15-V-ROUND-1'), (2, 'received', 'SYNTH-ALTERED-CONSUMED'), (3, 'sent', 'RC15-V-ROUND-2'), (4, 'received', 'SYNTH-V-REPLY-2')]
+   effective        (51f6dca has no separate view: every ledger message counts)
+   verify_log_ok    False
+== 4b. recovery line whose stored content hash does not match its content
+   resume           (0, 'resumed')
+   send_turn        3
+   read_turn        4
+   ledger_messages  [(1, 'sent', 'RC15-V-ROUND-1'), (2, 'received', 'SYNTH-V-REPLY-1'), (3, 'sent', 'RC15-V-ROUND-2'), (4, 'received', 'SYNTH-V-REPLY-2')]
+   effective        (51f6dca has no separate view: every ledger message counts)
+   verify_log_ok    False

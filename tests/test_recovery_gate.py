@@ -30,6 +30,13 @@ process exits (os._exit) right after the durable record.
         collaboration project: refused before any command (also the Muse preflight)
     E02 standalone adapter use (no project record) is not gated
     L01 lock order project -> transaction -> ledger; no lock taken twice
+    V01 a correct recovery with a wrong turn_number is rejected; the correct turn
+        then closes it and the turns continue 3, 4
+    V02 an incorrect recovery, then a correct one: the incorrect record stays in
+        the ledger as history but is not in the transcript and not counted
+    V03 the consumed record's own stored hash/length and the recovery record's are
+        verified: neither an altered consumption nor a bad recovery line clears
+    V04 a second recovery of an item already recovered is not counted
 
 Every blocked send asserts: no new send_intent, no command dispatched to the
 host, no new turn, no new consumption. RUN_SOURCE=<package root> runs the tests
@@ -201,7 +208,7 @@ class _Gate(adv._Base):
         rec = {"kind": "message", "project_id": PID, "message_id": "m-rec-" + final["nonce"],
                "read_nonce": final["nonce"], "reply_to_nonce": final["detail"][len("final:"):],
                "sender": "chatgpt" if "chatgpt" in final.get("origin", "") else "muse",
-               "origin": final.get("origin"), "turn_number": self.snapshot()["turn"] + 1,
+               "origin": final.get("origin"), "turn_number": self.r._turn_number(PID) + 1,
                "content": final["content"], "status": "received"}
         rec.update(over)
         rec = {k: v for k, v in rec.items() if v is not None}
@@ -470,6 +477,97 @@ class RecoveryGateTests(_Gate):
         self.assert_clean()
 
 
+class RecoveryIntegrityTests(_Gate):
+    """Plus review of 51f6dca: rejected recovery attempts are audit history only."""
+
+    def refused_with(self, reason):
+        code, res = call(self.r.resume, PID)
+        self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), res)
+        self.assertIn(reason, [x["reason"] for x in res.get("rejected_recovery_records", [])], res)
+        self.assertNotIn("SYNTH-", json.dumps(res))
+
+    def continue_two_turns(self, first_turn):
+        self.restart()
+        code, res = call(self.r.resume, PID)
+        self.assertEqual((code, res.get("status")), (0, "resumed"), res)
+        code, res = call(self.r.advance, PID, reply_file=self.reply_file(T2), site="chatgpt")
+        self.assertEqual((code, res.get("status"), res.get("turn_number")), (0, "sent", first_turn), res)
+        code, res = call(self.r.advance, PID, site="chatgpt")
+        self.assertEqual((code, res.get("status"), res.get("turn_number")),
+                         (0, "next_round_needed", first_turn + 1), res)
+        self.assertEqual([(m["turn_number"], m["content"]) for m in self.r._messages(PID)],
+                         [(1, T1), (2, "SYNTH-REPLY-1"), (3, T2), (4, "SYNTH-REPLY-2")])
+        self.assert_clean()
+
+    def test_V01_wrong_turn_rejected_then_correct_turn(self):
+        self.send(T1, "chatgpt")
+        self.crash_consume()
+        final = self.final_for(self.intents()[-1]["nonce"])
+        for n, bad_turn in enumerate((99, 1, 0, 3)):
+            self.assertEqual(self.recover(final, message_id="m-turn-%d" % n, turn_number=bad_turn), 0)
+            self.restart()
+            self.refused_with("wrong_turn")
+            self.assertEqual(self.r._turn_number(PID), 1)
+        self.assertEqual(self.recover(final, message_id="m-turn-ok", turn_number=2), 0)
+        self.continue_two_turns(3)
+
+    def test_V02_incorrect_then_correct_recovery(self):
+        self.send(T1, "chatgpt")
+        self.crash_consume()
+        final = self.final_for(self.intents()[-1]["nonce"])
+        self.assertEqual(self.recover(final, message_id="m-bad", content="SYNTH-WRONG"), 0)
+        self.restart()
+        self.refused_with("wrong_content")
+        self.assertEqual(self.r._turn_number(PID), 1)               # the bad record is not counted
+        self.assertEqual(self.recover(final, message_id="m-good"), 0)
+        self.continue_two_turns(3)
+        raw = [m["message_id"] for m in self.messages()]
+        self.assertIn("m-bad", raw)                                  # kept as append-only history
+        self.assertNotIn("m-bad", [m["message_id"] for m in self.r._messages(PID)])
+
+    def test_V03_consumed_and_recovery_integrity_are_verified(self):
+        self.send(T1, "chatgpt")
+        self.crash_consume()
+        final = self.final_for(self.intents()[-1]["nonce"])
+        # (a) a recovery line whose stored hash does not match its content
+        rec = {"kind": "message", "project_id": PID, "message_id": "m-badhash", "read_nonce": final["nonce"],
+               "reply_to_nonce": final["detail"][len("final:"):], "sender": "chatgpt", "origin": final["origin"],
+               "turn_number": 2, "content": final["content"], "status": "received",
+               "content_sha256": "0" * 64, "content_len": len(final["content"]), "seq": 999, "ts": "x"}
+        with open(self.r.log_path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(rec) + "\n")
+        self.restart()
+        self.refused_with("message_integrity_failed")
+        # (b) the consumed record altered on disk (its stored hash left): never cleared
+        with open(self.r.log_path, encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+        i = next(k for k, l in enumerate(lines) if '"adapter_op"' in l and final["nonce"] in l)
+        altered = json.loads(lines[i])
+        altered["content"] = "SYNTH-ALTERED"
+        lines[i] = json.dumps(altered)
+        with open(self.r.log_path, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(lines[:-1]) + "\n")             # drop the bad line again
+        self.restart()
+        code, res = call(self.r.resume, PID)
+        self.assertEqual([b["kind"] for b in res.get("recovery", [])], ["consumption_integrity_failed"], res)
+        for n, content in enumerate(("SYNTH-ALTERED", final["content"])):
+            self.assertEqual(self.recover(dict(final, content=content), message_id="m-alt-%d" % n), 0)
+            self.restart()
+            self.refused_with("consumption_integrity_failed")
+
+    def test_V04_second_recovery_of_the_same_item_not_counted(self):
+        self.send(T1, "chatgpt")
+        self.crash_consume()
+        final = self.final_for(self.intents()[-1]["nonce"])
+        self.assertEqual(self.recover(final, message_id="m-first"), 0)
+        self.assertEqual(self.recover(final, message_id="m-again"), 0)     # same item, next turn
+        self.restart()
+        rejected = file_reasons = self.run.file_log.project_view(self.ledger(), PID)["rejected"]
+        self.assertEqual([(x["message_id"], x["reason"]) for x in file_reasons],
+                         [("m-again", "duplicate_recovery_record")], rejected)
+        self.continue_two_turns(3)
+
+
 class AdapterEntryTests(_Gate):
     def test_E01_direct_adapter_calls_on_a_blocked_project(self):
         self.send(T1, "chatgpt")
@@ -637,17 +735,33 @@ MUTATIONS = {
         ("transport/adapter.py", "            blockers = self._recovery_blockers(project_id)  # gate: read (early)\n",
          "            blockers = []  # gate: read (early)\n"),
         "AdapterEntryTests.test_E01_direct_adapter_calls_on_a_blocked_project", "health"],
+    "recovery_turn_check_removed": [
+        ("orchestrator/file_log.py", "                elif rec.get(\"turn_number\") != turn + 1:\n",
+         "                elif False:\n"),
+        "RecoveryIntegrityTests.test_V01_wrong_turn_rejected_then_correct_turn", "resumed"],
+    "recovery_integrity_check_removed": [
+        ("orchestrator/file_log.py",
+         "    return isinstance(content, str) and rec.get(\"content_sha256\") == _content_hash(content) \\\n"
+         "        and rec.get(\"content_len\") == len(content)\n",
+         "    return isinstance(content, str)\n"),
+        "RecoveryIntegrityTests.test_V03_consumed_and_recovery_integrity_are_verified", "resumed"],
+    "rejected_records_counted_as_messages": [
+        ("orchestrator/run.py", "        return file_log.project_view(self._records(), project_id)[\"effective\"]\n",
+         "        return [m for m in self._records() if m.get(\"kind\") == \"message\" "
+         "and m.get(\"project_id\") == project_id]\n"),
+        "RecoveryIntegrityTests.test_V02_incorrect_then_correct_recovery", "!= 1"],
     "resume_guard_removed": [
         ("orchestrator/run.py", "        blockers = self._recovery_blockers(project_id)  # gate: resume\n",
          "        blockers = []  # gate: resume\n"),
         "RecoveryGateTests.test_G04_resume_after_crash", "resumed"],
     "project_scope_reduced_to_latest_site_transaction": [
-        ("orchestrator/file_log.py", "    scope = consumptions  # project-wide: every consumption of the project\n",
-         "    scope = [c for c in consumptions if c['_latest_on_site']]  # project-wide: every consumption of the project\n"),
+        ("orchestrator/file_log.py", "    scope = list(open_items.values())  # project-wide: every unresolved item of the project\n",
+         "    scope = [i for i in open_items.values() if i['_latest_on_site']]  # project-wide: every unresolved item of the project\n"),
         "RecoveryGateTests.test_G07_older_consumption_not_hidden_by_newer_transaction", "next_round_needed"],
     "recovery_content_check_removed": [
-        ("orchestrator/file_log.py", "                   and _content_hash(m.get(\"content\") or \"\") == chash\n",
-         "                   and True\n"),
+        ("orchestrator/file_log.py",
+         "                elif item[\"_hash\"] is not None and _content_hash(rec[\"content\"]) != item[\"_hash\"]:  # recovery content check\n",
+         "                elif False:  # recovery content check\n"),
         "RecoveryGateTests.test_G11_incorrect_recovery_records_do_not_clear", "resumed"],
     "project_lock_removed": [
         ("orchestrator/run.py", "        return FileLock(self.log_path + \".project-%s.lock\" % key, timeout=PROJECT_LOCK_TIMEOUT)\n",

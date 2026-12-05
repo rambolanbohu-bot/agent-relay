@@ -227,12 +227,14 @@ class Runner:
         return project is not None and project.get("status") in (
             "COMPLETED", "BLOCKED")
 
+    def _messages(self, project_id):
+        """RC15 candidate 8: the project's effective transcript. Rejected recovery
+        attempts stay in the ledger as history but are not messages of the
+        collaboration (file_log.project_view)."""
+        return file_log.project_view(self._records(), project_id)["effective"]
+
     def _last_message(self, project_id, sender=None):
-        for rec in reversed(self._records()):
-            if rec.get("kind") != "message":
-                continue
-            if rec.get("project_id") != project_id:
-                continue
+        for rec in reversed(self._messages(project_id)):
             if sender and rec.get("sender") != sender:
                 continue
             return rec
@@ -240,10 +242,8 @@ class Runner:
 
     def _turn_number(self, project_id):
         n = 0
-        for rec in self._records():
-            if rec.get("project_id") == project_id \
-                    and rec.get("kind") == "message":
-                n = max(n, rec.get("turn_number", 0))
+        for rec in self._messages(project_id):
+            n = max(n, rec.get("turn_number", 0))
         return n
 
     def _write_heartbeat(self, project_id, status):
@@ -580,15 +580,16 @@ class Runner:
         if reply_to is None:
             last = self._last_message(project_id, sender="chatgpt")
             return bool(last and last.get("content_sha256") == res.get("content_sha256"))
-        return any(rec.get("kind") == "message" and rec.get("project_id") == project_id
-                   and rec.get("status") == "received" and rec.get("reply_to_nonce") == reply_to
-                   for rec in self._records())
+        return any(rec.get("status") == "received" and rec.get("reply_to_nonce") == reply_to
+                   for rec in self._messages(project_id))
 
     def _manual_recovery(self, project_id, blockers):
         """Stop: the project is paused (if the ledger can be written) and the
         content-free references of what must be recorded are printed. Nothing
         is replayed or resent; the consumed records are left as they are."""
+        rejected = []
         if not any(b.get("kind") == "ledger_integrity_unknown" for b in blockers):
+            rejected = file_log.project_view(self._records(), project_id)["rejected"]
             project = self._project(project_id)
             if project is not None and project.get("status") != "PAUSED":
                 self._set_status(project_id, "PAUSED",
@@ -598,6 +599,8 @@ class Runner:
             "status": "manual_recovery_required",
             "project_id": project_id,
             "recovery": blockers,
+            # content-free: message records that did not count as recovery (kept as history)
+            "rejected_recovery_records": rejected,
             "instruction": "This project cannot advance, send, read or resume. "
                            "unrecorded_final_consumption: a final reply was "
                            "consumed (its adapter_op record at ledger_seq holds "
@@ -610,7 +613,11 @@ class Runner:
                            "project_id, read_nonce, reply_to_nonce, origin and the "
                            "exact consumed content; or a sent message with the "
                            "send's message_id or send_nonce and the exact sent "
-                           "text. Then: resume --project-id %s" % project_id,
+                           "text; turn_number must be the next turn of the "
+                           "effective transcript (status --project-id shows the "
+                           "current turn). A "
+                           "record that does not match stays in the ledger as "
+                           "history and does not count. Then: resume --project-id %s" % project_id,
         }, ensure_ascii=False))
         return 1
 
