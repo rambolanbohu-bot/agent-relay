@@ -2,12 +2,13 @@
 
 Status: **HOLD. No ZIP built.** Branch `kiro/rc15-candidate-8` (from `11d182d`). Candidates 1–7 unchanged (Candidate 7 ZIP `c2c73a5b…0690` verified). No change to `main`, no merge, release or deployment, no real customer browser operation.
 
-**Final source commit for review: `a1de5904406b3ce6b1f75181a6ada6863e1bd4f0`.** It supersedes `8ebee52` (section 9) and `51f6dca` (section 8). Both reviewers should review this commit. Later commits on the branch (this document) change only `experimental/`: `git diff a1de590 HEAD -- executors orchestrator approvals transport install.py uninstall.py install.bat uninstall.bat protocol windows_e2e_test tests docs README.md SKILL.md LICENSE` is empty.
+**Final source commit for review: `d792db57efec7ecc9bc0b8661393edb458db07c6`.** It supersedes `a1de590` (section 10), `8ebee52` (section 9) and `51f6dca` (section 8). Both reviewers should review this commit. Later commits on the branch (this document) change only `experimental/`: `git diff d792db5 HEAD -- executors orchestrator approvals transport install.py uninstall.py install.bat uninstall.bat protocol windows_e2e_test tests docs README.md SKILL.md LICENSE` is empty.
 
 Diffs:
-- **Focused, since the last reviewed commit:** `experimental/c8-review/source-diff-8ebee52-to-a1de590.patch` (6 files, +103/−17).
+- **Focused, since the last reviewed commit:** `experimental/c8-review/source-diff-a1de590-to-d792db5.patch` (5 files, +186/−22).
+- **Earlier focused diff:** `experimental/c8-review/source-diff-8ebee52-to-a1de590.patch` (6 files, +103/−17).
 - **Earlier focused diff:** `experimental/c8-review/source-diff-51f6dca-to-8ebee52.patch` (5 files, +511/−85).
-- **Complete package diff from the Candidate 7 build commit:** `experimental/c8-review/source-diff-c7-build-to-c8.patch` (`git diff 29e7e78 a1de590 -- <package paths>`).
+- **Complete package diff from the Candidate 7 build commit:** `experimental/c8-review/source-diff-c7-build-to-c8.patch` (`git diff 29e7e78 d792db5 -- <package paths>`).
 
 Sections 1–7 describe the gate as reviewed at `51f6dca`; the numbers in sections 5 and 7 are updated to `8ebee52`. Product code: `orchestrator/file_log.py`, `orchestrator/run.py`, `transport/adapter.py`. Extension: version 1.0.7 → 1.0.8 only (manifest version and README); same ID, same permissions, no code change. Native Host (`native_host.py`, exe) unchanged.
 
@@ -210,7 +211,7 @@ Output: `experimental/c8-review/h07-h08-8ebee52.txt`.
 - A sent record whose `message_id` belongs to a different send than its `send_nonce` is rejected (`conflicting_references`). It closes neither send.
 - Normal records are unaffected: `run.py` writes the send's own `message_id` and `send_nonce`, `recover` uses the send's `message_id` or a non-send `m-recovered-…` id, and `record-send` has no `send_nonce`.
 
-### 9.3 Ordering of several unresolved items
+### 9.3 Ordering of several unresolved items (superseded by section 10)
 
 There is no new restriction, because any order is safe:
 - every item is closed exactly once;
@@ -245,3 +246,52 @@ The approved test-only fix: `tests/test_local_page.py` imports `time` before the
 - **Experimental jobs:** fail by design, with only the 3 Candidate 7 identity pins.
 
 GitHub Actions results are not customer acceptance.
+
+## 10. Recovery in authoritative event order (Plus review of `a1de590`; supersedes 9.3)
+
+Section 9.3's any-order recovery did not meet the requirement: consecutive turns and exactly-once recovery do not make the transcript chronological. It is replaced here; V09, V10 and the `test_local_page.py` fix (sections 9.1–9.4) are unchanged.
+
+### 10.1 Reproduction on `a1de590`
+
+Output: `experimental/c8-review/recovery-order-a1de590.txt`. All five fail on `a1de590`:
+
+- **V08, V11a, V11b:** a correct record for the later item was accepted while an earlier item was open.
+- **V11c:** `recover` followed the order of the send intents instead of the confirmation order.
+- **V12:** a ledger whose order could not be established did not stop recovery.
+
+### 10.2 Correction
+
+- **Order.** Items are ordered by the ledger `seq` of the event that opened them: the final consumption for a reply; `send_success` or `send_reconciled` for a send. Neither the operator's order nor the `send_intent` order counts. Blockers are listed in that order and carry `event_seq`.
+- **One rule, two paths.**
+  - Replay (`project_view`, which also validates hand-written `file_log append` records): a message may close only the earliest open item; otherwise it is rejected as `out_of_order`.
+  - `run.py recover` checks the same rule through the view's `next_recoverable`. It refuses a later item with a content-free `recovery_rejected` audit event and names the item to recover first.
+  - Rejected attempts change neither the transcript, the turn count, the round limit nor the recovery state.
+- **Stop safely.** If any ledger record has a missing or not strictly increasing `seq`, the order cannot be established. Nothing can then be closed; the gate adds `recovery_order_unknown` and `recover` refuses with instructions.
+- **G07 rebuilt.** It now has a complete newer transaction followed by the older transaction's unresolved consumption. Its earlier construction wrote the newer "sent" message while the older consumption was still open; that message is now correctly rejected as out of order, which left G07 unable to detect the scope mutation. G07 still fails on Candidate 7 and under that mutation.
+
+### 10.3 Evidence
+
+| Requirement | Test | `a1de590` |
+|---|---|---|
+| Reverse order refused, then chronological recovery exactly once (two replies) | V08: Y first refused by raw append and by `recover`; recovery state and turn unchanged; X (turn 3), then Y (turn 4); a second `recover` of Y refused; continuation 5, 6; round cap at 7 | fails |
+| Confirmed send, then consumed reply; both paths | V11a | fails |
+| Consumed reply, then confirmed send; both paths | V11b | fails |
+| Confirmation order, not `send_intent` order | V11c | fails |
+| Order cannot be established | V12 (repeated `seq`): gate `recovery_order_unknown`, `recover` refused, raw record not counted, nothing dispatched | fails |
+| Mutation: ordering guard removed (replay and `recover`) | detected by V08 | — |
+| Mutation: only `recover`'s ordering guard removed | detected by V11b (`written_record_not_accepted`) | — |
+
+### 10.4 Results at `d792db5`
+
+| Set | Result |
+|---|---|
+| `test_recovery_gate.py` | 35 tests, all pass |
+| Mutations | 16, each detected for its stated reason |
+| Candidate 7 controls | 13, each fails on Candidate 7 with its marker (G07 included) |
+| Targeted suites | `test_advance_native`, `test_consumption_race`, `test_run`, `test_e2e`, `test_file_log`, `test_local_page`: pass |
+| Core batches 1–4, source tree | 28 + 56 + 162 + 341 = 587 run, 0 failures, 24 skipped |
+| CI run 47471309061 | 15/15 product jobs on the first attempt; Windows batch 4: 35/35 `test_recovery_gate` ok; experimental jobs: only the 3 Candidate 7 identity pins |
+
+### 10.5 Remaining limitation
+
+A ledger whose sequence numbers are damaged cannot be recovered with these tools; the project stays paused (by design).
