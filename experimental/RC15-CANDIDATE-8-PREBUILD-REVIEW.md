@@ -2,11 +2,12 @@
 
 Status: **HOLD. No ZIP built.** Branch `kiro/rc15-candidate-8` (from `11d182d`). Candidates 1–7 unchanged (Candidate 7 ZIP `c2c73a5b…0690` verified). No change to `main`, no merge, release or deployment, no real customer browser operation.
 
-**Source commit for review: `8ebee528415b97eed0ddd2de91d92b9ab1acb5d4`** (supersedes `51f6dca`, which both reviewers reviewed; section 8 lists what changed and why). Both reviewers should review this commit. Later commits on the branch (this document) change only `experimental/`: `git diff 8ebee52 HEAD -- executors orchestrator approvals transport install.py uninstall.py install.bat uninstall.bat protocol windows_e2e_test tests docs README.md SKILL.md LICENSE` is empty.
+**Final source commit for review: `a1de5904406b3ce6b1f75181a6ada6863e1bd4f0`.** It supersedes `8ebee52` (section 9) and `51f6dca` (section 8). Both reviewers should review this commit. Later commits on the branch (this document) change only `experimental/`: `git diff a1de590 HEAD -- executors orchestrator approvals transport install.py uninstall.py install.bat uninstall.bat protocol windows_e2e_test tests docs README.md SKILL.md LICENSE` is empty.
 
 Diffs:
-- **Focused, since the reviewed commit:** `experimental/c8-review/source-diff-51f6dca-to-8ebee52.patch` (5 files, +511/−85). It touches `file_log.py`, `run.py`, `test_recovery_gate.py` and two docs.
-- **Complete package diff from the Candidate 7 build commit:** `experimental/c8-review/source-diff-c7-build-to-c8.patch` (`git diff 29e7e78 8ebee52 -- <package paths>`; 17 files, +1399/−84).
+- **Focused, since the last reviewed commit:** `experimental/c8-review/source-diff-8ebee52-to-a1de590.patch` (6 files, +103/−17).
+- **Earlier focused diff:** `experimental/c8-review/source-diff-51f6dca-to-8ebee52.patch` (5 files, +511/−85).
+- **Complete package diff from the Candidate 7 build commit:** `experimental/c8-review/source-diff-c7-build-to-c8.patch` (`git diff 29e7e78 a1de590 -- <package paths>`).
 
 Sections 1–7 describe the gate as reviewed at `51f6dca`; the numbers in sections 5 and 7 are updated to `8ebee52`. Product code: `orchestrator/file_log.py`, `orchestrator/run.py`, `transport/adapter.py`. Extension: version 1.0.7 → 1.0.8 only (manifest version and README); same ID, same permissions, no code change. Native Host (`native_host.py`, exe) unchanged.
 
@@ -190,6 +191,57 @@ All earlier tests are unchanged and still pass: G01–G14, S01, E01, E02, L01, R
   - The job was re-run once (attempt 2) and passed: 15/15.
   - Not fixed here (outside the approved scope). The one-line fix, moving `import time` to the top of `setUp` or of the module, is left to the reviewers.
 - **Run 47459340728 at `f7da22f`:** all 15 product jobs passed on the first attempt.
+- **Experimental jobs:** fail by design, with only the 3 Candidate 7 identity pins.
+
+GitHub Actions results are not customer acceptance.
+
+## 9. H07/H08 boundaries (review of `8ebee52`)
+
+### 9.1 Reproduction on `8ebee52`
+
+Output: `experimental/c8-review/h07-h08-8ebee52.txt`.
+
+- **V09:** a hand-written sent record with arbitrary text closed a confirmed send that has no recorded content hash (`resume` succeeded). `run.py recover` refused the same item, so the two paths disagreed.
+- **V10:** a sent record with send A's `send_nonce` and send B's `message_id` became an effective message and closed A.
+
+### 9.2 Correction (inside `file_log.project_view`)
+
+- A confirmed send without a recorded content hash opens an item that can never be closed (`unverifiable_confirmed_send`). `recover` refuses it by the same kind, so its separate hash check is removed and there is one path.
+- A sent record whose `message_id` belongs to a different send than its `send_nonce` is rejected (`conflicting_references`). It closes neither send.
+- Normal records are unaffected: `run.py` writes the send's own `message_id` and `send_nonce`, `recover` uses the send's `message_id` or a non-send `m-recovered-…` id, and `record-send` has no `send_nonce`.
+
+### 9.3 Ordering of several unresolved items
+
+There is no new restriction, because any order is safe:
+- every item is closed exactly once;
+- each recovered message takes the next turn, so turns stay consecutive;
+- the round limit counts only effective turns.
+
+The transcript shows recovered messages in recovery order. `manual_recovery_required` lists the items in the order they arose, and recovering in that order keeps the transcript chronological. This is now documented in `docs/KNOWN-LIMITATIONS.md` and `docs/AUTHORIZATION-MODEL.md`. Verified by G08 (ledger order), V08 (reverse order: Muse item first; turns 3, 4, then 5, 6 and the round cap at 7) and V10 (ledger order after the rejected records).
+
+### 9.4 Also in this commit
+
+The approved test-only fix: `tests/test_local_page.py` imports `time` before the wait loop. No product change, no timeout change.
+
+### 9.5 Results at `a1de590`
+
+| Set | Result |
+|---|---|
+| `test_recovery_gate.py` | 31 tests (+V09, V10), all pass |
+| Mutations | 14, each detected; new: unverifiable send closable (V09), conflicting reference check removed (V10) |
+| Candidate 7 controls | 13, unchanged, each fails on Candidate 7 with its marker |
+| V09/V10 on `8ebee52` | both fail (`h07-h08-8ebee52.txt`) |
+| Targeted suites | `test_advance_native`, `test_consumption_race`, `test_run`, `test_e2e`, `test_file_log`, `test_local_page`: pass |
+| Core batches 1–4, source tree | 28 + 56 + 162 + 337 = 583 run, 0 failures, 24 skipped |
+
+### 9.6 CI at `a1de590`
+
+- **Run 47465583628, first attempt:** 14 of 15 product jobs passed. Windows batch 4 ran all 31 `test_recovery_gate` tests: 31 ok.
+- **The failed job, Windows single process:** `test_authorization_controls.Candidate6MutationTests.test_m17_host_process_lock_removed`.
+  - Candidate 6 mutation M17 removes the Native Host process lock. B1 detected it, but B2 (`test_B2_two_live_hosts_offset_and_journal_stay_consistent`) passed with the lock removed in this run.
+  - The mutation, `native_host.py` and `test_host_integrity.py` are untouched by Candidate 8, and the batch-4 jobs, which run the same mutation, passed on both systems.
+  - This is an intermittent two-host timing sensitivity of B2 in its mutation role, the same class as the earlier B1/B2 readiness issue. Product behaviour was not affected.
+  - The job was re-run once (attempt 2) and passed: 15/15. Not changed here (outside the approved scope).
 - **Experimental jobs:** fail by design, with only the 3 Candidate 7 identity pins.
 
 GitHub Actions results are not customer acceptance.
