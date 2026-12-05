@@ -608,18 +608,113 @@ class Runner:
                            "unrecorded_confirmed_send: a delivered send has no "
                            "'sent' message. Nothing is replayed or resent "
                            "automatically. Ask the user to review these records. "
-                           "To recover, append with file_log.py append exactly one "
-                           "message per item: a received message with the same "
-                           "project_id, read_nonce, reply_to_nonce, origin and the "
-                           "exact consumed content; or a sent message with the "
-                           "send's message_id or send_nonce and the exact sent "
-                           "text; turn_number must be the next turn of the "
-                           "effective transcript (status --project-id shows the "
-                           "current turn). A "
-                           "record that does not match stays in the ledger as "
-                           "history and does not count. Then: resume --project-id %s" % project_id,
+                           "To recover each item: recover --project-id %s "
+                           "--ledger-seq <ledger_seq> (a consumed reply is taken "
+                           "from its ledger record; a confirmed send needs "
+                           "--content-file with the exact sent text). All "
+                           "message fields and the turn are derived from the "
+                           "ledger. A record that does not match stays in the "
+                           "ledger as history and does not count. Then: "
+                           "resume --project-id %s" % (project_id, project_id),
         }, ensure_ascii=False))
         return 1
+
+    def recover(self, project_id, ledger_seq, content_file=None):
+        """RC15 candidate 8: explicit operator recovery of ONE unresolved item (the
+        ledger_seq printed by manual_recovery_required). Every field of the message
+        is derived from the authoritative ledger records: project, direction,
+        sender, origin, read_nonce, reply_to_nonce, send_nonce, message_id, the
+        consumed content (from the consumption record itself) and the next turn.
+        For a confirmed send the sent text is not in the ledger: --content-file
+        must hold it and its hash must equal the send's. Validation and the write
+        happen under the project lock, and the replay (file_log.project_view) must
+        then accept the written message. A refusal writes a content-free
+        recovery_rejected audit event and no message. Nothing is sent or read."""
+        return self._locked(project_id, self._recover, ledger_seq, content_file)
+
+    def _recover_refused(self, project_id, ledger_seq, reason, instruction):
+        try:
+            file_log.append_record(self.log_path, {"kind": "recovery_rejected", "project_id": project_id,
+                                                   "ledger_seq": ledger_seq, "reason": reason})
+        except (ValueError, OSError):
+            pass
+        print(json.dumps({"status": "recovery_refused", "project_id": project_id, "ledger_seq": ledger_seq,
+                          "reason": reason, "instruction": instruction}, ensure_ascii=False))
+        return 1
+
+    def _recover(self, project_id, ledger_seq, content_file=None):
+        if self._project(project_id) is None:
+            print(json.dumps({"error": "project_not_found", "project_id": project_id}, ensure_ascii=False))
+            return 1
+        records = self._records()
+        view = file_log.project_view(records, project_id)
+        item = next((b for b in view["blockers"] if b.get("ledger_seq") == ledger_seq), None)
+        if item is None:
+            return self._recover_refused(
+                project_id, ledger_seq, "no_open_item_at_ledger_seq",
+                "No unresolved record of this project has this ledger_seq (already "
+                "recovered, or not a final consumption / confirmed send). Run "
+                "resume to see what is still open.")
+        if item["kind"] not in ("unrecorded_final_consumption", "unrecorded_confirmed_send"):
+            return self._recover_refused(
+                project_id, ledger_seq, item["kind"],
+                "The source record itself fails its integrity check, so the "
+                "message cannot be recovered unambiguously. Do not edit the "
+                "ledger; keep the project paused and report it.")
+        source = next(x for x in records if x.get("seq") == ledger_seq)
+        text = None
+        if content_file:
+            try:
+                with open(content_file, "r", encoding="utf-8") as f:
+                    text = f.read()
+            except OSError as e:
+                print(json.dumps({"error": f"cannot read content file: {e}"}, ensure_ascii=False))
+                return 2
+        if item["kind"] == "unrecorded_final_consumption":
+            content = source["content"]
+            if text is not None and text != content:
+                return self._recover_refused(
+                    project_id, ledger_seq, "content_differs_from_consumed_record",
+                    "The consumed reply is taken from its ledger record; omit "
+                    "--content-file or give exactly that text.")
+            ref = item["read_nonce"]
+            rec = {"kind": "message", "project_id": project_id, "message_id": "m-" + ref,
+                   "read_nonce": ref, "reply_to_nonce": item["reply_to_nonce"],
+                   "origin": source.get("origin"), "sender": file_log.sender_for_origin(source.get("origin")),
+                   "content": content, "status": "received"}
+        else:
+            if not source.get("content_sha256"):
+                return self._recover_refused(
+                    project_id, ledger_seq, "send_hash_missing",
+                    "This send has no recorded content hash (older ledger), so the "
+                    "sent text cannot be verified. Keep the project paused.")
+            if text is None or hashlib.sha256(text.encode("utf-8")).hexdigest() != source["content_sha256"]:
+                return self._recover_refused(
+                    project_id, ledger_seq, "content_does_not_match_send",
+                    "Give the exact text that was sent with --content-file; its "
+                    "SHA-256 must equal the send's recorded hash.")
+            ref = source["nonce"]
+            rec = {"kind": "message", "project_id": project_id, "message_id": source["message_id"],
+                   "send_nonce": ref, "sender": file_log.SENT_MESSAGE_SENDER, "content": text,
+                   "status": "sent"}
+        taken = {x.get("message_id") for x in records if x.get("kind") == "message"}
+        n = 0
+        while rec["message_id"] in taken:
+            n += 1
+            rec["message_id"] = "m-recovered-%s-%d" % (ref, n)
+        rec["turn_number"] = self._turn_number(project_id) + 1
+        rec["recovered_from_seq"] = ledger_seq
+        saved = file_log.append_record(self.log_path, rec)
+        after = file_log.project_view(self._records(), project_id)
+        if saved["message_id"] not in {m.get("message_id") for m in after["effective"]}:
+            return self._recover_refused(project_id, ledger_seq, "written_record_not_accepted",
+                                         "The recovery record was not accepted; report it.")
+        print(json.dumps({"status": "recovered", "project_id": project_id, "ledger_seq": ledger_seq,
+                          "message_id": saved["message_id"], "turn_number": saved["turn_number"],
+                          "remaining": after["blockers"],
+                          "next": ("resume --project-id %s" % project_id) if not after["blockers"]
+                          else "recover the remaining items"}, ensure_ascii=False))
+        return 0
 
     def record_send(self, project_id, message_id, outcome, content_file=None):
         """Record the outcome of a browser-task send (handoff completion).
@@ -1040,6 +1135,10 @@ def main(argv=None):
     p_adv.add_argument("--site", default="chatgpt")
     p_res = sub.add_parser("resume")
     p_res.add_argument("--project-id", required=True)
+    p_recover = sub.add_parser("recover")
+    p_recover.add_argument("--project-id", required=True)
+    p_recover.add_argument("--ledger-seq", required=True, type=int)
+    p_recover.add_argument("--content-file", default=None)
     p_recsend = sub.add_parser("record-send")
     p_recsend.add_argument("--project-id", required=True)
     p_recsend.add_argument("--message-id", required=True)
@@ -1105,6 +1204,8 @@ def main(argv=None):
         return runner.advance(args.project_id, args.reply_file, args.site)
     if args.command == "resume":
         return runner.resume(args.project_id)
+    if args.command == "recover":
+        return runner.recover(args.project_id, args.ledger_seq, args.content_file)
     if args.command == "record-send":
         return runner.record_send(args.project_id, args.message_id,
                                   args.outcome, args.content_file)

@@ -37,6 +37,13 @@ process exits (os._exit) right after the durable record.
     V03 the consumed record's own stored hash/length and the recovery record's are
         verified: neither an altered consumption nor a bad recovery line clears
     V04 a second recovery of an item already recovered is not counted
+    V05 a wrong sender (otherwise correct), wrong transaction or origin is
+        rejected; run.py recover then derives every field and closes the item
+    V06 two concurrent run.py recover calls for one item: exactly one message
+    V07 confirmed-send recovery with wrong references, direction, sender or text
+        is rejected; the correct text closes it
+    V08 several items recovered in sequence: turns stay consecutive, the round
+        limit is reached exactly at turn 6
 
 Every blocked send asserts: no new send_intent, no command dispatched to the
 host, no new turn, no new consumption. RUN_SOURCE=<package root> runs the tests
@@ -81,6 +88,13 @@ SCRIPT = {_sha(T1): [("SYNTH-REPLY-1", False)], _sha(T2): [("SYNTH-REPLY-2", Fal
 
 
 # --- worker processes (top level: importable by spawn) ---------------------------
+def recover_worker(root, script, seq, barrier, q):
+    run, r = adv.runner(root, script)
+    barrier.wait(WAIT)
+    code, res = call(r.recover, PID, seq)
+    q.put((code, res.get("status") or res.get("error"), res.get("reason")))
+
+
 def crash_after_send_success_worker(root, script, text_path):
     """advance --reply-file that dies right after the confirmed send was recorded."""
     run, r = adv.runner(root, script)
@@ -554,6 +568,14 @@ class RecoveryIntegrityTests(_Gate):
             self.assertEqual(self.recover(dict(final, content=content), message_id="m-alt-%d" % n), 0)
             self.restart()
             self.refused_with("consumption_integrity_failed")
+        # run.py recover refuses it too, with a content-free audit event and no message
+        n_msgs = len(self.messages())
+        code, res = call(self.r.recover, PID, final["seq"])
+        self.assertEqual((code, res.get("status"), res.get("reason")),
+                         (1, "recovery_refused", "consumption_integrity_failed"), res)
+        self.assertEqual(len(self.messages()), n_msgs)
+        self.assertIn("consumption_integrity_failed",
+                      [x["reason"] for x in self.ledger() if x.get("kind") == "recovery_rejected"])
 
     def test_V04_second_recovery_of_the_same_item_not_counted(self):
         self.send(T1, "chatgpt")
@@ -566,6 +588,126 @@ class RecoveryIntegrityTests(_Gate):
         self.assertEqual([(x["message_id"], x["reason"]) for x in file_reasons],
                          [("m-again", "duplicate_recovery_record")], rejected)
         self.continue_two_turns(3)
+
+
+class RecoveryCommandTests(RecoveryIntegrityTests):
+    """run.py recover: the operator names the item; every field is derived."""
+    test_V01_wrong_turn_rejected_then_correct_turn = None
+    test_V02_incorrect_then_correct_recovery = None
+    test_V03_consumed_and_recovery_integrity_are_verified = None
+    test_V04_second_recovery_of_the_same_item_not_counted = None
+
+    def recover_cmd(self, seq, content=None):
+        args = {}
+        if content is not None:
+            path = os.path.join(self.tmp, "content-%d.txt" % seq)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(content)
+            args["content_file"] = path
+        self.restart()
+        return call(self.r.recover, PID, seq, **args)
+
+    def test_V05_wrong_sender_or_metadata_then_correct(self):
+        self.send(T1, "chatgpt")
+        self.crash_consume()
+        final = self.final_for(self.intents()[-1]["nonce"])
+        for label, over, reason in (("sender", dict(sender="muse"), "wrong_sender"),
+                                    ("no-sender", dict(sender=None), "wrong_sender"),
+                                    ("tx", dict(reply_to_nonce="s-other"), "wrong_transaction"),
+                                    ("origin", dict(origin=ORIGINS["muse"]), "wrong_origin")):
+            self.assertEqual(self.recover(final, message_id="m-bad-" + label, **over), 0)
+            self.restart()
+            self.refused_with(reason)
+            self.assertEqual(self.r._turn_number(PID), 1)
+        code, res = self.recover_cmd(final["seq"])
+        self.assertEqual((code, res.get("status"), res.get("turn_number"), res.get("remaining")),
+                         (0, "recovered", 2, []), res)
+        got = [m for m in self.r._messages(PID) if m.get("status") == "received"]
+        self.assertEqual([(m["sender"], m["origin"], m["read_nonce"], m["reply_to_nonce"], m["content"])
+                          for m in got],
+                         [("chatgpt", ORIGINS["chatgpt"], final["nonce"], final["detail"][6:], "SYNTH-REPLY-1")])
+        self.assertNotIn("SYNTH-", json.dumps(res))
+        self.continue_two_turns(3)
+
+    def test_V06_two_concurrent_recover_calls(self):
+        self.send(T1, "chatgpt")
+        self.crash_consume()
+        final = self.final_for(self.intents()[-1]["nonce"])
+        barrier, q = CTX.Barrier(2), CTX.Queue()
+        run_procs([CTX.Process(target=recover_worker, args=(self.root, self.script, final["seq"], barrier, q))
+                   for _ in range(2)])
+        results = sorted(q.get(timeout=WAIT) for _ in range(2))
+        self.assertEqual(results, [(0, "recovered", None), (1, "recovery_refused", "no_open_item_at_ledger_seq")])
+        self.restart()
+        recovered = [m for m in self.messages() if m.get("recovered_from_seq") == final["seq"]]
+        self.assertEqual(len(recovered), 1)
+        self.assertEqual([x["reason"] for x in self.ledger() if x.get("kind") == "recovery_rejected"],
+                         ["no_open_item_at_ledger_seq"])
+        self.continue_two_turns(3)
+
+    def test_V07_confirmed_send_recovery_references_and_direction(self):
+        p = CTX.Process(target=crash_after_send_success_worker, args=(self.root, self.script, self.reply_file(T1)))
+        run_procs([p])
+        self.assertEqual(p.exitcode, 9)
+        self.restart()
+        intent = self.intents()[-1]
+        base = {"kind": "message", "project_id": PID, "sender": "muse", "turn_number": 1, "content": T1,
+                "status": "sent"}
+        bad = {"wrong-send-nonce": dict(send_nonce="s-other"),
+               "wrong-direction": dict(status="received", read_nonce=intent["nonce"], reply_to_nonce=intent["nonce"],
+                                       origin=ORIGINS["chatgpt"], sender="chatgpt"),
+               "wrong-sender": dict(send_nonce=intent["nonce"], sender="chatgpt"),
+               "wrong-text": dict(send_nonce=intent["nonce"], content="SYNTH-NOT-SENT")}
+        for label, over in bad.items():
+            rec = dict(base, message_id="m-bad-" + label, **over)
+            path = os.path.join(self.tmp, label + ".json")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(rec, handle)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(self.run.file_log.main(["append", "--log", self.r.log_path, "--record-file", path]), 0)
+            self.restart()
+            code, res = call(self.r.resume, PID)
+            self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), (label, res))
+            self.assertEqual(self.r._turn_number(PID), 0, label)
+        code, res = self.recover_cmd(intent["seq"])                       # no text given
+        self.assertEqual((code, res.get("reason")), (1, "content_does_not_match_send"), res)
+        code, res = self.recover_cmd(intent["seq"], "SYNTH-NOT-SENT")
+        self.assertEqual((code, res.get("reason")), (1, "content_does_not_match_send"), res)
+        code, res = self.recover_cmd(intent["seq"], T1)
+        self.assertEqual((code, res.get("status"), res.get("turn_number")), (0, "recovered", 1), res)
+        self.restart()
+        self.assertEqual(call(self.r.resume, PID)[0], 0)
+        code, res = call(self.r.advance, PID, site="chatgpt")
+        self.assertEqual((code, res.get("status"), res.get("turn_number")), (0, "next_round_needed", 2), res)
+        self.assertEqual(len(self.intents()), 1)                         # never resent
+        self.assert_clean()
+
+    def test_V08_several_items_in_sequence_and_round_limit(self):
+        self.send(T1, "chatgpt")
+        self.send(T2, "muse")
+        x, y = [i["nonce"] for i in self.intents()]
+        self.crash_consume()
+        self.forge_consumption(y, "muse", "SYNTH-REPLY-2")
+        # rejected attempts first: they must not move the turn or the round limit
+        for n, turn in enumerate((3, 50, 99)):
+            self.assertEqual(self.recover(self.final_for(y), message_id="m-noise-%d" % n, turn_number=turn,
+                                          content="SYNTH-NOISE"), 0)
+        self.restart()
+        self.assertEqual(self.r._turn_number(PID), 2)
+        # recover the muse item first, then the chatgpt one (any order; turns stay consecutive)
+        for nonce, turn in ((y, 3), (x, 4)):
+            code, res = self.recover_cmd(self.final_for(nonce)["seq"])
+            self.assertEqual((code, res.get("status"), res.get("turn_number")), (0, "recovered", turn), res)
+        self.restart()
+        self.assertEqual(call(self.r.resume, PID)[0], 0)
+        code, res = call(self.r.advance, PID, reply_file=self.reply_file(T3), site="chatgpt")
+        self.assertEqual((code, res.get("status"), res.get("turn_number")), (0, "sent", 5), res)
+        code, res = call(self.r.advance, PID, site="chatgpt")
+        self.assertEqual((code, res.get("status"), res.get("turn_number")), (0, "next_round_needed", 6), res)
+        code, res = call(self.r.advance, PID, reply_file=self.reply_file("RC15-G-OTHER"), site="chatgpt")
+        self.assertEqual((code, res.get("error")), (1, "round_cap_reached"), res)     # exactly at turn 6
+        self.assertEqual([m["turn_number"] for m in self.r._messages(PID)], [1, 2, 3, 4, 5, 6])
+        self.assert_clean()
 
 
 class AdapterEntryTests(_Gate):
@@ -750,6 +892,11 @@ MUTATIONS = {
          "        return [m for m in self._records() if m.get(\"kind\") == \"message\" "
          "and m.get(\"project_id\") == project_id]\n"),
         "RecoveryIntegrityTests.test_V02_incorrect_then_correct_recovery", "!= 1"],
+    "recovery_sender_check_removed": [
+        ("orchestrator/file_log.py",
+         "                elif _expected_sender(key, item) is None or rec.get(\"sender\") != _expected_sender(key, item):  # sender check\n",
+         "                elif False:  # sender check\n"),
+        "RecoveryCommandTests.test_V05_wrong_sender_or_metadata_then_correct", "resumed"],
     "resume_guard_removed": [
         ("orchestrator/run.py", "        blockers = self._recovery_blockers(project_id)  # gate: resume\n",
          "        blockers = []  # gate: resume\n"),

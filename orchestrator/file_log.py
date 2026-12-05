@@ -340,6 +340,19 @@ def _integrity_ok(rec):
         and rec.get("content_len") == len(content)
 
 
+def sender_for_origin(origin):
+    """The sender a reply from this page origin has (as the adapter derives it)."""
+    origin = origin or ""
+    return "chatgpt" if "chatgpt.com" in origin else "muse" if "muse.ai" in origin else None
+
+
+SENT_MESSAGE_SENDER = "muse"   # run.py records every sent message as the Muse session's
+
+
+def _expected_sender(key, item):
+    return sender_for_origin(item.get("_origin")) if key[0] == "consumption" else SENT_MESSAGE_SENDER
+
+
 def project_view(records, project_id):
     """RC15 candidate 8: the effective transcript and the recovery gate of a project,
     from ONE replay of the append-only ledger in order.
@@ -351,8 +364,9 @@ def project_view(records, project_id):
     - a message becomes EFFECTIVE (part of the transcript, counted in turns) only
       if it closes an open item: its stored hash/length match its content, it
       names the item (received: read_nonce; sent: send_nonce or message_id), and
-      received: same reply_to_nonce and origin, content hash equal to the consumed
-      content's; sent: content hash equal to the send's; and its turn_number is
+      received: same reply_to_nonce and origin, the sender of that origin, content
+      hash equal to the consumed content's; sent: sender "muse", content hash equal
+      to the send's; and its turn_number is
       exactly the last effective turn + 1. A consumption whose own stored hash or
       length does not match its content can never be closed;
     - any other message is REJECTED (kept in the ledger as audit history, not
@@ -414,6 +428,8 @@ def project_view(records, project_id):
                     reason = "wrong_transaction"
                 elif key[0] == "consumption" and rec.get("origin") != item["_origin"]:
                     reason = "wrong_origin"
+                elif _expected_sender(key, item) is None or rec.get("sender") != _expected_sender(key, item):  # sender check
+                    reason = "wrong_sender"
                 elif item["_hash"] is not None and _content_hash(rec["content"]) != item["_hash"]:  # recovery content check
                     reason = "wrong_content"
                 elif rec.get("turn_number") != turn + 1:
