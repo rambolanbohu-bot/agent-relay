@@ -263,11 +263,13 @@ class Completion(unittest.TestCase):
     """C01-C08 reply completion is judged from several signals (P0, Business evidence: every
     snapshot was 'still generating' although ChatGPT had finished)."""
 
-    def read(self, *states):
+    def read(self, *states, b=None):
         log = os.path.join(tempfile.mkdtemp(), "d.jsonl")
         file_log.append_record(log, {"kind": "message", "project_id": "P", "message_id": "m-1", "send_nonce": "n-1",
                                      "recipient": "a1", "content": "our task", "status": "sent"})
-        b = browser([URL], ledger=log)
+        if b is None:
+            b = browser([URL], ledger=log)
+        b.ledger_path = log
         b.client = SeqClient([URL], [dict(user_turns=1, last_user="our task", streaming=False, **s) for s in states])
         b.write({"nonce": "r", "type": "read_latest", "site": "a1", "session_id": "P"})
         env = b.wait("r", 1)["envelope"]
@@ -291,8 +293,19 @@ class Completion(unittest.TestCase):
     def test_C04_stable_text_is_not_enough_while_busy_or_composer_unusable(self):
         env, why = self.read({"reply": "x", "completion": _sig(busy=True)}, {"reply": "x", "completion": _sig(busy=True)})
         self.assertEqual((env["streaming"], why), (True, "busy_marker"))
-        env, why = self.read({"reply": "x", "completion": _sig()}, {"reply": "x", "completion": _sig(composer_ready=False)})
-        self.assertEqual((env["streaming"], why), (True, "composer_not_ready"))
+    def test_C09_unusable_composer_does_not_block_a_finished_reply(self):
+        """Field evidence: same text and hash, stop_active 0, busy false, composer_ready false.
+        The reply completes after one more stable read (no early cut-off), never waits forever."""
+        b = browser([URL])
+        b.extra_stable_s = 0
+        s = {"reply": "x", "completion": dict(_sig(composer_ready=False), composer_reason="hidden")}
+        env, why = self.read(s, s, b=b)
+        self.assertEqual((env["streaming"], why), (True, "stable_wait"))
+        env, why = self.read(s, s, b=b)
+        self.assertEqual((env["streaming"], why), (False, "complete"))
+        changed = {"reply": "x y", "completion": dict(_sig(composer_ready=False), reply_hash="other", reply_len=3)}
+        env, why = self.read(changed, changed, b=b)                  # the text grew since: wait again
+        self.assertEqual(why, "stable_wait")
 
     def test_C05_two_answers_to_choose(self):
         env, why = self.read({"reply": None, "choice_required": True, "completion": _sig(replies=2)})

@@ -142,6 +142,7 @@ class Browser:
         self.submit_mode = os.environ.get("RELAY_SUBMIT_MODE") or "enter"
         self.last_submit, self.last_completion, self.completion_log = {}, {}, []
         self.delivery_log = []
+        self._stable, self.extra_stable_s = {}, 4.0
 
     # -- connection ------------------------------------------------------------------
     def connect(self, node, entry, connect):
@@ -434,7 +435,10 @@ class Browser:
             if not st.get("ok"):
                 err = st.get("error") or ""
                 code = err if err.startswith("agent_unavailable:") or err == "unsupported_chat_page" else \
-                    "send_button_disabled_streaming" if err == "reply_in_progress" else "composer_or_send_button_missing"
+                    "send_button_disabled_streaming" if err in ("reply_in_progress", "composer_not_ready") \
+                    else "composer_or_send_button_missing"
+                if err == "composer_not_ready":
+                    self._delivery(agent_id, cmd["nonce"], "not_sent:composer_not_ready", st.get("composer_reason"))
                 return {"ok": False, "delivery": "not_sent", "detail": err, "error": code}   # nothing typed
             before = st["user_turns"]
             clicked = False
@@ -495,8 +499,10 @@ class Browser:
             return "streaming"
         if a.get("reply") != b.get("reply"):
             return "text_changing"
-        if cb and not cb.get("composer_ready", True):
-            return "composer_not_ready"
+        # the message box being unusable is NOT a reason to hold back a finished reply (field
+        # evidence: stop_active 0, busy false, same text and hash, composer_ready false). It is
+        # checked again before the next send (insert -> composer_not_ready). Without that
+        # signal the reply must stay unchanged for longer: see _read_latest.
         return None
 
     def _read_latest(self, cmd):
@@ -529,6 +535,20 @@ class Browser:
         if last and is_ours(b["last_user"], expect, b.get("user_turns"), pos):
             reply_to = last.get("send_nonce")
         why = self._still_generating(a, b)
+        cb = b.get("completion") or {}
+        if why is None and cb and not cb.get("composer_ready", True):
+            # one completion signal is missing: require the same text (hash and length) in an
+            # EARLIER read of this agent at least extra_stable_s ago as well, so a reply that only
+            # paused is not cut off
+            prev = self._stable.get(agent_id)
+            key = (cb.get("reply_hash"), cb.get("reply_len"), reply_to)
+            if not prev or prev[0] != key:
+                self._stable[agent_id] = (key, time.time())
+                why = "stable_wait"
+            elif time.time() - prev[1] < self.extra_stable_s:
+                why = "stable_wait"
+        if why is None:
+            self._stable.pop(agent_id, None)
         self._completion(agent_id, why or ("complete" if reply_to else "complete_unlinked"), a, b)
         return {"found": True, "content": b["reply"], "streaming": why is not None, "reply_to_nonce": reply_to,
                 "strategy": "mcp_evaluate_script"}

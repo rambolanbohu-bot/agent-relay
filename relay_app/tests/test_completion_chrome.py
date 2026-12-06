@@ -6,6 +6,7 @@ P03 disabled stop button does not count                         P04 unrelated 's
 P05 transparent (opacity 0) stop button                         P06 visible, enabled stop in the composer = generating
 P07 two visible answers after the last user message = choice    P08 nested answer bodies = one answer
 P09 a busy marker on the reply                                  P10 first / last user message for session identity
+P11 a hidden fallback box next to a usable editor = ready       P12 a disabled box: reason, and the next send refuses
 
 Skipped when Chrome or the MCP server is not available (RELAY_TEST_CHROME=<chrome binary>).
 """
@@ -42,6 +43,9 @@ PAGES = {
     "active": (TURNS % '<div data-response-body>partial</div>', FORM % (STOP % ""), ""),
     "choice": (TURNS % '<div data-response-body>A</div><div data-response-body>B</div>', FORM % "", ""),
     "nested": (TURNS % '<div data-response-body>outer <div data-response-body>inner</div></div>', FORM % "", ""),
+    "cready": (TURNS % '<div data-response-body>done</div>',
+               '<form><textarea id="prompt-textarea" style="display:none"></textarea><div contenteditable="true"></div></form>', ""),
+    "cdisabled": (TURNS % '<div data-response-body>done</div>', '<form><textarea id="prompt-textarea" disabled></textarea></form>', ""),
     "busy": (TURNS % '<article><div data-response-body class="result-streaming">partial</div></article>', FORM % "", ""),
 }
 
@@ -104,6 +108,10 @@ class PageScript(unittest.TestCase):
                 res = cls.cl.request("tools/call", {"name": "evaluate_script",
                                                     "arguments": {"pageId": pid, "function": P.state(cls.cfg)}})
                 cls.results[name] = _json_of(_text(res))
+                if name == "cdisabled":
+                    ins = cls.cl.request("tools/call", {"name": "evaluate_script",
+                                                        "arguments": {"pageId": pid, "function": P.insert(cls.cfg, "hi")}})
+                    cls.results["cdisabled_insert"] = _json_of(_text(ins))
 
     @classmethod
     def tearDownClass(cls):
@@ -137,6 +145,14 @@ class PageScript(unittest.TestCase):
     def test_P09_busy(self):
         st = self.results["busy"]
         self.assertEqual((st["completion"]["busy"], st["streaming"]), (True, True))
+
+    def test_P11_P12_composer(self):
+        self.assertEqual((self.sig("cready")["composer_ready"], self.sig("cready")["composer_reason"]), (True, None))
+        self.assertEqual((self.sig("cdisabled")["composer_ready"], self.sig("cdisabled")["composer_reason"]),
+                         (False, "disabled"))
+        self.assertFalse(self.results["cdisabled"]["streaming"])           # a finished reply is not "generating"
+        self.assertEqual(self.results["cdisabled_insert"], {"ok": False, "error": "composer_not_ready",
+                                                            "composer_reason": "disabled"})
 
     def test_P10_identity_fields(self):
         st = self.results["hidden"]

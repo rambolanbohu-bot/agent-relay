@@ -185,6 +185,19 @@ _COMMON = r"""
   const nrm = (s) => s.replace(/[\u200b-\u200d\u2060\ufeff]/g, '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
   const fnv = (s) => { let h = 0x811c9dc5; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
     return (h >>> 0).toString(16); };
+  // why the message box cannot take the next message (diagnostics; null = ready)
+  const composerState = () => {
+    const all = turns(COMPOSER);
+    if (!all.length) return 'missing';
+    if (all.some((e) => shown(e) && usable(e) && !e.readOnly && e.getAttribute('contenteditable') !== 'false')) return null;
+    const e = all.find((x) => shown(x)) || all[0];
+    if (!shown(e)) return 'hidden';
+    if (e.disabled) return 'disabled';
+    if (e.getAttribute('aria-disabled') === 'true') return 'aria_disabled';
+    if (e.readOnly) return 'readonly';
+    if (e.getAttribute('contenteditable') === 'false') return 'not_editable';
+    return 'unknown';
+  };
   const recognizable = () => !REQUIRE_TURNS || turns(USER).some(e => text(e)) && turns(ASSISTANT).some(e => text(e));
   const unavailable = () => {      // banner text outside the message turns, nav and sidebars; key only
     const ts = turns(USER).concat(turns(ASSISTANT)), w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
@@ -249,6 +262,11 @@ def insert(cfg, arg):
     return _fn(cfg, """
   const c = composer();
   if (!c || !recognizable()) return {ok: false, error: 'unsupported_chat_page'};
+  // only clear-cut states of the box we would type into (a box that merely looks hidden to the
+  // readiness heuristic is still tried: the typed text is verified below and after submit)
+  const cw = c.disabled ? 'disabled' : c.getAttribute('aria-disabled') === 'true' ? 'aria_disabled' :
+    c.readOnly ? 'readonly' : c.getAttribute('contenteditable') === 'false' ? 'not_editable' : null;
+  if (cw) return {ok: false, error: 'composer_not_ready', composer_reason: cw};
   if (stopInfo().stop_active > 0) return {ok: false, error: 'reply_in_progress'};
   const un = unavailable();
   if (un) return {ok: false, error: 'agent_unavailable:' + un};
@@ -361,14 +379,16 @@ def state(cfg, arg=None):
   const turn = reply && (reply.closest('article, [data-testid^="conversation-turn"], [data-message-author-role]') || reply);
   const busy = !!turn && BUSY.some((s) => turn.matches(s) || turn.querySelector(s));
   const stop = stopInfo();
-  const composerReady = !!c && shown(c) && usable(c) && !c.readOnly;
+  const composerWhy = composerState();
+  const composerReady = composerWhy === null;
   return {user_turns: us.length, last_user: userText, first_user: us.length ? strip(text(us[0])) : null,
           reply: replyText, choice_required: choiceRequired, streaming: stop.stop_active > 0 || busy,
           unavailable: unavailable(),
           composer_empty: !c || !((c.value !== undefined ? c.value : text(c)) || '').trim(), origin: location.origin,
           composer_hash: c ? fnv(nrm((c.value !== undefined ? c.value : text(c)) || '')) : null,
           // content-free completion signals (diagnostics): counts, flags, length and a short hash only
-          completion: Object.assign(stop, {busy, composer_ready: composerReady, replies: replies.length,
+          completion: Object.assign(stop, {busy, composer_ready: composerReady, composer_reason: composerWhy,
+                                           replies: replies.length,
                                            reply_len: replyText ? replyText.length : 0,
                                            reply_hash: replyText ? fnv(replyText) : null,
                                            visibility: document.visibilityState})};""")

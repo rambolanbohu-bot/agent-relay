@@ -143,6 +143,7 @@ class Meetings:
     session_wait_s = 20
     auto_verify_s, verify_every_s = 300, 3
     not_sent_hold_s, not_sent_checks = 60, 5
+    busy_retry_max = 40
     def __init__(self, data_dir, registry, platforms, poll_s=1.0, reply_timeout_s=900):
         self.data_dir, self.registry, self.platforms = data_dir, registry, platforms
         self.poll_s, self.reply_timeout_s = poll_s, reply_timeout_s
@@ -883,7 +884,7 @@ class Meetings:
                 if fs.get(f) == "attached":
                     fs[f] = "sent"
             st.update(state="generating", since=_now(), inflight=None, retries=0, issue=None, detail=None,
-                      sent_nonce=inf["nonce"])
+                      sent_nonce=inf["nonce"], busy_retries=0)
         elif outcome == "uncertain":
             for no in inf["items"]:
                 x["items"][str(no)]["to"][aid] = "uncertain"
@@ -1137,8 +1138,17 @@ class Meetings:
             sub = (getattr(self.browser, "last_submit", None) or {}).get(aid) or {}
             before = sub.get("before") if sub.get("nonce") == inf["nonce"] else None
             self._mutate(mid, lambda x: self._settle(x, aid, "uncertain", detail=err, before=before))
-        elif err == "send_button_disabled_streaming":         # the chat is still answering: wait, then send
-            self._mutate(mid, lambda x: self._settle(x, aid, "requeue", retry_in=3))
+        elif err == "send_button_disabled_streaming":         # still answering / box not usable yet: wait
+            def wait(x):
+                st = self._agent(x, aid)
+                n = st.get("busy_retries", 0) + 1
+                if n > self.busy_retry_max:                  # about 2 minutes: say so instead of waiting silently
+                    st["busy_retries"] = 0
+                    self._settle(x, aid, "requeue", issue="not_sent", detail="composer_not_ready")
+                else:
+                    self._settle(x, aid, "requeue", retry_in=3)
+                    st["busy_retries"] = n
+            self._mutate(mid, wait)
         elif err.startswith("agent_unavailable"):
             self._mutate(mid, lambda x: self._settle(x, aid, "requeue", issue="unavailable", detail=err))
         else:                                                # definitely not sent: a few spaced retries
