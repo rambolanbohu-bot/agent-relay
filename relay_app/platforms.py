@@ -250,6 +250,45 @@ _COMMON = r"""
     const v = area && [...area.querySelectorAll('button, [role="button"]')].find((e) =>
       /voice|语音|speech|dictat|听写/i.test([e.getAttribute('aria-label'), e.getAttribute('data-testid')].join(' ')));
     return !v ? 'missing' : !shown(v) ? 'hidden' : usable(v) ? 'enabled' : 'disabled'; };
+  // attachment-like nodes (no content is read): images / canvases / background images of a real
+  // size, file / attachment / preview / thumbnail test ids, download links; the outermost of nested
+  const ATTACH_SEL = 'img, canvas, [data-testid*="file" i], [data-testid*="attachment" i], [data-testid*="preview" i], ' +
+                     '[data-testid*="thumbnail" i], a[download], [style*="background-image"]';
+  const attachNodes = (root) => {
+    const all = [...root.querySelectorAll(ATTACH_SEL)].filter((e) => {
+      if (!shown(e) || e.closest('nav, aside')) return false;
+      const media = e.tagName === 'IMG' || e.tagName === 'CANVAS' || (e.getAttribute('style') || '').includes('background-image');
+      if (!media) return true;
+      const r = e.getBoundingClientRect();
+      return r.width >= 24 && r.height >= 24;
+    });
+    return all.filter((e) => !all.some((o) => o !== e && o.contains(e)));
+  };
+  const removeButtons = (root) => [...root.querySelectorAll('button, [role="button"]')].filter((e) => shown(e) &&
+    /remove|delete|删除|移除|clear|取消/i.test([e.getAttribute('aria-label'), e.getAttribute('title'), e.getAttribute('data-testid')].join(' ')));
+  // the message box plus what surrounds it (attachment tray, buttons) up to - not including - the
+  // conversation: never a node that contains a message, a sidebar, or most of the window
+  const composerRegion = () => {
+    const c = composer();
+    if (!c) return null;
+    const msgs = userTurns().concat(turns(ASSISTANT));
+    let r = c;
+    for (let i = 0; i < 8 && r.parentElement && r.parentElement !== document.body; i++) {
+      const p = r.parentElement;
+      if (msgs.some((m) => p.contains(m)) || p.querySelector('nav, aside, [role="navigation"]') ||
+          p.getBoundingClientRect().height > window.innerHeight * 0.6) break;
+      r = p;
+    }
+    return r;
+  };
+  // the whole container of ONE message: the highest ancestor that contains no other message
+  const ownContainer = (n) => {
+    const others = userTurns().concat(turns(ASSISTANT)).filter((o) => o !== n && !n.contains(o) && !o.contains(n));
+    let c = n;
+    while (c.parentElement && c.parentElement !== document.body && !others.some((o) => c.parentElement.contains(o)) &&
+           !c.parentElement.querySelector('nav, aside, form')) c = c.parentElement;
+    return c;
+  };
   const editorText = (c) => { try { const d = c.pmViewDesc && c.pmViewDesc.node; return d ? d.textContent : null; }
                               catch (e) { return null; } };
   const sendState = () => { const l = sendCandidates();
@@ -436,11 +475,12 @@ def attach_file(cfg, arg):
   const c = composer();
   if (!c) return {ok: false, error: 'composer_not_found'};
   const area = c.closest('form') || c.closest('[class*="composer" i]') || c.parentElement;
+  const region = composerRegion() || area;
   const bin = atob(arg.data), bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   const file = new File([bytes], arg.name, {type: arg.type});
   const dt = new DataTransfer(); dt.items.add(file);
-  const base = {previews: area.querySelectorAll('img, [data-testid*="file" i], [data-testid*="attachment" i]').length};
+  const base = {previews: attachNodes(region).length, removes: removeButtons(region).length};
   let inp = null;
   for (const s of FILE_INPUT) { inp = area.querySelector(s) || document.querySelector(s); if (inp) break; }
   if (inp) {
@@ -572,14 +612,16 @@ def upload_state(cfg, arg=None):
     return _fn(cfg, """
   const busy = UPLOAD_BUSY.some((s) => document.querySelector(s));
   const err = UPLOAD_ERROR.some((s) => document.querySelector(s));
-  const c = composer(), area = c && (c.closest('form') || c.closest('[class*="composer" i]') || c.parentElement);
+  const area = composerRegion();
   if (!arg || !area) return {busy, error: err};
-  const previews = area.querySelectorAll('img, [data-testid*="file" i], [data-testid*="attachment" i]').length;
+  const previews = attachNodes(area).length, removes = removeButtons(area).length;
+  const b0 = arg.base || {};
   const stem = arg.name.replace(/\\.[^.]+$/, '');
   const named = (area.innerText || '').includes(arg.name) || (stem.length >= 4 && (area.innerText || '').includes(stem)) ||
     [...area.querySelectorAll('[title], [aria-label], img[alt]')].some((e) =>
       [e.getAttribute('title'), e.getAttribute('aria-label'), e.getAttribute('alt')].join(' ').includes(arg.name));
-  return {busy, error: err, named, previews, more_previews: previews > ((arg.base || {}).previews || 0), send: sendState()};""", arg)
+  return {busy, error: err, named, previews, removes, more_previews: previews > (b0.previews || 0),
+          more_removes: removes > (b0.removes || 0), region_tag: area.tagName.toLowerCase(), send: sendState()};""", arg)
 
 
 def state(cfg, arg=None):
@@ -603,8 +645,8 @@ def state(cfg, arg=None):
   const stop = stopInfo();
   const composerWhy = composerState();
   const composerReady = composerWhy === null;
-  const box = lastUser && (lastUser.closest('[data-message-id], [data-message-author-role], article') || lastUser.parentElement);
-  const attachCount = box ? box.querySelectorAll('img, [data-testid*="file" i], [data-testid*="attachment" i], a[download]').length : 0;
+  const box = lastUser && ownContainer(lastUser);
+  const attachCount = box ? attachNodes(box).length : 0;
   return {user_turns: us.length, last_user: userText, first_user: us.length ? strip(text(us[0])) : null,
           last_user_id: msgId(lastUser), last_user_attachments: attachCount,
           reply: replyText, choice_required: choiceRequired, streaming: stop.stop_active > 0 || busy,

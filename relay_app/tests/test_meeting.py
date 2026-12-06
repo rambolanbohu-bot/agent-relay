@@ -463,6 +463,24 @@ class TestsV2B(Base):
         self.until(lambda: any(a == "a-muse" and "请看图片" in t for a, t in fb.sends))
         self.assertEqual(len([1 for a, f in fb.attached if a == "a-muse"]), 2)
 
+    def test_m14d_shown_late_is_not_uploaded_twice(self):
+        fb = FakeBrowser(self.reg, stream={"a-gpt": 10 ** 6, "a-muse": 10 ** 6})
+        fb.attached, fb.attach_fail = [], {"a-muse": "upload_not_shown_on_page"}
+        fb.last_attach = {"a-muse": {"base": {"previews": 0, "removes": 0}}}
+        checks = []
+        fb.attach_recheck = lambda aid, name, base: (checks.append(aid), len(checks) >= 2)[1]
+        M = self.make(fb)
+        M.attach_check_every_s = 0.1
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        M.start(mid)
+        self.until(lambda: M.get(mid)["agents"]["a-gpt"]["state"] == "generating")
+        img = M.save_file(mid, "marker.png", b"\x89PNG....")
+        no = M.say(mid, "请看图片", files=[img["id"]])
+        self.until(lambda: any(a == "a-muse" and "请看图片" in t for a, t in fb.sends))   # continued by itself
+        self.assertEqual(len([1 for a, f in fb.attached if a == "a-muse"]), 1)          # given to the page once
+        self.assertNotEqual(M.get(mid)["agents"]["a-muse"].get("issue"), "attachment_failed")
+        self.until(lambda: M.get(mid)["items"][str(no)]["fstat"]["a-muse"][img["id"]] in ("sent", "sent_unverified"))
+
     def test_m14c_skip_attachment(self):
         fb = FakeBrowser(self.reg, stream={"a-gpt": 10 ** 6, "a-muse": 10 ** 6})
         fb.attached, fb.attach_fail = [], {"a-muse": "upload_not_shown_on_page"}

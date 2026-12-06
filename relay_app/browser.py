@@ -386,16 +386,35 @@ class Browser:
                 return "chat_tab_not_found"
             if st.get("error"):
                 return "upload_rejected"
-            shown = st.get("named") or st.get("more_previews")
+            shown = st.get("named") or st.get("more_previews") or st.get("more_removes")
             done = done + 1 if shown and not st.get("busy") else 0
             if done >= 2:
                 self.last_attach[agent_id] = {"name_hash": fnv(name), "via": via, "named": st.get("named"),
-                                              "previews": st.get("previews"), "t": time.time()}
+                                              "previews": st.get("previews"), "removes": st.get("removes"),
+                                              "region": st.get("region_tag"), "base": base, "t": time.time()}
                 return None
             time.sleep(1)
         self.last_attach[agent_id] = {"name_hash": fnv(name), "via": via, "named": st.get("named"),
-                                      "previews": st.get("previews"), "busy": st.get("busy"), "t": time.time()}
-        return "upload_not_shown_on_page" if not (st.get("named") or st.get("more_previews")) else "upload_timeout"
+                                      "previews": st.get("previews"), "removes": st.get("removes"), "busy": st.get("busy"),
+                                      "region": st.get("region_tag"), "base": base, "t": time.time()}
+        return "upload_not_shown_on_page" if not (st.get("named") or st.get("more_previews") or st.get("more_removes")) \
+            else "upload_timeout"
+
+    def attach_recheck(self, agent_id, name, base):
+        """Before a retry: is the earlier upload of this file already shown in the message box
+        (compared with the baseline taken when it was given to the page)? Then it is NOT added
+        again. Two checks in a row, no upload in progress."""
+        ok = 0
+        for _ in range(2):
+            try:
+                _, st = self.script(agent_id, P.upload_state, {"name": name, "base": base})
+            except Refused:
+                return False
+            if (st.get("named") or st.get("more_previews") or st.get("more_removes")) and not st.get("busy") \
+                    and not st.get("error"):
+                ok += 1
+            time.sleep(0.5)
+        return ok == 2
 
     def _agent(self, agent_id):
         a = self.agents().get(agent_id)

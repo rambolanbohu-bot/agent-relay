@@ -22,6 +22,9 @@ U01 field case: after the click the page re-renders, the user-message count DROP
 U02 a reply starts generating but our message never appears: NOT confirmed
 A01 a file given to the chat's hidden file input, the page shows its chip: uploaded     A02 no file input: dropped on the box
 A03 the page shows nothing: "upload_not_shown_on_page"   A04 a .png whose bytes are not a PNG: refused before any upload
+A05 Muse-like: only a thumbnail + remove button in a tray OUTSIDE the form, no file name; history images ignored
+A06 ChatGPT-like sent message: the image sits next to the text bubble inside the same message container
+A07 the thumbnail appears only after the wait: re-check finds it, nothing is added twice
 
 Skipped when Chrome or the MCP server is not available (RELAY_TEST_CHROME=<chrome binary>).
 """
@@ -142,6 +145,20 @@ PAGES = {
                "for(const f of ev.dataTransfer.files){const c=document.createElement('span');c.title=f.name;c.textContent='file';"
                "document.getElementById('chips2').appendChild(c);}});</script>"),
     "a_ignore": ("", '<form><input type="file" style="display:none"><textarea id="prompt-textarea"></textarea></form>', ""),
+    "a_tray": ('<div data-message-author-role="user"><img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" width="60" height="60">'
+               'old</div><div data-message-author-role="assistant">answer</div>',
+               '<div id="wrap"><div id="tray"></div><form><input type="file" id="ti" style="display:none"><textarea id="prompt-textarea"></textarea></form></div>',
+               "<script>document.getElementById('ti').addEventListener('change',(ev)=>{for(const f of ev.target.files){"
+               "const u=URL.createObjectURL(f);const d=document.createElement('div');d.innerHTML='<img width=\"48\" height=\"48\">"
+               "<button aria-label=\"删除\">x</button>';d.querySelector('img').src=u;document.getElementById('tray').appendChild(d);}});</script>"),
+    "a_late": ("", '<div><div id="tray2"></div><form><input type="file" id="tl" style="display:none"><textarea id="prompt-textarea"></textarea></form></div>',
+               "<script>document.getElementById('tl').addEventListener('change',()=>{setTimeout(()=>{const d=document.createElement('div');"
+               "d.innerHTML='<img width=\"48\" height=\"48\" src=\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\">';"
+               "document.getElementById('tray2').appendChild(d);},3500);});</script>"),
+    "a_sent": ('<article><div data-message-author-role="user" data-message-id="x1"><div data-user-message-bubble="true">'
+               '<div data-search-result-target>我的问题</div></div></div><div class="imgs"><img width="120" height="90" '
+               'src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></div></article><article><div data-response-body>回答</div></article>',
+               '<form><textarea id="prompt-textarea"></textarea></form>', ""),
     "busy": (TURNS % '<article><div data-response-body class="result-streaming">partial</div></article>', FORM % "", ""),
 }
 
@@ -435,6 +452,26 @@ class PageScript(unittest.TestCase):
     def test_A04_wrong_content(self):
         b = self.browser_for("a_input")
         self.assertEqual(b.attach("a1", self.file("F0000abd0_fake.png", b"not a png"), wait_s=2), "file_content_does_not_match_type")
+
+    def test_A05_thumbnail_only_tray(self):
+        b = self.browser_for("a_tray")
+        self.assertIsNone(b.attach("a1", self.file("F0000abd1_x.png", self.PNG), wait_s=6))
+        la = b.last_attach["a1"]
+        self.assertEqual((la["named"], la["previews"], la["removes"], la["base"]), (False, 1, 1, {"previews": 0, "removes": 0}))
+
+    def test_A06_sent_image_in_message_container(self):
+        self.assertEqual(self.results["a_sent"]["last_user_attachments"], 1)
+
+    def test_A07_late_thumbnail_recheck(self):
+        b = self.browser_for("a_late")
+        self.assertEqual(b.attach("a1", self.file("F0000abd2_y.png", self.PNG), wait_s=2), "upload_not_shown_on_page")
+        base = b.last_attach["a1"]["base"]
+        time.sleep(3)
+        self.assertTrue(b.attach_recheck("a1", "y.png", base))
+        pid, _ = self.pages_by_name["a_late"]
+        n = _json_of(_text(self.cl.request("tools/call", {"name": "evaluate_script", "arguments": {
+            "pageId": pid, "function": "() => ({n: document.querySelectorAll('#tray2 img').length})"}})))["n"]
+        self.assertEqual(n, 1)                                          # not added twice
 
     def test_P10_identity_fields(self):
         st = self.results["hidden"]

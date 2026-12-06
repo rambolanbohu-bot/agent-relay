@@ -147,6 +147,7 @@ class Meetings:
     not_sent_hold_s, not_sent_checks = 60, 5
     busy_retry_max = 40
     submitted_no_turn_s = 60
+    attach_checks_max, attach_check_every_s = 4, 8
     def __init__(self, data_dir, registry, platforms, poll_s=1.0, reply_timeout_s=900):
         self.data_dir, self.registry, self.platforms = data_dir, registry, platforms
         self.poll_s, self.reply_timeout_s = poll_s, reply_timeout_s
@@ -895,7 +896,7 @@ class Meetings:
                 if fs.get(f) == "attached":
                     fs[f] = "sent" if seen is not None and seen >= len(inf.get("files", [])) else "sent_unverified"
             st.update(state="generating", since=_now(), inflight=None, retries=0, issue=None, detail=None,
-                      sent_nonce=inf["nonce"], busy_retries=0, fail_reason=None)
+                      sent_nonce=inf["nonce"], busy_retries=0, fail_reason=None, attach_checks=0)
         elif outcome == "uncertain":
             for no in inf["items"]:
                 x["items"][str(no)]["to"][aid] = "uncertain"
@@ -1146,6 +1147,23 @@ class Meetings:
         if not inf:
             return
         inf = self._upload(mid, aid, inf)
+        if inf.get("blocked") == "checking":                 # upload given to the page, not confirmed yet
+            def again(x):
+                st = self._agent(x, aid)
+                n = st.get("attach_checks", 0) + 1
+                if n <= self.attach_checks_max:
+                    self._settle(x, aid, "requeue", retry_in=self.attach_check_every_s)
+                    st["attach_checks"] = n
+                    return
+                st["attach_checks"] = 0
+                for no in inf["items"]:                      # still not shown: the user decides
+                    fs = x["items"][str(no)].get("fstat", {}).get(aid, {})
+                    for f, v in fs.items():
+                        if v == "checking":
+                            fs[f] = "failed"
+                self._settle(x, aid, "requeue", issue="attachment_failed", detail="upload_not_shown_on_page")
+            self._mutate(mid, again)
+            return
         if inf.get("blocked"):                               # an attachment did not make it: not submitted
             self._mutate(mid, lambda x: self._settle(x, aid, "requeue", issue="attachment_failed", detail=inf["blocked"]))
             return
@@ -1211,13 +1229,21 @@ class Meetings:
             return inf
         from .platforms import accepts
         L, plat = self._L(m), m["people"][aid]["platform"]
-        notes, result, why_of, blocked = [], {}, {}, None
+        notes, result, why_of, blocked, base_of = [], {}, {}, None, {}
         for no, fid in carried:
             info, cur = m["files"][fid], m["items"][str(no)]["fstat"][aid][fid]
             if cur == "skipped":
                 notes.append(L["file_skipped"].format(name=info["name"]))
             elif cur in ("failed", "unsupported"):
                 blocked = blocked or cur
+            elif cur == "checking":                          # given to the page, evidence not seen yet:
+                base = m["items"][str(no)].get("fbase", {}).get(aid, {}).get(fid)   # look again, never re-add
+                recheck = getattr(self.browser, "attach_recheck", None)
+                if base is not None and recheck and recheck(aid, info["name"], base):
+                    result[(no, fid)] = "attached"
+                    notes.append(L["file_ok"].format(name=info["name"]))
+                else:
+                    blocked = blocked or "checking"
             elif cur == "attached":                          # already in the message box (earlier try)
                 result[(no, fid)] = "attached"
                 notes.append(L["file_ok"].format(name=info["name"]))
@@ -1225,19 +1251,34 @@ class Meetings:
                 if not accepts(plat, self.platforms.get(plat, {}), info["name"]):
                     result[(no, fid)], blocked = "unsupported", blocked or "unsupported"
                     continue
+                base = m["items"][str(no)].get("fbase", {}).get(aid, {}).get(fid)
+                recheck = getattr(self.browser, "attach_recheck", None)
+                if base is not None and recheck and recheck(aid, info["name"], base):
+                    result[(no, fid)] = "attached"           # the earlier upload IS in the box: not added again
+                    notes.append(L["file_ok"].format(name=info["name"]))
+                    continue
                 attach = getattr(self.browser, "attach", None)
                 why = attach(aid, os.path.join(self.data_dir, info["path"])) if attach else "upload_not_available"
                 if why is None:
                     result[(no, fid)] = "attached"
                     notes.append(L["file_ok"].format(name=info["name"]))
                 else:
-                    result[(no, fid)], why_of[(no, fid)], blocked = "failed", why, blocked or why
+                    la = (getattr(self.browser, "last_attach", None) or {}).get(aid) or {}
+                    if why in ("upload_not_shown_on_page", "upload_timeout") and la.get("base") is not None:
+                        # the page got the file but did not (yet) show it as we expect: check again
+                        # later with the same baseline instead of adding the file a second time
+                        result[(no, fid)], why_of[(no, fid)], blocked = "checking", why, blocked or "checking"
+                        base_of[(no, fid)] = la["base"]
+                    else:
+                        result[(no, fid)], why_of[(no, fid)], blocked = "failed", why, blocked or why
 
         def fn(x):
             for (no, fid), v in result.items():
                 x["items"][str(no)]["fstat"][aid][fid] = v
                 if (no, fid) in why_of:
                     x["items"][str(no)].setdefault("fwhy", {}).setdefault(aid, {})[fid] = why_of[(no, fid)]
+                if (no, fid) in base_of:
+                    x["items"][str(no)].setdefault("fbase", {}).setdefault(aid, {})[fid] = base_of[(no, fid)]
             st = self._agent(x, aid)
             if blocked:
                 return {"blocked": blocked}
