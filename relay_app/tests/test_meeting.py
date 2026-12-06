@@ -34,7 +34,8 @@ R02 one verified tab among a blank page and another private chat: bound, the sav
 R03 two verified tabs: the user chooses; the choice is verified again
 R04 the saved conversation URL opens a blank / different chat: session unavailable, never "ok"
 V01 an unconfirmed delivery that the chat shows is confirmed automatically (no user, no resend)
-V02 proven not sent (message box still holds the text): box emptied, sent again as a new delivery
+V02 not sent only when the box still holds the text on an idle page over several checks and a hold
+    time (one look is never enough): then emptied and sent again as a new delivery
 V03 undecided for the whole window: only then the user is asked
 V04 restart during a send: verified automatically from the chat
 """
@@ -639,7 +640,7 @@ class SessionFake(FakeBrowser):
     def unpin(self, aid):
         self.pins.pop(aid, None)
 
-    def identify(self, aid, pid, first, last):
+    def identify(self, aid, pid, first, last, n=None):
         url, f, l = self.tabs.get(pid, (None, None, None))
         site = self.registry.all()[aid]["url"].split("/")[2]
         if not url or url.split("/")[2] != site:
@@ -648,7 +649,7 @@ class SessionFake(FakeBrowser):
             return False, "empty_chat"
         return (f == first and l == last), ("verified" if f == first and l == last else "first_message_differs")
 
-    def candidates(self, aid, first, last):
+    def candidates(self, aid, first, last, n=None):
         out = []
         for pid, (url, f, l) in self.tabs.items():
             if pid in {p for a, p in self.pins.items() if a != aid}:
@@ -658,7 +659,7 @@ class SessionFake(FakeBrowser):
                 out.append({"page": pid, "path": "/" + url.split("/", 3)[-1], "url": url, "ok": ok, "reason": why})
         return out
 
-    def bind_verified(self, aid, pid, first, last):
+    def bind_verified(self, aid, pid, first, last, n=None):
         from relay_app.browser import Refused
         if not self.identify(aid, pid, first, last)[0]:
             raise Refused("session_not_verified")
@@ -769,13 +770,15 @@ class TestsVerify(Base):
         self.assertFalse(any(e["text"] == "uncertain" and e.get("show") for e in M.get(mid)["events"]))
 
     def test_v02_proven_not_sent(self):
-        fb = VerifyFake(self.reg, {"a-gpt": "not_sent"})
+        fb = VerifyFake(self.reg, {"a-gpt": "not_sent_candidate"})
         fb.uncertain_once.add("a-gpt")
         M = self.make(fb)
+        M.verify_every_s, M.not_sent_hold_s, M.not_sent_checks = 0.05, 0.5, 4
         mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
         M.start(mid)
         self.until(lambda: len([1 for a, _ in fb.sends if a == "a-gpt"]) == 2)
         self.assertEqual(fb.cleared, ["a-gpt"])
+        self.assertGreaterEqual(len(fb.checks), 4)                     # several looks, not one
         rec = [r for r in self.records() if r.get("kind") == "send_reconciled"]
         self.assertEqual(rec[0]["status"], "failed")
         self.until(lambda: any(a == "a-muse" for a, _ in fb.sends))

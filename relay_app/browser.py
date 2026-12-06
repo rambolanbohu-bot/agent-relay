@@ -75,6 +75,22 @@ def matches(page_text, ours):
     return None
 
 
+def strong(how):
+    return how in ("exact", "compact")
+
+
+def is_ours(page_text, ours, turns=None, expect_turns=None):
+    """matches() with the safety rule: a "prefix" match (a shortened bubble) is NEVER enough on
+    its own. It counts only together with independent position evidence: the chat's user-turn
+    count is exactly the one this send transaction produced (expect_turns), on the bound tab."""
+    how = matches(page_text, ours)
+    if strong(how):
+        return how
+    if how == "prefix" and expect_turns is not None and turns == expect_turns:
+        return "prefix+position"
+    return None
+
+
 def fnv(text):
     """The page scripts' FNV-1a hash over UTF-16 code units (content-free comparisons)."""
     h = 0x811c9dc5
@@ -344,7 +360,7 @@ class Browser:
             if self._transition_ok(agent_id, a, cfg, url, same_first_tab):
                 if expect is not None:
                     st = _json_of(self._call("evaluate_script", {"pageId": pin, "function": P.state(cfg)}, agent_id))
-                    if (st.get("last_user") and matches(st["last_user"], expect)
+                    if (st.get("last_user") and is_ours(st["last_user"], expect, st.get("user_turns"), 1)
                             and (not same_first_tab or st.get("user_turns") == 1)):
                         old = a["url"]
                         if a["platform"] == "chatgpt" and P.classify(cfg, old) == "new":
@@ -443,8 +459,9 @@ class Browser:
             except Refused:
                 time.sleep(0.5)
                 continue
-            how = matches(now["last_user"], text) if now["user_turns"] > before else None
+            how = is_ours(now["last_user"], text, now["user_turns"], before + 1) if now["user_turns"] > before else None
             if how:
+                self.last_submit[agent_id]["after"] = now["user_turns"]
                 self._delivery(agent_id, cmd["nonce"], "confirmed", how)
                 return {"ok": True, "delivery": "message_sent", "message_id": "mcp-" + cmd["nonce"]}
             time.sleep(0.5)
@@ -487,7 +504,8 @@ class Browser:
         last = self._last_sent(agent_id, cmd.get("session_id"))
         expect = last and last.get("content")
         _, a = self.script(agent_id, P.state, expect=expect)
-        ours = bool(last) and bool(matches(a.get("last_user"), expect))
+        pos = last and last.get("page_turns")
+        ours = bool(last) and bool(is_ours(a.get("last_user"), expect, a.get("user_turns"), pos))
         if a.get("choice_required") and ours:
             self._completion(agent_id, "choice_required", a)
             return {"ok": False, "found": False, "error": "answer_choice_required"}
@@ -508,7 +526,7 @@ class Browser:
             return {"found": False}
         # bound to our send only if the page's last user turn is exactly the text we sent
         reply_to = None
-        if last and matches(b["last_user"], expect):
+        if last and is_ours(b["last_user"], expect, b.get("user_turns"), pos):
             reply_to = last.get("send_nonce")
         why = self._still_generating(a, b)
         self._completion(agent_id, why or ("complete" if reply_to else "complete_unlinked"), a, b)
@@ -540,13 +558,17 @@ class Browser:
         except Refused as error:
             return None, str(error)[:60]
         turns = st.get("user_turns", 0)
-        how = matches(st.get("last_user"), text)
+        how = is_ours(st.get("last_user"), text, turns, before + 1 if before is not None else None)
         if how and (before is None or turns > before):
             return "sent", {"match": how, "turns": turns, "before": before,
                             "reply_after": bool(st.get("reply"))}
         holds = st.get("composer_hash") == fnv(norm2(text))
-        if holds and (before is None or turns <= before) and not how:
-            return "not_sent", {"composer_holds_text": True, "turns": turns, "before": before}
+        comp = st.get("completion") or {}
+        idle = not comp.get("stop_active") and comp.get("composer_ready", False)
+        if holds and before is not None and turns == before and idle and not matches(st.get("last_user"), text):
+            # only a CANDIDATE: the caller decides "not sent" after it has held for a while
+            return "not_sent_candidate", {"composer_holds_text": True, "turns": turns, "before": before,
+                                          "page_idle": True}
         if before is not None and turns <= before:
             return None, "no_new_user_turn" + ("" if not st.get("composer_empty") else "_composer_empty")
         return None, "newest_user_message_differs"
@@ -556,7 +578,7 @@ class Browser:
         _, st = self.script(agent_id, P.clear_if, fnv(norm2(text)))
         return bool(st.get("cleared"))
 
-    def identify(self, agent_id, pid, first, last):
+    def identify(self, agent_id, pid, first, last, n=None):
         """Is tab `pid` this meeting's chat for this agent? Same platform and site, a usable
         chat page, and its FIRST user message is the first text Agent Relay sent there (it
         carries the meeting's intro: goal, participants, numbers) and its LAST user message is
@@ -572,13 +594,14 @@ class Browser:
         st = _json_of(self._call("evaluate_script", {"pageId": pid, "function": P.state(cfg)}, agent_id))
         if not st.get("user_turns"):
             return False, "empty_chat"
-        if not matches(st.get("first_user"), first):
+        turns = st.get("user_turns")
+        if not is_ours(st.get("first_user"), first, turns, n):
             return False, "first_message_differs"
-        if not matches(st.get("last_user"), last):
+        if not is_ours(st.get("last_user"), last, turns, n):
             return False, "last_message_differs"
         return True, "verified"
 
-    def candidates(self, agent_id, first, last):
+    def candidates(self, agent_id, first, last, n=None):
         """Open tabs of the agent's platform that pass identify(), plus the ones that do not
         (with the reason, path only). Tabs pinned to another agent are skipped."""
         a, cfg = self._agent(agent_id)
@@ -588,14 +611,14 @@ class Browser:
             if pid in others or P.platform_for_url(self.platforms, url) != a["platform"]:
                 continue
             try:
-                ok, why = self.identify(agent_id, pid, first, last)
+                ok, why = self.identify(agent_id, pid, first, last, n)
             except Refused as error:
                 ok, why = False, str(error)[:60]
             out.append({"page": pid, "path": (P.split_url(url)[1] or "")[:80], "url": url, "ok": ok, "reason": why})
         return out
 
-    def bind_verified(self, agent_id, pid, first, last):
-        ok, why = self.identify(agent_id, pid, first, last)
+    def bind_verified(self, agent_id, pid, first, last, n=None):
+        ok, why = self.identify(agent_id, pid, first, last, n)
         if not ok:
             raise Refused("session_not_verified:" + why)
         for other, p in list(self.pins.items()):

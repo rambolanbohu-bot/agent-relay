@@ -142,6 +142,7 @@ def parse_command(text):
 class Meetings:
     session_wait_s = 20
     auto_verify_s, verify_every_s = 300, 3
+    not_sent_hold_s, not_sent_checks = 60, 5
     def __init__(self, data_dir, registry, platforms, poll_s=1.0, reply_timeout_s=900):
         self.data_dir, self.registry, self.platforms = data_dir, registry, platforms
         self.poll_s, self.reply_timeout_s = poll_s, reply_timeout_s
@@ -411,14 +412,15 @@ class Meetings:
         from .platforms import classify
         b = self.browser
         pin = b.pins.get(aid)
-        if pin is not None and b.identify(aid, pin, first, last)[0]:
+        n = self._sent_texts(mid, aid, self.get(mid)["sessions"].get(aid, {}).get("since_seq", 0))[2]
+        if pin is not None and b.identify(aid, pin, first, last, n)[0]:
             self._session_ok(mid, aid, dict(b.pages())[pin])
             return
         b.unpin(aid)
-        cands = b.candidates(aid, first, last)
+        cands = b.candidates(aid, first, last, n)
         good = [c for c in cands if c["ok"]]
         if len(good) == 1:
-            self._session_ok(mid, aid, b.bind_verified(aid, good[0]["page"], first, last))
+            self._session_ok(mid, aid, b.bind_verified(aid, good[0]["page"], first, last, n))
             return
         if len(good) > 1:
             self._session_problem(mid, aid, "session_choose", [{k: c[k] for k in ("page", "path")} for c in good])
@@ -427,12 +429,12 @@ class Meetings:
             pid, _ = b.open_page(aid, url)
             why = "empty_chat"
             for _ in range(self.session_wait_s):          # the saved chat may take a while to render
-                ok, why = b.identify(aid, pid, first, last)
+                ok, why = b.identify(aid, pid, first, last, n)
                 if ok or why not in ("empty_chat", "first_message_differs", "last_message_differs"):
                     break
                 time.sleep(1)
             if ok:
-                self._session_ok(mid, aid, b.bind_verified(aid, pid, first, last))
+                self._session_ok(mid, aid, b.bind_verified(aid, pid, first, last, n))
                 return
             b.unpin(aid)
             self._session_problem(mid, aid, "session_unavailable", [], why)
@@ -473,7 +475,7 @@ class Meetings:
             raise UserError("nothing_delivered", "nothing was delivered to this AI yet")
         from .browser import Refused
         try:
-            url = self.browser.bind_verified(aid, int(page), first, last)
+            url = self.browser.bind_verified(aid, int(page), first, last, n)
         except Refused as error:
             raise UserError("session_not_verified", str(error)) from None
         self._session_ok(mid, aid, url)
@@ -829,6 +831,8 @@ class Meetings:
                 file_log.send_reconciled(self.log_path, msg_id, "sent" if arrived else "failed",
                                          reason=reason, evidence=evidence)
             if arrived:
+                if isinstance(evidence, dict) and evidence.get("turns"):
+                    inf = dict(inf, page_turns=evidence["turns"])
                 self._record_sent(mid, aid, inf)
             self._mutate(mid, lambda x: self._settle(x, aid, "delivered" if arrived else "requeue"))
         m = self.get(mid)
@@ -857,7 +861,8 @@ class Meetings:
         self._record({"kind": "message", "project_id": mid, "message_id": "m-" + inf["nonce"],
                       "send_nonce": inf["nonce"], "sender": file_log.MULTI_SENT_SENDER, "recipient": aid,
                       "items": inf["items"], "turn_number": self._turn(mid) + 1, "content": inf["text"],
-                      "status": "sent", "submit_method": sub.get("method") if sub.get("nonce") == inf["nonce"] else None})
+                      "status": "sent", "submit_method": sub.get("method") if sub.get("nonce") == inf["nonce"] else None,
+                      "page_turns": inf.get("page_turns") or (sub.get("after") if sub.get("nonce") == inf["nonce"] else None)})
 
     def _settle(self, x, aid, outcome, issue=None, detail=None, retry_in=None, before=None):
         """Apply a delivery outcome to the agent and the messages it carried."""
@@ -1016,6 +1021,21 @@ class Meetings:
             self._resolve(mid, aid, True, "verified automatically in the chat", evidence=ev)
             self._mutate(mid, lambda x: self._event(x, "delivery_verified", agent=aid))
             return
+        if res == "not_sent_candidate":
+            def seen(x):
+                a = self._agent(x, aid)
+                a["ns_count"] = a.get("ns_count", 0) + 1
+                a.setdefault("ns_since", _now())
+                return a["ns_count"], _now() - a["ns_since"], _now() - (a.get("since") or _now())
+            count, held, waited = self._mutate(mid, seen)
+            # proven only when the page has been idle with our text still in the box for
+            # NOT_SENT_HOLD_S over several checks (a delayed submit would add a user turn or empty
+            # the box); otherwise keep checking
+            res = "not_sent" if count >= self.not_sent_checks and held >= self.not_sent_hold_s else None
+            ev = dict(ev, checks=count, held_s=round(held, 1)) if res else "not_sent_candidate_%d" % count
+        else:
+            self._mutate(mid, lambda x: (self._agent(x, aid).pop("ns_count", None),
+                                         self._agent(x, aid).pop("ns_since", None)))
         if res == "not_sent":
             try:
                 cleared = self.browser.clear_composer(aid, inf["text"])

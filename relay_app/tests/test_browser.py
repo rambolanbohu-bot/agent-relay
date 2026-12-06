@@ -347,10 +347,28 @@ class Delivery(unittest.TestCase):
 
     def test_D04_verify_not_sent_only_when_box_holds_our_text(self):
         from relay_app.browser import fnv, norm2
-        b = self.b({"user_turns": 3, "last_user": "older", "composer_empty": False, "composer_hash": fnv(norm2("our  text"))})
-        self.assertEqual(b.verify_delivery("a1", "our text", before=3)[0], "not_sent")
+        held = {"user_turns": 3, "last_user": "older", "composer_empty": False, "composer_hash": fnv(norm2("our  text")),
+                "completion": _sig(replies=0)}
+        self.assertEqual(self.b(held).verify_delivery("a1", "our text", before=3)[0], "not_sent_candidate")
+        self.assertIsNone(self.b(held).verify_delivery("a1", "our text", before=None)[0])     # turn count unknown
+        busy = dict(held, completion=_sig(stop_found=1, stop_active=1))
+        self.assertIsNone(self.b(busy).verify_delivery("a1", "our text", before=3)[0])       # page not idle
         b = self.b({"user_turns": 3, "last_user": "older", "composer_empty": True, "composer_hash": fnv("")})
         self.assertEqual(b.verify_delivery("a1", "our text", before=3), (None, "no_new_user_turn_composer_empty"))
+
+    def test_D06_prefix_needs_position(self):
+        from relay_app.browser import is_ours
+        ours = "【#3 Muse（成员）· 10:02】\n" + "细节" * 80
+        short = ours[:100] + "…"
+        self.assertIsNone(is_ours(short, ours))                          # a prefix alone is never enough
+        self.assertIsNone(is_ours(short, ours, turns=5, expect_turns=4))
+        self.assertEqual(is_ours(short, ours, turns=4, expect_turns=4), "prefix+position")
+        b = self.b({"user_turns": 5, "last_user": short, "composer_empty": True})
+        self.assertEqual(b.verify_delivery("a1", ours, before=3), (None, "newest_user_message_differs"))
+        b = self.b({"user_turns": 4, "last_user": short, "composer_empty": True})
+        self.assertEqual(b.verify_delivery("a1", ours, before=3)[1]["match"], "prefix+position")
+        b = self.b({"user_turns": 4, "last_user": short, "composer_empty": True})
+        self.assertEqual(b.verify_delivery("a1", ours, before=None), (None, "newest_user_message_differs"))
 
     def test_D05_other_new_message_is_not_ours(self):
         b = self.b({"user_turns": 4, "last_user": "the user typed something else", "composer_empty": True})
