@@ -60,6 +60,27 @@ is only read, never switched: if it is not Instant, the meeting shows a warning.
   (uploaded / sent / failed / not accepted by the platform). Failures are written into the
   message itself. Files are stored under `relay_data/attachments/` and never opened or run.
 
+## Delivery confirmation
+
+After a submit, the chat must show our text as its newest user message within 20 s
+(whitespace, line breaks, invisible characters and a shortened long bubble are tolerated).
+If not, the AI shows "checking delivery" and Agent Relay keeps checking the chat itself for up
+to 5 minutes, reading only: our text as the newest user message after the turn count seen
+before submitting -> delivered (ledger `send_reconciled`, reason "verified automatically");
+no new user message and the message box still holds exactly our text -> proven not sent, the
+box is emptied and the delivery is queued again. An emptied message box alone is never proof,
+and nothing is re-sent while the outcome is unknown. Only if 5 minutes do not decide is the
+user asked. Every step is in Settings -> Diagnostics (`delivery_log`, content-free).
+
+## Start-up and versions
+
+One console per data folder (OS file lock) and exclusive use of the port on Windows (a second
+process can no longer bind the same port). At start the port is checked: the same version and
+data folder already running -> that console is opened; another Agent Relay -> its version,
+folder and process are shown and it is stopped only if you answer "y" and its command line is
+relay_app; any other application on the port is never touched. The backend version is shown
+at the bottom left; a page from another version asks to be reloaded.
+
 ## Background operation
 
 Agent Relay never moves the mouse, never sends OS keyboard input, never raises a window and

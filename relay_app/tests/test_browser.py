@@ -313,3 +313,45 @@ class Completion(unittest.TestCase):
         b.write({"nonce": "s9", "type": "send", "site": "a1", "text": "hi", "session_id": "P"})
         b.wait("s9", 1)
         self.assertEqual(b.last_submit["a1"]["method"], "enter_fallback")    # no enabled send button found
+
+
+class Delivery(unittest.TestCase):
+    """D01-D05 delivery evidence (P0: avoid asking the user to confirm deliveries)."""
+
+    def b(self, *states):
+        b = browser([URL])
+        b.client = SeqClient([URL], list(states))
+        return b
+
+    def test_D01_formatting_and_shortened_bubble_still_match(self):
+        from relay_app.browser import matches
+        ours = "【#3 Muse（成员）· 10:02】\n第一点\n\n第二点 " + "细节" * 60
+        self.assertEqual(matches(ours.replace("\n\n", "\n"), ours), "exact")
+        self.assertEqual(matches(ours.replace("\n", ""), ours), "compact")
+        self.assertEqual(matches(ours[:120] + "…", ours), "prefix")
+        self.assertIsNone(matches(ours[:40], ours))                    # too short to be evidence
+        self.assertIsNone(matches("【#4 Muse（成员）· 10:03】\n别的", ours))
+
+    def test_D02_send_confirmed_despite_rendering_difference(self):
+        text = "line one\n\nline two"
+        b = self.b({"ok": True, "user_turns": 3}, {"user_turns": 4, "last_user": "line one line two"})
+        b.write({"nonce": "s1", "type": "send", "site": "a1", "text": text, "session_id": "P"})
+        env = b.wait("s1", 1)["envelope"]
+        self.assertEqual(env["delivery"], "message_sent")
+        self.assertEqual(b.delivery_log[-1]["evidence"], "exact")
+
+    def test_D03_verify_sent(self):
+        b = self.b({"user_turns": 4, "last_user": "our text", "reply": "AI is answering", "composer_empty": True})
+        res, ev = b.verify_delivery("a1", "our text", before=3)
+        self.assertEqual((res, ev["match"], ev["reply_after"]), ("sent", "exact", True))
+
+    def test_D04_verify_not_sent_only_when_box_holds_our_text(self):
+        from relay_app.browser import fnv, norm2
+        b = self.b({"user_turns": 3, "last_user": "older", "composer_empty": False, "composer_hash": fnv(norm2("our  text"))})
+        self.assertEqual(b.verify_delivery("a1", "our text", before=3)[0], "not_sent")
+        b = self.b({"user_turns": 3, "last_user": "older", "composer_empty": True, "composer_hash": fnv("")})
+        self.assertEqual(b.verify_delivery("a1", "our text", before=3), (None, "no_new_user_turn_composer_empty"))
+
+    def test_D05_other_new_message_is_not_ours(self):
+        b = self.b({"user_turns": 4, "last_user": "the user typed something else", "composer_empty": True})
+        self.assertEqual(b.verify_delivery("a1", "our text", before=3), (None, "newest_user_message_differs"))

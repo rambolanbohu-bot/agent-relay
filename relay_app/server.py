@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from . import platforms as P
-from . import storage
+from . import instance, storage
 from .browser import Browser, Refused, _json_of, find_entry
 from .engine import UserError, file_log
 from .meeting import DEFAULT_BUDGET, MODES, Meetings
@@ -63,6 +63,7 @@ class App:
         self._apply_browser_settings()
         self.token = secrets.token_urlsafe(24)
         self.connecting = False
+        self.build = instance.build_info(data_dir)
         self._platform_lock = threading.Lock()
 
     # -- settings ------------------------------------------------------------------
@@ -119,9 +120,12 @@ class App:
         path = self.chrome_path()
         if not path:
             return False
-        flags = 0x00000008 if sys.platform == "win32" else 0       # DETACHED_PROCESS
-        subprocess.Popen([path, "--no-startup-window"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         stdin=subprocess.DEVNULL, close_fds=True, creationflags=flags)
+        if sys.platform == "win32":      # via "start": Chrome is not left as a child of Agent Relay
+            subprocess.Popen('start "" "%s" --no-startup-window' % path, shell=True, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, close_fds=True)
+        else:
+            subprocess.Popen([path, "--no-startup-window"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             stdin=subprocess.DEVNULL, close_fds=True, start_new_session=True)
         return True
 
     def auto_connect(self):
@@ -200,7 +204,7 @@ class App:
         b = self.browser
         ms = [{k: m.get(k) for k in ("id", "title", "status", "updated", "created", "archived", "host", "members")}
               for m in self.meetings.list()]
-        return {"browser": {"connected": b.connected(), "connecting": self.connecting, "mode": b.mode, "error": b.error,
+        return {"build": {k: self.build[k] for k in ("sha", "build")}, "browser": {"connected": b.connected(), "connecting": self.connecting, "mode": b.mode, "error": b.error,
                             "mcp_installed": bool(find_entry(self.data_dir)), "node": bool(shutil.which(self.node))},
                 "settings": {k: v for k, v in self.settings.items() if k != "profiles_seeded"},
                 "agents": list(self.registry.all().values()),
@@ -287,12 +291,15 @@ class App:
     def get(self, path, query):
         if path == "/api/state":
             return self.state()
+        if path == "/api/version":
+            return self.build
         if path == "/api/tabs":
             return self.discover()
         if path == "/api/diagnostics":            # technical; shown only under Settings → Diagnostics
             b = self.browser
             return {"focus_audit": b.focus_audit, "submit_mode": b.submit_mode, "focus_log": b.focus_log[-100:],
                     "last_submit": b.last_submit, "completion": b.last_completion,
+                    "delivery_log": b.delivery_log[-100:], "build": self.build,
                     "completion_log": b.completion_log[-100:], "errors": self.meetings.error_log[-20:],
                     "browser_events": b.events[-50:], "storage_error": self.meetings.storage_error,
                     "connected": b.connected()}
@@ -355,7 +362,8 @@ def make_handler(app, port):
             with open(full, "rb") as f:
                 data = f.read()
             if name == "index.html":
-                data = data.replace(b"__RELAY_TOKEN__", app.token.encode())
+                data = data.replace(b"__RELAY_TOKEN__", app.token.encode()).replace(
+                    b"__RELAY_BUILD__", app.build["build"].encode())
             return self._send(200, data, TYPES.get(os.path.splitext(full)[1], "application/octet-stream"))
 
         def do_POST(self):
@@ -380,24 +388,84 @@ def make_handler(app, port):
     return H
 
 
-def serve(data_dir, port=8770, open_browser=True, node="node"):
+class Server(ThreadingHTTPServer):
+    """On Windows, SO_REUSEADDR lets a SECOND process bind the same port (two consoles on one
+    port: an old page talking to a new process, or the reverse). Exclusive binding instead."""
+    allow_reuse_address = sys.platform != "win32"
+    daemon_threads = True
+
+    def server_bind(self):
+        if sys.platform == "win32":
+            import socket
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def _port_free_or_resolved(data_dir, port, ask):
+    """True when the port can be used; "running" when this same build and data folder already
+    serve it. An Agent Relay of another build or data folder on the port is stopped only after
+    the user agrees, and only if its command line is relay_app; anything else on the port is
+    never touched."""
+    kind, info = instance.probe(port)
+    if kind == "none":
+        return True
+    url = "http://127.0.0.1:%d/" % port
+    if kind == "other":
+        print("Port %d is used by another application (not Agent Relay). It is left running.\n"
+              "Start Agent Relay on another port: python -m relay_app --port 8771" % port)
+        return False
+    me = instance.build_info(data_dir)
+    if kind == "relay" and info.get("build") == me["build"] and info.get("data_dir") == me["data_dir"]:
+        print("Agent Relay (this version) is already running: " + url)
+        return "running"
+    pid = instance.listener_pid(port) or info.get("pid")
+    cmd = instance.command_line(pid)
+    print("Another Agent Relay is running on port %d: version %s, data folder %s, process %s."
+          % (port, info.get("sha"), info.get("data_dir") or "unknown", pid or "unknown"))
+    if not (pid and instance.is_relay(cmd)):
+        print("It could not be identified safely as an Agent Relay process; nothing is stopped.\n"
+              "Close its console window, then start again.")
+        return False
+    if not ask("Stop it and start this version (%s)? Meetings and Chrome pages are kept. [y/N] " % me["sha"]):
+        return False
+    instance.stop(pid)
+    if not instance.wait_free(port):
+        print("The old Agent Relay did not stop; nothing else was changed.")
+        return False
+    return True
+
+
+def serve(data_dir, port=8770, open_browser=True, node="node", ask=None):
+    """Returns 0 when the console ran (or this version is already running), 1 otherwise."""
+    url = "http://127.0.0.1:%d/" % port
+    ask = ask or (lambda q: sys.stdin.isatty() and input(q).strip().lower() in ("y", "yes", "j", "是"))
+    ok = _port_free_or_resolved(os.path.abspath(data_dir), port, ask)
+    if ok == "running":
+        if open_browser:
+            webbrowser.open(url)
+        return 0
+    if not ok:
+        return 1
     # one console per data folder: a second instance would run a second router on the same
     # meetings (double sends) and pause the first one's meetings at start-up
     os.makedirs(data_dir, exist_ok=True)
     from locking import FileLock                      # Candidate 8 OS-held lock (msvcrt / flock)
-    instance = FileLock(os.path.join(data_dir, "console.lock"), timeout=1)
+    lock = FileLock(os.path.join(data_dir, "console.lock"), timeout=1)
     try:
-        instance.__enter__()
+        lock.__enter__()
     except TimeoutError:
-        url = "http://127.0.0.1:%d/" % port
-        print("Agent Relay is already running for this data folder: " + url)
-        if open_browser:
-            webbrowser.open(url)
-        return None
+        print("Agent Relay is already running for this data folder (on another port?). Close it first.")
+        return 1
+    try:
+        srv = Server(("127.0.0.1", port), None)
+    except OSError as error:
+        lock.release()
+        print("Port %d cannot be used: %s" % (port, error))
+        return 1
     app = App(data_dir, node)
-    srv = ThreadingHTTPServer(("127.0.0.1", port), make_handler(app, port))
-    url = "http://127.0.0.1:%d/" % port
-    print("Agent Relay console: " + url)
+    srv.RequestHandlerClass = make_handler(app, port)
+    storage.write_json(os.path.join(data_dir, "console.json"), dict(app.build, port=port))
+    print("Agent Relay console %s (%s): %s" % (app.build["sha"], app.build["build"], url))
     threading.Thread(target=app.auto_connect, daemon=True).start()   # daily use: reconnect by itself
     if open_browser:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
@@ -406,6 +474,7 @@ def serve(data_dir, port=8770, open_browser=True, node="node"):
     except KeyboardInterrupt:
         pass
     finally:
+        app.meetings._stop_thread()
         app.browser.disconnect()
-        instance.release()
-    return app
+        lock.release()
+    return 0

@@ -48,6 +48,43 @@ def norm(text):
     return re.sub(r"\s+", " ", text or "").strip()
 
 
+_INVISIBLE = re.compile("[\u200b-\u200d\u2060\ufeff]")
+MIN_PREFIX = 80
+
+
+def norm2(text):
+    """norm() that also ignores invisible characters and non-breaking spaces (page rendering)."""
+    return norm(_INVISIBLE.sub("", (text or "").replace("\u00a0", " ")))
+
+
+def matches(page_text, ours):
+    """How the chat's user message matches the text Agent Relay sent: "exact" (same after
+    whitespace normalisation), "compact" (same ignoring all whitespace: line breaks or list
+    formatting rendered differently), "prefix" (the page shows a shortened bubble: at least
+    MIN_PREFIX characters, all of them the start of our text), or None."""
+    a, b = norm2(page_text), norm2(ours)
+    if not a or not b:
+        return None
+    if a == b:
+        return "exact"
+    if re.sub(r"\s+", "", a) == re.sub(r"\s+", "", b):
+        return "compact"
+    cut = re.sub(r"[\s.…]+$", "", a)
+    if len(cut) >= MIN_PREFIX and len(cut) < len(b) and b.startswith(cut):
+        return "prefix"
+    return None
+
+
+def fnv(text):
+    """The page scripts' FNV-1a hash over UTF-16 code units (content-free comparisons)."""
+    h = 0x811c9dc5
+    data = text.encode("utf-16-le")
+    for i in range(0, len(data), 2):
+        h ^= data[i] | (data[i + 1] << 8)
+        h = (h * 16777619) & 0xffffffff
+    return "%x" % h
+
+
 def _text(result):
     return "\n".join(c.get("text", "") for c in result.get("content") or []
                      if isinstance(c, dict) and c.get("type") == "text")
@@ -88,6 +125,7 @@ class Browser:
         # "click" (the page's own send button clicked from page JavaScript: no CDP input at all)
         self.submit_mode = os.environ.get("RELAY_SUBMIT_MODE") or "enter"
         self.last_submit, self.last_completion, self.completion_log = {}, {}, []
+        self.delivery_log = []
 
     # -- connection ------------------------------------------------------------------
     def connect(self, node, entry, connect):
@@ -306,7 +344,7 @@ class Browser:
             if self._transition_ok(agent_id, a, cfg, url, same_first_tab):
                 if expect is not None:
                     st = _json_of(self._call("evaluate_script", {"pageId": pin, "function": P.state(cfg)}, agent_id))
-                    if (st.get("last_user") and norm(st["last_user"]) == norm(expect)
+                    if (st.get("last_user") and matches(st["last_user"], expect)
                             and (not same_first_tab or st.get("user_turns") == 1)):
                         old = a["url"]
                         if a["platform"] == "chatgpt" and P.classify(cfg, old) == "new":
@@ -391,7 +429,8 @@ class Browser:
                 except Refused:
                     return {"ok": True, "delivery": "uncertain", "error": "submit_unconfirmed"}
             method = "click" if clicked else ("enter_fallback" if self.submit_mode == "click" else "enter")
-            self.last_submit[agent_id] = {"nonce": cmd["nonce"], "method": method, "page": pid, "t": time.time()}
+            self.last_submit[agent_id] = {"nonce": cmd["nonce"], "method": method, "page": pid, "t": time.time(),
+                                          "before": before}
             if not clicked:
                 try:
                     self._call("press_key", {"pageId": pid, "key": "Enter"}, agent_id)
@@ -404,9 +443,12 @@ class Browser:
             except Refused:
                 time.sleep(0.5)
                 continue
-            if now["user_turns"] > before and norm(now["last_user"]) == norm(text):
+            how = matches(now["last_user"], text) if now["user_turns"] > before else None
+            if how:
+                self._delivery(agent_id, cmd["nonce"], "confirmed", how)
                 return {"ok": True, "delivery": "message_sent", "message_id": "mcp-" + cmd["nonce"]}
             time.sleep(0.5)
+        self._delivery(agent_id, cmd["nonce"], "unconfirmed_after_%ds" % self.send_confirm_s, self._why_unconfirmed(agent_id, text, before))
         return {"ok": True, "delivery": "uncertain", "error": "send_unconfirmed"}   # never resent automatically
 
     def _completion(self, agent_id, reason, a, b=None):
@@ -445,7 +487,7 @@ class Browser:
         last = self._last_sent(agent_id, cmd.get("session_id"))
         expect = last and last.get("content")
         _, a = self.script(agent_id, P.state, expect=expect)
-        ours = bool(last) and norm(a.get("last_user")) == norm(expect)
+        ours = bool(last) and bool(matches(a.get("last_user"), expect))
         if a.get("choice_required") and ours:
             self._completion(agent_id, "choice_required", a)
             return {"ok": False, "found": False, "error": "answer_choice_required"}
@@ -466,12 +508,53 @@ class Browser:
             return {"found": False}
         # bound to our send only if the page's last user turn is exactly the text we sent
         reply_to = None
-        if last and norm(b["last_user"]) == norm(expect):
+        if last and matches(b["last_user"], expect):
             reply_to = last.get("send_nonce")
         why = self._still_generating(a, b)
         self._completion(agent_id, why or ("complete" if reply_to else "complete_unlinked"), a, b)
         return {"found": True, "content": b["reply"], "streaming": why is not None, "reply_to_nonce": reply_to,
                 "strategy": "mcp_evaluate_script"}
+
+    # -- delivery verification (no activation, no input; page reads only) --------------
+    def _delivery(self, agent_id, nonce, phase, evidence):
+        self.delivery_log.append({"t": time.time(), "agent": agent_id, "nonce": nonce, "phase": phase,
+                                  "evidence": evidence})
+        self.delivery_log = self.delivery_log[-300:]
+
+    def _why_unconfirmed(self, agent_id, text, before):
+        try:
+            _, st = self.script(agent_id, P.state, expect=text)
+        except Refused as error:
+            return str(error)[:60]
+        if st.get("user_turns", 0) <= before:
+            return "composer_holds_text" if st.get("composer_hash") == fnv(norm2(text)) else "no_new_user_turn"
+        return "new_turn_text_differs"
+
+    def verify_delivery(self, agent_id, text, before=None):
+        """Background check of an unconfirmed send. ("sent", evidence) when the chat's newest user
+        message is our text (after the turn count we saw before submitting, when known);
+        ("not_sent", evidence) when no new user message appeared and the message box still holds
+        exactly our text; (None, reason) otherwise. An emptied message box alone is never proof."""
+        try:
+            _, st = self.script(agent_id, P.state, expect=text)
+        except Refused as error:
+            return None, str(error)[:60]
+        turns = st.get("user_turns", 0)
+        how = matches(st.get("last_user"), text)
+        if how and (before is None or turns > before):
+            return "sent", {"match": how, "turns": turns, "before": before,
+                            "reply_after": bool(st.get("reply"))}
+        holds = st.get("composer_hash") == fnv(norm2(text))
+        if holds and (before is None or turns <= before) and not how:
+            return "not_sent", {"composer_holds_text": True, "turns": turns, "before": before}
+        if before is not None and turns <= before:
+            return None, "no_new_user_turn" + ("" if not st.get("composer_empty") else "_composer_empty")
+        return None, "newest_user_message_differs"
+
+    def clear_composer(self, agent_id, text):
+        """Empty the message box ONLY if it holds exactly our unsent text (proven not sent)."""
+        _, st = self.script(agent_id, P.clear_if, fnv(norm2(text)))
+        return bool(st.get("cleared"))
 
     def identify(self, agent_id, pid, first, last):
         """Is tab `pid` this meeting's chat for this agent? Same platform and site, a usable
@@ -489,9 +572,9 @@ class Browser:
         st = _json_of(self._call("evaluate_script", {"pageId": pid, "function": P.state(cfg)}, agent_id))
         if not st.get("user_turns"):
             return False, "empty_chat"
-        if norm(st.get("first_user")) != norm(first):
+        if not matches(st.get("first_user"), first):
             return False, "first_message_differs"
-        if norm(st.get("last_user")) != norm(last):
+        if not matches(st.get("last_user"), last):
             return False, "last_message_differs"
         return True, "verified"
 

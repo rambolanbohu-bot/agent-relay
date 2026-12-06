@@ -93,10 +93,12 @@
     <span id="conn" class="grow"></span>
     <button class="s outline" id="btn-settings" data-t="settings"></button>
     <button class="s outline secondary" id="lang"></button>
+    <small class="muted" id="ver" style="flex-basis:100%;font-size:.7rem"></small>
   </footer>
 </aside>
 
 <main id="main">
+  <div id="stale" class="note warn hidden" style="margin:.5rem 1rem"><span data-t="stale"></span> <button class="s" id="btn-reload" data-t="reload"></button></div>
   <section id="home" class="grow" style="overflow:auto">
     <div class="card" id="setup">
       <h2 data-t="setup_title"></h2>
@@ -199,7 +201,7 @@
   <div class="grid"><label><span data-t="ui_lang"></span><select id="s-lang"><option value="zh">中文</option><option value="en">English</option></select></label></div>
 </article></dialog>
 
-<script>window.RELAY_TOKEN = "__RELAY_TOKEN__";</script>
+<script>window.RELAY_TOKEN = "__RELAY_TOKEN__"; window.RELAY_BUILD = "__RELAY_BUILD__";</script>
 <script src="/vendor/marked.min.js"></script>
 <script src="/vendor/purify.min.js"></script>
 <script src="/i18n.js"></script>

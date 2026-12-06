@@ -57,11 +57,14 @@ function answer(p, att) {
   const iv = setInterval(() => { i += 4; out.textContent = w.slice(0, i).join(''); if (i >= w.length) { clearInterval(iv); stop.remove(); } }, 1200 / (w.length / 4));
 }
 box.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault();
-  const v = box.value.trim(); if (!v) return; box.value = ''; turn('user', v); const att = files; files = [];
+  const v = box.value.trim(); if (!v) return; box.value = ''; const att = files; files = [];
   document.getElementById('chips').textContent = '';
-  // like ChatGPT: a new chat at "/" gets its conversation URL after the first message
-  if (location.pathname === '/') setTimeout(() => history.pushState({}, '', CHAT + Math.random().toString(36).slice(2, 8)), 150);
-  setTimeout(() => answer(v, att), 300); } });
+  // a slow page: the message box empties at once, the user message appears only 6 s later
+  const slow = v.includes('慢速渲染') ? 6000 : 0;
+  setTimeout(() => { turn('user', v);
+    // like ChatGPT: a new chat at "/" gets its conversation URL after the first message
+    if (location.pathname === '/') setTimeout(() => history.pushState({}, '', CHAT + Math.random().toString(36).slice(2, 8)), 150);
+    setTimeout(() => answer(v, att), 300); }, slow); } });
 </script></body></html>"""
 
 
@@ -230,6 +233,21 @@ def main():
         rep["forwards"] = {"ChatGPT->Muse": sum(1 for x in replies if x["from"] == a and x["to"].get(b) == "delivered"),
                            "Muse->ChatGPT": sum(1 for x in replies if x["from"] == b and x["to"].get(a) == "delivered")}
         # human broadcast while the AIs keep talking, then @Muse only
+        # a delivery the page shows only after the 3 s confirmation window: verified automatically
+        c.app.browser.send_confirm_s = 3
+        c.app.meetings.verify_every_s = 1
+        n0 = c.post("/api/meetings/%s/say" % mid, {"text": "（慢速渲染测试）请简短回应"})["no"]
+        v = c.until(mid, lambda v: all(s == "delivered" for x in v["chat"] if x["no"] == n0 for s in x["to"].values()),
+                    what="slow delivery verified")
+        recs = [json.loads(x) for x in open(os.path.join(data, "orchestrator", "state", "discussion.jsonl"), encoding="utf-8")]
+        rec = [r for r in recs if r.get("kind") == "send_reconciled"]
+        rep["slow_delivery"] = {"to": next(x["to"] for x in v["chat"] if x["no"] == n0),
+                                "reconciled": [(r["status"], r["reason"]) for r in rec],
+                                "user_asked": any(e["text"] == "uncertain" for e in v["notices"]),
+                                "delivery_log": [(e["phase"], e["evidence"] if isinstance(e["evidence"], str) else
+                                                  e["evidence"].get("match")) for e in
+                                                 c.get("/api/diagnostics")["delivery_log"] if e["phase"] != "confirmed"]}
+        c.app.browser.send_confirm_s = 20
         n1 = c.post("/api/meetings/%s/say" % mid, {"text": "所有人：请把预算控制在 5000 元以内"})["no"]
         n2 = c.post("/api/meetings/%s/say" % mid, {"text": "@Muse 请评估最大的风险"})["no"]
         v = c.until(mid, lambda v: all(s == "delivered" for x in v["chat"] if x["no"] in (n1, n2) for s in x["to"].values()),
@@ -334,7 +352,7 @@ def main():
     ok = min(rep["forwards"].values()) >= 3 and rep["artifacts"] and rep["artifacts"][0][0] == "final" \
         and not rep["privacy_markers_in_ledger"] and rep["duplicate_deliveries"] == 0 \
         and all(x["equal"] and x["page_user_turns"] == x["ledger_sends"] for x in rep["chat_matches_pages"].values()) \
-        and rep["pause"]["new_submits_while_paused"] == 0
+        and rep["pause"]["new_submits_while_paused"] == 0 and not rep["slow_delivery"]["user_asked"]
     return 0 if ok else 1
 
 

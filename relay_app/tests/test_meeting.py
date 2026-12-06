@@ -33,6 +33,10 @@ R02 one verified tab among a blank page and another private chat: bound, the sav
     the AI keeps "replying" (its delivered message is not sent again)
 R03 two verified tabs: the user chooses; the choice is verified again
 R04 the saved conversation URL opens a blank / different chat: session unavailable, never "ok"
+V01 an unconfirmed delivery that the chat shows is confirmed automatically (no user, no resend)
+V02 proven not sent (message box still holds the text): box emptied, sent again as a new delivery
+V03 undecided for the whole window: only then the user is asked
+V04 restart during a send: verified automatically from the chat
 """
 import json
 import os
@@ -733,6 +737,82 @@ class TestsSession(Base):
         self.assertEqual((st["state"], st["issue"]), ("error", "session_unavailable"))
         self.assertIn(("a-gpt", "https://chatgpt.com/c/gone"), fb.opened)
         self.assertEqual(M.get(mid)["sessions"]["a-gpt"]["state"], "unavailable")
+
+
+class VerifyFake(FakeBrowser):
+    def __init__(self, registry, verdicts, **kw):
+        super().__init__(registry, **kw)
+        self.verdicts, self.cleared, self.checks = verdicts, [], []
+
+    def verify_delivery(self, aid, text, before=None):
+        self.checks.append((aid, before))
+        v = self.verdicts.get(aid)
+        return v(text) if callable(v) else (v, {"match": "exact"} if v == "sent" else {"composer_holds_text": True})
+
+    def clear_composer(self, aid, text):
+        self.cleared.append(aid)
+        return True
+
+
+class TestsVerify(Base):
+    def test_v01_auto_confirmed(self):
+        fb = VerifyFake(self.reg, {"a-gpt": "sent"})
+        fb.uncertain_once.add("a-gpt")
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        M.start(mid)
+        self.until(lambda: any(a == "a-muse" for a, _ in fb.sends))      # reply read and forwarded
+        self.assertEqual(len([1 for a, _ in fb.sends if a == "a-gpt"]), 1)
+        recs = self.records()
+        rec = [r for r in recs if r.get("kind") == "send_reconciled"]
+        self.assertEqual((rec[0]["status"], rec[0]["reason"]), ("sent", "verified automatically in the chat"))
+        self.assertFalse(any(e["text"] == "uncertain" and e.get("show") for e in M.get(mid)["events"]))
+
+    def test_v02_proven_not_sent(self):
+        fb = VerifyFake(self.reg, {"a-gpt": "not_sent"})
+        fb.uncertain_once.add("a-gpt")
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        M.start(mid)
+        self.until(lambda: len([1 for a, _ in fb.sends if a == "a-gpt"]) == 2)
+        self.assertEqual(fb.cleared, ["a-gpt"])
+        rec = [r for r in self.records() if r.get("kind") == "send_reconciled"]
+        self.assertEqual(rec[0]["status"], "failed")
+        self.until(lambda: any(a == "a-muse" for a, _ in fb.sends))
+
+    def test_v03_user_asked_only_after_window(self):
+        fb = VerifyFake(self.reg, {"a-gpt": None})
+        fb.uncertain_once.add("a-gpt")
+        M = self.make(fb)
+        M.auto_verify_s, M.verify_every_s = 1.0, 0.1
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        M.start(mid)
+        self.until(lambda: M.view(mid)["agents"]["a-gpt"]["state"] == "verifying")
+        self.until(lambda: M.view(mid)["agents"]["a-gpt"]["state"] == "uncertain")
+        self.assertGreater(len(fb.checks), 3)
+        self.assertEqual(len([1 for a, _ in fb.sends if a == "a-gpt"]), 1)              # never re-sent
+        self.assertTrue(any(e["text"] == "uncertain" and e.get("show") for e in M.get(mid)["events"]))
+
+    def test_v04_restart_during_send(self):
+        fb = FakeBrowser(self.reg, stream={"a-gpt": 10 ** 6, "a-muse": 10 ** 6})
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        M.start(mid)
+        self.until(lambda: M.get(mid)["agents"]["a-gpt"]["state"] == "generating")
+        M._stop_thread()
+        nonce = "deadbeef00000002"
+        M.say(mid, "x")
+        m = M.get(mid)
+        m["agents"]["a-muse"].update(state="sending", inflight={"nonce": nonce, "text": "T", "items": [m["next_no"] - 1]})
+        M._save(m)
+        file_log.send_intent(M.log_path, mid, "m-" + nonce, nonce, MT.E._sha("T"), 1, extra={"site": "a-muse"})
+        fb2 = VerifyFake(self.reg, {"a-muse": "sent"}, stream={"a-gpt": 10 ** 6, "a-muse": 10 ** 6})
+        M2 = self.make(fb2)
+        self.assertEqual(M2.view(mid)["agents"]["a-muse"]["state"], "verifying")
+        M2.start(mid)
+        self.until(lambda: M2.get(mid)["agents"]["a-muse"]["state"] == "generating")
+        self.assertEqual(fb2.checks[0], ("a-muse", None))
+        self.assertFalse(any(a == "a-muse" for a, _ in fb2.sends))
 
 
 if __name__ == "__main__":

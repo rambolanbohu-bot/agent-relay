@@ -16,6 +16,7 @@ call npm ci --no-audit --no-fund
 popd
 :run
 %PY% %PYARGS% -m relay_app
+if errorlevel 1 pause
 exit /b %ERRORLEVEL%
 :nonode
 echo Node.js 20.19 or newer is required: https://nodejs.org

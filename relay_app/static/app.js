@@ -54,6 +54,9 @@ async function refresh() {
 }
 function renderSide() {
   const b = S.browser;
+  $("#ver").textContent = t("version_line", {sha: (S.build?.sha || "?").slice(0, 7), build: S.build?.build || "?"});
+  // this page came from another build than the process now answering: reload it
+  $("#stale").classList.toggle("hidden", !S.build || S.build.build === window.RELAY_BUILD);
   $("#conn").innerHTML = b.connected ? `<span class="pill ok">● ${t("connected")}</span>` : b.connecting ? `<span class="pill busy">${t("connecting")}</span>`
     : `<span class="pill bad">○ ${t("not_connected")}</span>`;
   $("#setup").classList.toggle("hidden", b.connected);
@@ -71,6 +74,7 @@ function renderSide() {
 }
 const stCls = (s) => ({running: "busy", budget: "warn", blocked: "bad", ended: "gray", paused: "warn"}[s] || "");
 $("#show-arch").onchange = renderSide;
+$("#btn-reload").onclick = () => location.reload();
 
 let SEARCH = "", searchT = null;
 $("#q").oninput = () => { clearTimeout(searchT); searchT = setTimeout(doSearch, 300); };
@@ -159,7 +163,7 @@ async function act(action, body) {
   catch (e) { alert(e.message); poll(); return false; }
 }
 const roleOf = (id) => id === V.m.host ? `<span class="crown">♛ ${t("host_badge")}</span>` : `<span class="muted">${t("member")}</span>`;
-const agCls = (s) => ({generating: "busy", sending: "busy", queued: "warn", error: "bad", uncertain: "bad", offline: "gray", idle: "ok"}[s] || "");
+const agCls = (s) => ({generating: "busy", sending: "busy", verifying: "busy", queued: "warn", error: "bad", uncertain: "bad", offline: "gray", idle: "ok"}[s] || "");
 
 function drawMeeting() {
   const m = V.m, st = m.status, live = ["running", "budget"].includes(st);

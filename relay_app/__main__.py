@@ -1,6 +1,7 @@
 """python -m relay_app [--port 8770] [--data-dir relay_data] [--no-browser]"""
 import argparse
 import os
+import sys
 
 from .server import serve
 
@@ -13,4 +14,4 @@ if __name__ == "__main__":
     ap.add_argument("--no-browser", action="store_true")
     ap.add_argument("--node", default="node")
     a = ap.parse_args()
-    serve(os.path.abspath(a.data_dir), a.port, not a.no_browser, a.node)
+    sys.exit(serve(os.path.abspath(a.data_dir), a.port, not a.no_browser, a.node))

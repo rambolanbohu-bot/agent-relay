@@ -182,6 +182,7 @@ _COMMON = r"""
     }
     return {stop_found: all.length, stop_visible: visible, stop_enabled: enabled, stop_active: active, stop_selector: selector};
   };
+  const nrm = (s) => s.replace(/[\u200b-\u200d\u2060\ufeff]/g, '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
   const fnv = (s) => { let h = 0x811c9dc5; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
     return (h >>> 0).toString(16); };
   const recognizable = () => !REQUIRE_TURNS || turns(USER).some(e => text(e)) && turns(ASSISTANT).some(e => text(e));
@@ -307,6 +308,23 @@ def hide_file_input(cfg, arg):
   return {ok: true};""", arg)
 
 
+def clear_if(cfg, arg):
+    """Empty the message box only if its normalised text hashes to arg (our proven-unsent text)."""
+    return _fn(cfg, """
+  const c = q(COMPOSER);
+  if (!c) return {cleared: false};
+  const val = () => (c.value !== undefined ? c.value : text(c)) || '';
+  if (fnv(nrm(val())) !== arg) return {cleared: false};
+  c.focus();
+  let done = false;
+  try { document.execCommand('selectAll', false, null); done = document.execCommand('delete', false, null); } catch (e) { done = false; }
+  if (!done && c.value !== undefined) {
+    const set = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(c), 'value').set;
+    set.call(c, ''); c.dispatchEvent(new Event('input', {bubbles: true}));
+  }
+  return {cleared: !val().trim()};""", arg)
+
+
 def submit(cfg, arg=None):
     """Click the site's own send button from page JavaScript (submit_mode "click"). Returns
     clicked: false when no enabled button is found (the caller then uses Enter)."""
@@ -348,6 +366,7 @@ def state(cfg, arg=None):
           reply: replyText, choice_required: choiceRequired, streaming: stop.stop_active > 0 || busy,
           unavailable: unavailable(),
           composer_empty: !c || !((c.value !== undefined ? c.value : text(c)) || '').trim(), origin: location.origin,
+          composer_hash: c ? fnv(nrm((c.value !== undefined ? c.value : text(c)) || '')) : null,
           // content-free completion signals (diagnostics): counts, flags, length and a short hash only
           completion: Object.assign(stop, {busy, composer_ready: composerReady, replies: replies.length,
                                            reply_len: replyText ? replyText.length : 0,

@@ -141,6 +141,7 @@ def parse_command(text):
 
 class Meetings:
     session_wait_s = 20
+    auto_verify_s, verify_every_s = 300, 3
     def __init__(self, data_dir, registry, platforms, poll_s=1.0, reply_timeout_s=900):
         self.data_dir, self.registry, self.platforms = data_dir, registry, platforms
         self.poll_s, self.reply_timeout_s = poll_s, reply_timeout_s
@@ -545,6 +546,9 @@ class Meetings:
                 no = self._add_item(x, RELAY, "system", self._L(x)["open"], [x["host"]], label="open", priority=True)
                 self._record({"kind": "meeting_event", "project_id": mid, "event": "open", "no": no,
                               "content": self._L(x)["open"], "targets": [x["host"]]})
+            for st in x["agents"].values():                  # resume: unconfirmed deliveries are checked again
+                if st.get("state") == "uncertain" and st.get("inflight") and not st.get("verify_until"):
+                    st.update(verify_until=_now() + self.auto_verify_s, next_verify=0)
             budget_hit = self._budget_hit(x)
             self._set_status(x, "budget" if budget_hit else "running", "resumed" if x["status"] == "paused" else None)
         self._mutate(mid, go)
@@ -808,6 +812,9 @@ class Meetings:
 
     def resolve_uncertain(self, mid, aid, arrived):
         """The human looked at the chat: the unconfirmed delivery did / did not arrive."""
+        self._resolve(mid, aid, arrived, "confirmed by the user in the console")
+
+    def _resolve(self, mid, aid, arrived, reason, evidence=None):
         with self._project_lock(mid):
             m = self.get(mid)
             st = self._agent(m, aid)
@@ -820,7 +827,7 @@ class Meetings:
                 if not any(r.get("kind") == "send_uncertain" and r.get("message_id") == msg_id for r in recs):
                     file_log.mark_uncertain(self.log_path, msg_id, reason="outcome unknown")
                 file_log.send_reconciled(self.log_path, msg_id, "sent" if arrived else "failed",
-                                         reason="confirmed by the user in the console")
+                                         reason=reason, evidence=evidence)
             if arrived:
                 self._record_sent(mid, aid, inf)
             self._mutate(mid, lambda x: self._settle(x, aid, "delivered" if arrived else "requeue"))
@@ -852,7 +859,7 @@ class Meetings:
                       "items": inf["items"], "turn_number": self._turn(mid) + 1, "content": inf["text"],
                       "status": "sent", "submit_method": sub.get("method") if sub.get("nonce") == inf["nonce"] else None})
 
-    def _settle(self, x, aid, outcome, issue=None, detail=None, retry_in=None):
+    def _settle(self, x, aid, outcome, issue=None, detail=None, retry_in=None, before=None):
         """Apply a delivery outcome to the agent and the messages it carried."""
         st = self._agent(x, aid)
         inf = st.get("inflight") or {"items": [], "nonce": None}
@@ -878,8 +885,12 @@ class Meetings:
             for no, f in inf.get("files", []):
                 if x["items"][str(no)]["fstat"][aid].get(f) == "attached":
                     x["items"][str(no)]["fstat"][aid][f] = "uncertain"
-            st.update(state="uncertain", since=_now(), issue="uncertain", detail=detail)
-            self._event(x, "uncertain", show=True, agent=aid)
+            # first verified automatically in the background (page reads only); the user is asked
+            # only if that cannot decide within AUTO_VERIFY_S
+            st.update(state="uncertain", since=_now(), issue="uncertain", detail=detail,
+                      verify_until=_now() + self.auto_verify_s, next_verify=0, verify_before=before,
+                      verify_reason=None)
+            self._event(x, "verifying_delivery", agent=aid)
         else:                                               # definitely not sent: back to the front of its queue
             if str(detail or "").startswith("no_tab_for_site") or issue:
                 for no, f in inf.get("files", []):           # the composer (and its upload) may be gone
@@ -926,7 +937,9 @@ class Meetings:
                     m = self.get(mid)
                     live = m["status"] in ("running", "budget")
                     busy = [a for a, s in m["agents"].items() if s["state"] in ("generating",)]
-                    if not live and not busy:
+                    verifying = [a for a, s in m["agents"].items() if s["state"] == "uncertain"
+                                 and s.get("verify_until") and s.get("inflight")]   # incl. one last check
+                    if not live and not busy and not verifying:
                         if self._thread is threading.current_thread():
                             self._thread = None
                         return
@@ -934,6 +947,9 @@ class Meetings:
                     if live:
                         self._mutate(mid, lambda x: self._set_status(x, "paused", "paused: browser disconnected"))
                     return
+                for aid in verifying:
+                    if gen == self._gen and _now() >= (m["agents"][aid].get("next_verify") or 0):
+                        self._auto_verify(mid, aid)
                 for aid in busy:
                     if gen != self._gen:
                         return
@@ -975,6 +991,50 @@ class Meetings:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         except OSError:
             pass
+
+    def _auto_verify(self, mid, aid):
+        """Settle an unconfirmed delivery from the chat itself, without the user:
+        - the chat's newest user message is our text (after the turn count seen before submit,
+          when known) -> delivered (ledger: send_reconciled 'sent' with the evidence), the
+          AI is then 'replying' and its reply is read as usual;
+        - no new user message and the message box still holds exactly our text -> proven not
+          sent: the box is emptied, the delivery goes back to the queue (a normal new send);
+        - otherwise checked again every few seconds; after AUTO_VERIFY_S the user is asked.
+        Nothing is re-sent while the outcome is unknown; no tab is activated."""
+        m = self.get(mid)
+        st = m["agents"][aid]
+        inf = st["inflight"]
+        verify = getattr(self.browser, "verify_delivery", None)
+        if verify is None:
+            res, ev = None, "no_verifier"
+        else:
+            res, ev = verify(aid, inf["text"], st.get("verify_before"))
+        log = getattr(self.browser, "_delivery", None)
+        if log:
+            log(aid, inf["nonce"], "auto_verify:" + (res or "undecided"), ev)
+        if res == "sent":
+            self._resolve(mid, aid, True, "verified automatically in the chat", evidence=ev)
+            self._mutate(mid, lambda x: self._event(x, "delivery_verified", agent=aid))
+            return
+        if res == "not_sent":
+            try:
+                cleared = self.browser.clear_composer(aid, inf["text"])
+            except Exception:
+                cleared = False
+            if cleared:
+                self._resolve(mid, aid, False, "verified automatically: not sent (message box held the text)",
+                              evidence=ev)
+                self._mutate(mid, lambda x: self._event(x, "delivery_not_sent_requeued", agent=aid))
+                return
+            ev = "composer_not_cleared"
+
+        def later(x):
+            a = self._agent(x, aid)
+            a.update(next_verify=_now() + self.verify_every_s, verify_reason=str(ev)[:80])
+            if _now() > (a.get("verify_until") or 0):
+                a["verify_until"] = None                     # now the user decides
+                self._event(x, "uncertain", show=True, agent=aid)
+        self._mutate(mid, later)
 
     def _deliver_all(self, mid, gen):
         m = self.get(mid)
@@ -1054,7 +1114,9 @@ class Meetings:
             self._mutate(mid, lambda x: self._settle(x, aid, "requeue"))
             raise _Blocked()
         elif res.get("uncertain") or res.get("delivery") == "uncertain":
-            self._mutate(mid, lambda x: self._settle(x, aid, "uncertain", detail=err))
+            sub = (getattr(self.browser, "last_submit", None) or {}).get(aid) or {}
+            before = sub.get("before") if sub.get("nonce") == inf["nonce"] else None
+            self._mutate(mid, lambda x: self._settle(x, aid, "uncertain", detail=err, before=before))
         elif err == "send_button_disabled_streaming":         # the chat is still answering: wait, then send
             self._mutate(mid, lambda x: self._settle(x, aid, "requeue", retry_in=3))
         elif err.startswith("agent_unavailable"):
@@ -1359,11 +1421,14 @@ class Meetings:
         s = st.get("state", "idle")
         if s == "idle" and m["queues"].get(aid):
             s = "queued"
+        if s == "uncertain" and st.get("verify_until"):            # cleared after the last check
+            s = "verifying"
         if not self.connected() and s in ("idle", "queued", "generating", "sending"):
             s = "offline" if s != "generating" else s
         return {"state": s, "issue": st.get("issue"), "detail": st.get("detail"), "queue": len(m["queues"].get(aid, [])),
                 "since": st.get("since"), "session": m["sessions"].get(aid, {}), "last_error": st.get("last_error"),
-                "attention": st.get("attention"), "completion": st.get("completion")}
+                "attention": st.get("attention"), "completion": st.get("completion"),
+                "verify_reason": st.get("verify_reason")}
 
     def view(self, mid):
         m = self.get(mid)
