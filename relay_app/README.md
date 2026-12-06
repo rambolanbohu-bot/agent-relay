@@ -4,10 +4,10 @@ A local group chat in which two AIs (phase 1: ChatGPT and Muse) talk to each oth
 time, led by a host AI, with you in the room. Agent Relay forwards each message as its
 original text with its real sender; there are no fixed rounds and no copy-paste.
 
-Status: development branch `dev/agent-relay-v2` (V2 candidate: V2-A + Business web adapters +
-V2-B + V2-C attachments). **Not released; Production
-Release: HOLD.** Tested only with real Chrome + the real chrome-devtools-mcp against
-synthetic local pages; real ChatGPT / Muse acceptance is still open.
+Status: **released as Agent Relay 2.0.0** (tag `v2.0.0`; application code from commit
+`e9c388b`). The user's real-use acceptance on Windows passed; the full T01–T18 checklist has
+not been signed off item by item (see `KNOWN-LIMITATIONS.md` in the release package).
+Automated tests use real Chrome + the real chrome-devtools-mcp against synthetic local pages.
 
 ## Start
 

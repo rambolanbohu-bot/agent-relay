@@ -1,7 +1,9 @@
 # Agent Relay — RC15 会议可靠性与附件专项整改
 
-候选分支：`dev/agent-relay-v2-rc15-reliability`（基线 `2ab0f19`）。Production Release = HOLD。
-当前运行版本未被替换；未经用户授权不要切换。
+> 历史记录：本报告写于发布前。此后已于 2026-12-06 发布 Agent Relay 2.0.0（代码 = `e9c388b`）；
+> 用户实际使用验收通过，第 5 节 T01–T18 尚未逐项签核。
+
+候选分支：`dev/agent-relay-v2-rc15-reliability`（基线 `2ab0f19`）。撰写时 Production Release = HOLD。
 
 ## 1. 根因（证据等级已标明）
 
