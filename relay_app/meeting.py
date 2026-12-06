@@ -1,0 +1,1086 @@
+"""Agent Relay V2: real-time two-AI meetings (group chat with a host AI and the human).
+
+Replaces only the fixed-round scheduler of engine.py. Reused unchanged: the Candidate 8
+Adapter (send transaction, reply binding, one consumption per final reply, project-wide
+recovery gate), file_log (append-only ledger, dedup, effective transcript, recovery
+validation) and locking; browser.py is the transport.
+
+How a meeting runs (one router thread for the one running meeting):
+- every message (human, AI reply, Relay notice) gets a meeting number (#no) and is
+  forwarded as its ORIGINAL text with its real sender to the members it is for;
+- each agent has its own queue and state: idle -> sending -> generating -> idle, or
+  error / uncertain. Messages for an agent that is sending or generating wait in its queue;
+  when it is idle, everything queued for it goes out in ONE delivery, one header per message;
+- a delivery is "delivered" only after the page shows it as the chat's last user message.
+  An unknown outcome freezes only that agent's queue until the human answers; nothing is
+  ever re-sent automatically. A definite "not sent" goes back to the queue;
+- no rounds and no full history: an AI receives only what is new for it (plus an intro the
+  first time it hears from this meeting);
+- the host's first-line commands (/summary, /artifact, /final) are the only commands; Relay
+  validates them, and they only save outcomes or end the meeting;
+- budgets (message length by prompt, number of AI messages, minutes, AI-to-AI chain) stop
+  normal exchange; the human's messages and the host's summaries still go through.
+"""
+import json
+import os
+import re
+import secrets
+import threading
+import time
+
+from . import engine as E
+from .engine import UserError, detect_lang, parse_mentions
+
+file_log, FileLock = E.file_log, E.FileLock
+# V2 keeps every original in full (final plans are often longer than the Candidate 8 default
+# of 8000 chars). The core source is unchanged; only this process raises the cap.
+file_log.MAX_CONTENT_CHARS = max(file_log.MAX_CONTENT_CHARS, 200000)
+
+USER, RELAY = "user", "relay"
+MODES = ("free", "brainstorm", "debate", "review", "custom")
+ARTIFACT_KINDS = ("final", "summary", "plan", "tasks", "checklist", "review")
+MAX_MEMBERS = 2
+DEFAULT_BUDGET = {"chars": 500, "max_ai": 20, "minutes": 15, "chain": 10}
+LONG_FACTOR = 1.5
+CONTEXT_ITEMS = 10                     # originals a replacement member receives
+CMD_RE = re.compile(r"^[\s>*_`#]*/(final|summary|artifact)\b[ \t:：]*([^\n]*)", re.I)
+
+T = {
+    "zh": {
+        "host": "主持人", "member": "成员", "user": "用户", "relay": "Agent Relay",
+        "intro": "【Agent Relay 会议】你正在参加一场实时会议，由 Agent Relay 转发每位参会者的原话。\n"
+                 "【会议目标】{goal}\n【参会者】{people}、用户（人类，最高权限）\n【你的身份】{me}\n"
+                 "【会议模式】{mode}\n【规则】转发的每条消息格式为【#编号 发送者（身份）· 时间】+ 原文。请直接回应其他参会者，"
+                 "不要复述他们的原文；每次发言控制在约 {chars} 字以内；只有主持人能结束会议。",
+        "host_cmds": "【主持人指令】需要时把指令写在回复的第一行（只有主持人的指令有效，Agent Relay 只据此保存成果或结束会议）：\n"
+                     "/summary —— 阶段总结（共识、分歧、下一步）\n/artifact plan|tasks|checklist|review 标题 —— 保存成果"
+                     "（方案 / 开发任务书 / 验收清单 / 审核报告）\n/final —— 最终可执行方案，会议随即结束",
+        "modes": {"free": "自由讨论：围绕目标自由交流，互相补充和纠错；主持人推进到可执行的方案。",
+                  "brainstorm": "头脑风暴：先尽量多地提出不同想法，暂不否定；主持人适时归纳、筛选。",
+                  "debate": "正反辩论：主持人指定正反方，双方用论据和证据质疑对方；主持人最后裁决。",
+                  "review": "独立审核：一方提出方案，另一方作为独立审核者找出错误、风险和遗漏并给出结论。",
+                  "custom": "自定义会议：{rules}"},
+        "head": "【#{no} {who} · {hm}】", "footer": "—— 你是 {me}。请直接回应，约 {chars} 字以内。",
+        "footer_free": "—— 你是 {me}。", "sys": "Agent Relay · 系统",
+        "open": "会议开始。请作为主持人开场：拆解目标、说明分工，然后给出你的第一个观点。",
+        "req_final": "用户请求结束：请主持人在回复第一行写 /final，然后给出最终可执行方案（不受字数限制），包括：目标、方案、"
+                     "分工与步骤、风险及应对、验收标准、尚未解决的分歧。",
+        "req_summary": "用户请求阶段总结：请主持人在回复第一行写 /summary，然后总结已达成的共识、分歧和下一步。",
+        "host_changed": "主持人改为 {who}。", "you_host": "你现在是本次会议的主持人。",
+        "goal_changed": "用户修改了会议目标：{goal}", "reopened": "用户重新开启了会议。",
+        "joined": "{who} 替换 {old} 加入会议。", "context": "会议记录：以下是最近 {n} 条原文（共 {total} 条）。",
+        "rebuilt": "注意：原来的聊天无法打开，这是在新聊天中重建的会议上下文。",
+        "long": "提示：#{no} {who} 的发言约 {n} 字，超过约定的 {chars} 字，请主持人提醒控制篇幅。",
+        "none": "（尚未设定）",
+    },
+    "en": {
+        "host": "host", "member": "member", "user": "User", "relay": "Agent Relay",
+        "intro": "[Agent Relay meeting] You are in a real-time meeting; Agent Relay forwards each participant's own words.\n"
+                 "[Goal] {goal}\n[Participants] {people}, User (human, final authority)\n[You are] {me}\n"
+                 "[Mode] {mode}\n[Rules] Every forwarded message is \"[#number sender (role) · time]\" + the original text. "
+                 "Answer the others directly, do not repeat their text; keep each message to about {chars} characters; "
+                 "only the host can end the meeting.",
+        "host_cmds": "[Host commands] When needed, put one on the FIRST line of your reply (only the host's commands count; "
+                     "Agent Relay only saves outcomes or ends the meeting with them):\n/summary - stage summary (agreed, "
+                     "disagreements, next steps)\n/artifact plan|tasks|checklist|review Title - save an outcome (plan / "
+                     "development task list / acceptance checklist / review report)\n/final - the final executable plan; "
+                     "the meeting ends",
+        "modes": {"free": "Free discussion: talk freely toward the goal, add to and correct each other; the host drives "
+                          "to an executable plan.",
+                  "brainstorm": "Brainstorm: first produce as many different ideas as possible without rejecting any; "
+                                "the host groups and selects them.",
+                  "debate": "Debate: the host assigns for and against; both sides challenge each other with arguments "
+                            "and evidence; the host decides.",
+                  "review": "Independent review: one side proposes, the other reviews independently for errors, risks "
+                            "and gaps and gives a verdict.",
+                  "custom": "Custom meeting: {rules}"},
+        "head": "[#{no} {who} · {hm}]", "footer": "-- You are {me}. Reply directly, about {chars} characters at most.",
+        "footer_free": "-- You are {me}.", "sys": "Agent Relay · system",
+        "open": "The meeting starts. As the host, open it: break down the goal, assign duties, then give your first view.",
+        "req_final": "The user asks to finish: host, put /final on the first line, then give the final executable plan "
+                     "(no length limit): goal, solution, duties and steps, risks and mitigations, acceptance criteria, "
+                     "open disagreements.",
+        "req_summary": "The user asks for a stage summary: host, put /summary on the first line, then summarise what is "
+                       "agreed, the disagreements and the next steps.",
+        "host_changed": "The host is now {who}.", "you_host": "You are now the host of this meeting.",
+        "goal_changed": "The user changed the goal: {goal}", "reopened": "The user reopened the meeting.",
+        "joined": "{who} joins, replacing {old}.", "context": "Meeting record: the last {n} original messages (of {total}).",
+        "rebuilt": "Note: the earlier chat could not be opened; this is the meeting context rebuilt in a new chat.",
+        "long": "Note: #{no} by {who} has about {n} characters, more than the agreed {chars}; host, please ask to keep "
+                "messages short.",
+        "none": "(not set)",
+    },
+}
+
+
+def _now():
+    return time.time()
+
+
+def parse_command(text):
+    """(command, argument line, body) when the FIRST non-empty line is a host command."""
+    for line in (text or "").splitlines():
+        if line.strip():
+            m = CMD_RE.match(line)
+            if not m:
+                return None
+            body = (text or "").split(line, 1)[1].strip()
+            return m.group(1).lower(), m.group(2).strip(), body or (text or "").strip()
+    return None
+
+
+class Meetings:
+    def __init__(self, data_dir, registry, platforms, poll_s=1.0, reply_timeout_s=900):
+        self.data_dir, self.registry, self.platforms = data_dir, registry, platforms
+        self.poll_s, self.reply_timeout_s = poll_s, reply_timeout_s
+        self.adapter = E.Adapter(data_dir, mode="native_host")
+        self.log_path = self.adapter.log_path
+        os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
+        self.mdir = os.path.join(data_dir, "meetings")
+        os.makedirs(self.mdir, exist_ok=True)
+        self.browser, self.active = None, None
+        self._lock = threading.RLock()
+        self._thread, self._gen = None, 0
+        self.set_browser(None)
+        for m in self.list():
+            self._after_restart(m["id"])
+
+    # -- transport -------------------------------------------------------------------
+    def set_browser(self, browser):
+        """browser: browser.Browser (or a test double) with write / wait / open_page / unpin /
+        connected; None when Chrome is not connected."""
+        self.browser = browser
+        self.adapter.native_host_connected = lambda: self.browser is not None and self.browser.connected()
+        if browser is not None:
+            self.adapter._write_command = browser.write
+            self.adapter._wait_outbox = browser.wait
+
+    def connected(self):
+        return self.browser is not None and self.browser.connected()
+
+    def agent_views(self):
+        """The registry's agents, with the URLs of the running meeting's chats (browser.agents)."""
+        out = self.registry.all()
+        if self.active:
+            try:
+                m = self.get(self.active)
+            except (OSError, ValueError, UserError):
+                return out
+            for aid, url in m.get("bindings", {}).items():
+                if aid in out and url:
+                    out[aid] = dict(out[aid], url=url)
+        return out
+
+    def rebind(self, aid, url):
+        """browser.page_id verified a new-chat -> conversation URL change in the pinned tab."""
+        if self.active:
+            self._mutate(self.active, lambda m: m["bindings"].__setitem__(aid, url) if aid in m["bindings"] else None)
+
+    # -- persistence -----------------------------------------------------------------
+    def _path(self, mid):
+        if not re.match(r"^M-[\w-]+$", mid or ""):
+            raise UserError("not_found", "meeting not found")
+        return os.path.join(self.mdir, mid + ".json")
+
+    def get(self, mid):
+        try:
+            with open(self._path(mid), encoding="utf-8") as f:
+                return json.load(f)
+        except FileNotFoundError:
+            raise UserError("not_found", "meeting not found") from None
+
+    def _save(self, m):
+        m["updated"] = _now()
+        tmp = self._path(m["id"]) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(m, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, self._path(m["id"]))
+
+    def _mutate(self, mid, fn):
+        with self._lock:
+            m = self.get(mid)
+            out = fn(m)
+            self._save(m)
+            return out
+
+    def list(self):
+        out = []
+        for n in os.listdir(self.mdir):
+            if n.endswith(".json"):
+                try:
+                    out.append(self.get(n[:-5]))
+                except (OSError, ValueError, UserError):
+                    pass
+        return sorted(out, key=lambda m: m.get("updated", 0), reverse=True)
+
+    def _project_lock(self, mid):
+        return FileLock(self.log_path + ".project-%s.lock" % E._sha(mid)[:16], timeout=30)
+
+    # -- helpers ---------------------------------------------------------------------
+    @staticmethod
+    def _L(m):
+        return T[m["lang"]]
+
+    def _who(self, m, aid):
+        L = self._L(m)
+        if aid == USER:
+            return L["user"]
+        if aid == RELAY:
+            return L["sys"]
+        p = m["people"].get(aid, {})
+        role = L["host"] if aid == m["host"] else L["member"]
+        if p.get("duty"):
+            role += " · " + p["duty"]
+        return ("%s（%s）" if m["lang"] == "zh" else "%s (%s)") % (p.get("name", aid), role)
+
+    def _event(self, m, text, show=False, **extra):
+        m.setdefault("events", []).append(dict(extra, t=_now(), text=text, show=show))
+        m["events"] = m["events"][-500:]
+
+    def _elapsed_min(self, m):
+        return (m.get("run_s", 0) + ((_now() - m["run_since"]) if m.get("run_since") else 0)) / 60.0
+
+    def _set_status(self, m, status, note=None):
+        if m["status"] == "running" and status != "running" and m.get("run_since"):
+            m["run_s"] = m.get("run_s", 0) + _now() - m["run_since"]
+            m["run_since"] = None
+        if status == "running" and not m.get("run_since"):
+            m["run_since"] = _now()
+        if m["status"] != status:
+            m["status"] = status
+            self._event(m, note or status, show=True, status=status)
+
+    def _agent(self, m, aid):
+        return m["agents"].setdefault(aid, {"state": "idle", "issue": None, "detail": None, "since": _now(),
+                                            "inflight": None, "retries": 0, "next_try": 0})
+
+    def _add_item(self, m, frm, kind, text, recipients, label=None, priority=False):
+        """A numbered public message, queued for `recipients`. The ledger record (the
+        authoritative copy) is written by the caller."""
+        no = m["next_no"]
+        m["next_no"] += 1
+        m["items"][str(no)] = {"no": no, "from": frm, "kind": kind, "t": _now(), "text": text, "label": label,
+                               "priority": priority, "to": {}, "sent_at": {}}
+        for aid in recipients:
+            self._queue(m, aid, no)
+        return no
+
+    def _queue(self, m, aid, no):
+        m["items"][str(no)]["to"][aid] = "queued"
+        m["queues"].setdefault(aid, []).append(no)
+
+    def _record(self, rec):
+        return file_log.append_record(self.log_path, rec)
+
+    # -- create / list ---------------------------------------------------------------
+    def create(self, goal, members, host=None, mode="free", rules="", title="", duties=None, budget=None,
+               lang="auto"):
+        known = self.registry.all()
+        goal = (goal or "").strip()
+        if not goal:
+            raise UserError("need_goal", "enter the meeting goal")
+        if mode not in MODES:
+            raise UserError("bad_mode", "unknown mode")
+        if len(members) != MAX_MEMBERS or len(set(members)) != len(members) or any(a not in known for a in members):
+            raise UserError("need_two_agents", "choose two different AI members")
+        if any(a in ("chatgpt", "muse") for a in members):
+            raise UserError("bad_agent_id", "agent ids 'chatgpt' / 'muse' are reserved by the Candidate 8 adapter")
+        if len({known[a]["name"].strip().lower() for a in members}) != len(members):
+            raise UserError("duplicate_names", "give each member a different name")
+        host = host if host in members else members[0]
+        b = dict(DEFAULT_BUDGET)
+        for k, v in (budget or {}).items():
+            if k in b and v not in (None, ""):
+                b[k] = max(1, min(int(v), 100000))
+        mid = "M-" + time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(2)
+        lang = lang if lang in T else detect_lang(goal)
+        duties = duties or {}
+        m = {"id": mid, "title": (title or "").strip() or goal.splitlines()[0][:60], "goal": goal, "mode": mode,
+             "rules": (rules or "").strip(), "lang": lang, "created": _now(), "updated": _now(), "archived": False,
+             "status": "ready", "host": host, "members": list(members), "former": {},
+             "people": {a: {"name": known[a]["name"], "platform": known[a]["platform"],
+                            "duty": (duties.get(a) or known[a].get("role") or "").strip()} for a in members},
+             "budget": b, "ai_count": 0, "chain": 0, "run_s": 0, "run_since": None, "started": False,
+             "bindings": {a: None for a in members}, "sessions": {a: {"intro": False, "state": "new"} for a in members},
+             "agents": {}, "queues": {a: [] for a in members}, "items": {}, "next_no": 1, "long_notes": [],
+             "artifacts": [], "warnings": {}, "events": []}
+        for a in members:
+            self._agent(m, a)
+        self._event(m, "created")
+        with self._lock:
+            self._save(m)
+        self._record({"kind": "project", "project_id": mid, "engine": "multi", "topic": m["title"][:200],
+                      "status": "CREATED", "agents": list(members), "meeting": "v2",
+                      "participants": {a: dict(m["people"][a]) for a in members}})
+        self._record({"kind": "meeting_event", "project_id": mid, "event": "created", "content": goal,
+                      "host": host, "mode": mode})
+        return mid
+
+    # -- sessions (fresh chat per meeting; restore when continuing) ----------------------
+    def _ensure_sessions(self, mid):
+        """Open (or find) each member's chat for this meeting. A fresh meeting gets a new chat
+        per member; a continued one reopens its own chat. If that chat cannot be opened (the
+        site shows another page), the agent is marked session_unavailable: never pretended."""
+        b = self.browser
+        if not hasattr(b, "open_page"):
+            return
+        known = self.registry.all()
+        m = self.get(mid)
+        for aid in m["members"]:
+            url = m["bindings"].get(aid)
+            st = self._agent(m, aid)
+            if st["state"] == "error" and st["issue"] == "session_unavailable":
+                continue
+            cfg = self.platforms.get(known.get(aid, {}).get("platform"), {})
+            try:
+                if not url:
+                    from .platforms import classify, new_chat_url
+                    _, loaded = b.open_page(aid, new_chat_url(cfg, known[aid]["url"]))
+                    kind = classify(cfg, loaded)
+                    self._mutate(mid, lambda x: (x["bindings"].__setitem__(aid, loaded),
+                                                 x["sessions"][aid].update(state="ok" if kind else "unknown")))
+                    continue
+                try:                                          # the chat may still be open in a tab
+                    b.unpin(aid)
+                    b.page_id(aid)
+                    self._mutate(mid, lambda x: x["sessions"][aid].update(state="ok"))
+                    continue
+                except Exception:
+                    pass
+                _, loaded = b.open_page(aid, url)
+                if loaded != url:
+                    b.unpin(aid)
+
+                    def bad(x, loaded=loaded):
+                        x["sessions"][aid].update(state="unavailable", shown=loaded)
+                        self._agent(x, aid).update(state="error", issue="session_unavailable", detail=None)
+                        self._event(x, "session_unavailable", show=True, agent=aid)
+                    self._mutate(mid, bad)
+                else:
+                    self._mutate(mid, lambda x: x["sessions"][aid].update(state="ok"))
+            except Exception as error:                      # the router reports a missing tab per agent
+                self._mutate(mid, lambda x, e=str(error): self._event(x, "open_page_failed: " + e, agent=aid))
+
+    def _model_check(self, mid):
+        """Read (never change) the chat's model; ChatGPT is expected to be Instant."""
+        b = self.browser
+        if not hasattr(b, "probe"):
+            return
+        m = self.get(mid)
+        warn = {}
+        for aid in m["members"]:
+            cfg = self.platforms.get(m["people"][aid]["platform"], {})
+            if not cfg.get("preferred_model"):
+                continue
+            model = None
+            for _ in range(6):
+                try:
+                    model = b.probe(aid).get("model")
+                except Exception:
+                    model = None
+                if model:
+                    break
+                time.sleep(1)
+            if not (model and re.search(cfg["preferred_model"], model, re.I)):
+                warn[aid] = {"model": model, "expected": cfg.get("preferred_model_label")}
+        self._mutate(mid, lambda x: x.__setitem__("warnings", warn))
+
+    # -- lifecycle -------------------------------------------------------------------
+    def start(self, mid):
+        """Start or resume. Only one meeting runs at a time: another running one is paused."""
+        m = self.get(mid)
+        if m["status"] == "ended":
+            raise UserError("ended", "the meeting has ended; reopen it first")
+        if m["status"] == "blocked":
+            raise UserError("recover_first", "click Recover first")
+        if not self.connected():
+            raise UserError("not_connected", "connect Chrome first")
+        with self._lock:
+            other = self.active if self.active and self.active != mid else None
+        if other:
+            self._mutate(other, lambda x: self._set_status(x, "paused", "paused: another meeting started")
+                         if x["status"] in ("running", "budget") else None)
+            self._stop_thread()                              # its chats are left as they are
+            if hasattr(self.browser, "unpin"):
+                for aid in self.get(other)["members"]:
+                    self.browser.unpin(aid)
+        with self._lock:
+            self.active = mid
+        self._ensure_sessions(mid)
+        if not m.get("started"):
+            self._model_check(mid)
+
+        def go(x):
+            if not x.get("started"):
+                x["started"] = True
+                no = self._add_item(x, RELAY, "system", self._L(x)["open"], [x["host"]], label="open", priority=True)
+                self._record({"kind": "meeting_event", "project_id": mid, "event": "open", "no": no,
+                              "content": self._L(x)["open"], "targets": [x["host"]]})
+            budget_hit = self._budget_hit(x)
+            self._set_status(x, "budget" if budget_hit else "running", "resumed" if x["status"] == "paused" else None)
+        self._mutate(mid, go)
+        self._start_thread(mid)
+
+    def pause(self, mid):
+        """No new deliveries. A reply already being generated is still captured and recorded."""
+        self._mutate(mid, lambda x: self._set_status(x, "paused", "paused by the user")
+                     if x["status"] in ("running", "budget", "ready") else None)
+
+    def end(self, mid, note="ended by the user"):
+        def fn(x):
+            if x["status"] == "ended":
+                return
+            for aid, q in x["queues"].items():
+                for no in q:
+                    x["items"][str(no)]["to"][aid] = "cancelled"
+                x["queues"][aid] = []
+            self._set_status(x, "ended", note)
+        self._mutate(mid, fn)
+        self._record({"kind": "meeting_event", "project_id": mid, "event": "ended", "content": note})
+
+    def reopen(self, mid):
+        m = self.get(mid)
+        if m["status"] != "ended":
+            raise UserError("not_ended", "the meeting is not ended")
+
+        def fn(x):
+            self._set_status(x, "paused", "reopened")
+            no = self._add_item(x, RELAY, "system", self._L(x)["reopened"], x["members"], label="reopened")
+            self._record({"kind": "meeting_event", "project_id": mid, "event": "reopened", "no": no,
+                          "content": self._L(x)["reopened"], "targets": x["members"]})
+        self._mutate(mid, fn)
+        if self.connected():
+            self.start(mid)
+
+    def rename(self, mid, title):
+        title = (title or "").strip()
+        if not title:
+            raise UserError("need_text", "enter a title")
+        self._mutate(mid, lambda x: (x.__setitem__("title", title[:120]), self._event(x, "renamed")))
+
+    def archive(self, mid, archived=True):
+        self._mutate(mid, lambda x: x.__setitem__("archived", bool(archived)))
+
+    # -- the human -------------------------------------------------------------------
+    def say(self, mid, text, targets=None):
+        """The human speaks: to every member, or to the @-named / chosen members only."""
+        text = (text or "").strip()
+        if not text:
+            raise UserError("need_text", "enter a message")
+        m = self.get(mid)
+        names = {a: m["people"][a]["name"] for a in m["members"]}
+        if targets:
+            targets = [a for a in targets if a in m["members"]]
+        else:
+            ms = parse_mentions(text, names)
+            targets = sorted({t for x in ms for t in x["targets"]}) if ms and not any(x["all"] for x in ms) else None
+        if m["status"] == "ended":
+            self.reopen(mid)
+        recips = targets or list(m["members"])
+
+        def fn(x):
+            no = self._add_item(x, USER, "human", text, recips, priority=True)
+            x["chain"] = 0                                  # the human breaks the AI-to-AI chain
+            return no
+        with self._lock:
+            no = self._mutate(mid, fn)
+            self._record({"kind": "user_input", "project_id": mid, "sender": USER, "no": no,
+                          "targets": targets, "content": text})
+        return no
+
+    def set_goal(self, mid, goal):
+        goal = (goal or "").strip()
+        if not goal:
+            raise UserError("need_goal", "enter the meeting goal")
+
+        def fn(x):
+            x["goal"] = goal
+            txt = self._L(x)["goal_changed"].format(goal=goal)
+            no = self._add_item(x, USER, "goal", txt, x["members"], label="goal", priority=True)
+            x["chain"] = 0
+            return no, txt
+        with self._lock:
+            no, txt = self._mutate(mid, fn)
+            self._record({"kind": "user_input", "project_id": mid, "sender": USER, "no": no, "type": "goal",
+                          "targets": None, "content": txt, "goal": goal})
+
+    def set_host(self, mid, aid):
+        m = self.get(mid)
+        if aid not in m["members"]:
+            raise UserError("not_participant", "not a member")
+        if aid == m["host"]:
+            return
+
+        def fn(x):
+            x["host"] = aid
+            L = self._L(x)
+            txt = L["host_changed"].format(who=x["people"][aid]["name"])
+            no = self._add_item(x, RELAY, "system", txt, [a for a in x["members"] if a != aid], label="host")
+            no2 = self._add_item(x, RELAY, "system", txt + "\n" + L["you_host"] + "\n" + L["host_cmds"], [aid],
+                                 label="host", priority=True)
+            self._event(x, "host -> %s" % aid)
+            return [(no, txt, [a for a in x["members"] if a != aid]), (no2, txt, [aid])]
+        with self._lock:
+            for no, txt, to in self._mutate(mid, fn):
+                self._record({"kind": "meeting_event", "project_id": mid, "event": "host", "no": no, "host": aid,
+                              "content": txt, "targets": to})
+
+    def replace(self, mid, old, new):
+        """Swap a member for another registered AI. History is kept; the newcomer receives the
+        intro and the latest originals. An unresolved send to the old member blocks it."""
+        m, known = self.get(mid), self.registry.all()
+        if old not in m["members"] or new not in known or new in m["members"]:
+            raise UserError("bad_replace", "choose a member to replace and a new AI")
+        if self._agent(m, old)["state"] in ("sending", "uncertain"):
+            raise UserError("resolve_uncertain_first", "first answer whether the last message to it arrived")
+        if known[new]["name"].strip().lower() in {m["people"][a]["name"].strip().lower() for a in m["members"] if a != old}:
+            raise UserError("duplicate_names", "give each member a different name")
+
+        def fn(x):
+            L = self._L(x)
+            x["members"] = [new if a == old else a for a in x["members"]]
+            x["former"][old] = {"t": _now(), "by": new}
+            for no in x["queues"].get(old, []):
+                x["items"][str(no)]["to"][old] = "cancelled"
+            x["queues"][old] = []
+            x["people"][new] = {"name": known[new]["name"], "platform": known[new]["platform"],
+                                "duty": x["people"][old].get("duty") or known[new].get("role", "")}
+            if x["host"] == old:
+                x["host"] = new
+            x["bindings"][new] = None
+            x["sessions"][new] = {"intro": False, "state": "new"}
+            x["agents"].pop(new, None)
+            self._agent(x, new)
+            x["queues"][new] = []
+            txt = L["joined"].format(who=known[new]["name"], old=x["people"][old]["name"])
+            others = [a for a in x["members"] if a != new]
+            no = self._add_item(x, RELAY, "system", txt, others, label="joined")
+            ctx = self._context_text(x)
+            no2 = self._add_item(x, RELAY, "system", txt + "\n\n" + ctx, [new], label="context", priority=True)
+            self._event(x, "replaced %s by %s" % (old, new))
+            return [(no, txt, others), (no2, txt + "\n\n" + ctx, [new])]
+        with self._lock:
+            for no, txt, to in self._mutate(mid, fn):
+                self._record({"kind": "meeting_event", "project_id": mid, "event": "member", "no": no, "old": old,
+                              "new": new, "content": txt, "targets": to})
+        if self.active == mid and self.connected():
+            self._ensure_sessions(mid)
+
+    def _context_text(self, x, rebuilt=False):
+        L = self._L(x)
+        public = [it for it in sorted(x["items"].values(), key=lambda i: i["no"]) if it["kind"] in ("human", "reply", "goal")]
+        last = public[-CONTEXT_ITEMS:]
+        parts = ([L["rebuilt"]] if rebuilt else []) + [L["context"].format(n=len(last), total=len(public))]
+        parts += [self._head(x, it) + "\n" + it["text"] for it in last]
+        return "\n\n".join(parts)
+
+    def rebuild_session(self, mid, aid):
+        """The agent's chat could not be restored: start a new chat for it with the meeting's
+        context, explicitly labelled as rebuilt."""
+        m = self.get(mid)
+        if aid not in m["members"]:
+            raise UserError("not_participant", "not a member")
+
+        def fn(x):
+            x["bindings"][aid] = None
+            x["sessions"][aid] = {"intro": False, "state": "new", "rebuilt": True}
+            self._agent(x, aid).update(state="idle", issue=None, detail=None)
+            ctx = self._context_text(x, rebuilt=True)
+            no = self._add_item(x, RELAY, "system", ctx, [aid], label="rebuilt", priority=True)
+            x["queues"][aid].remove(no)
+            x["queues"][aid].insert(0, no)
+            return no, ctx
+        with self._lock:
+            no, ctx = self._mutate(mid, fn)
+            self._record({"kind": "meeting_event", "project_id": mid, "event": "context_rebuilt", "no": no,
+                          "content": ctx, "targets": [aid]})
+        if self.active == mid and self.connected():
+            self._ensure_sessions(mid)
+
+    def request(self, mid, what):
+        """Human buttons: ask the host for the final plan or a stage summary (priority, also
+        delivered when the budget is used up)."""
+        if what not in ("final", "summary"):
+            raise UserError("bad_request", "unknown request")
+        m = self.get(mid)
+        if m["status"] == "ended":
+            self.reopen(mid)
+
+        def fn(x):
+            txt = self._L(x)["req_" + what]
+            return self._add_item(x, USER, "request", txt, [x["host"]], label=what, priority=True), txt, x["host"]
+        with self._lock:
+            no, txt, host = self._mutate(mid, fn)
+            self._record({"kind": "user_input", "project_id": mid, "sender": USER, "no": no, "type": "request_" + what,
+                          "targets": [host], "content": txt})
+
+    def extend_budget(self, mid, more_ai=10, more_min=10):
+        def fn(x):
+            b = x["budget"]
+            b["max_ai"] = max(b["max_ai"], x["ai_count"]) + int(more_ai)
+            b["minutes"] = max(b["minutes"], int(self._elapsed_min(x)) + 1) + int(more_min)
+            x["chain"] = 0
+            self._event(x, "budget extended", show=True)
+            if x["status"] == "budget":
+                self._set_status(x, "running", "continued by the user")
+        self._mutate(mid, fn)
+
+    def retry(self, mid, aid):
+        """Clear an agent's error (e.g. its tab is open again). If it was waiting for a reply,
+        reading continues; nothing is re-sent."""
+        def fn(x):
+            st = self._agent(x, aid)
+            if st["state"] != "error":
+                return
+            st.update(state="generating" if st.get("issue") == "no_reply" else "idle", issue=None, detail=None,
+                      since=_now(), retries=0, next_try=0)
+        self._mutate(mid, fn)
+        m = self.get(mid)
+        if m["status"] in ("running", "budget"):
+            self._start_thread(mid)
+
+    def resolve_uncertain(self, mid, aid, arrived):
+        """The human looked at the chat: the unconfirmed delivery did / did not arrive."""
+        with self._project_lock(mid):
+            m = self.get(mid)
+            st = self._agent(m, aid)
+            inf = st.get("inflight")
+            if st["state"] != "uncertain" or not inf:
+                raise UserError("no_uncertain", "no unconfirmed message for this AI")
+            msg_id = "m-" + inf["nonce"]
+            recs = file_log.read_records(self.log_path)
+            if not any(r.get("kind") == "send_reconciled" and r.get("message_id") == msg_id for r in recs):
+                if not any(r.get("kind") == "send_uncertain" and r.get("message_id") == msg_id for r in recs):
+                    file_log.mark_uncertain(self.log_path, msg_id, reason="outcome unknown")
+                file_log.send_reconciled(self.log_path, msg_id, "sent" if arrived else "failed",
+                                         reason="confirmed by the user in the console")
+            if arrived:
+                self._record_sent(mid, aid, inf)
+            self._mutate(mid, lambda x: self._settle(x, aid, "delivered" if arrived else "requeue"))
+        m = self.get(mid)
+        if m["status"] in ("running", "budget", "paused"):
+            self._start_thread(mid)
+
+    def approve(self, mid, art_id, approved=True):
+        def fn(x):
+            for a in x["artifacts"]:
+                if a["id"] == art_id:
+                    a["approved"] = bool(approved)
+                    return a
+            raise UserError("not_found", "outcome not found")
+        a = self._mutate(mid, fn)
+        self._record({"kind": "artifact_approval", "project_id": mid, "artifact_id": art_id,
+                      "approved": bool(approved), "by": USER})
+        return a
+
+    # -- ledger writes ---------------------------------------------------------------
+    def _turn(self, mid, records=None):
+        records = records if records is not None else file_log.read_records(self.log_path)
+        return max([r.get("turn_number", 0) for r in file_log.project_view(records, mid)["effective"]] or [0])
+
+    def _record_sent(self, mid, aid, inf):
+        self._record({"kind": "message", "project_id": mid, "message_id": "m-" + inf["nonce"],
+                      "send_nonce": inf["nonce"], "sender": file_log.MULTI_SENT_SENDER, "recipient": aid,
+                      "items": inf["items"], "turn_number": self._turn(mid) + 1, "content": inf["text"],
+                      "status": "sent"})
+
+    def _settle(self, x, aid, outcome, issue=None, detail=None, retry_in=None):
+        """Apply a delivery outcome to the agent and the messages it carried."""
+        st = self._agent(x, aid)
+        inf = st.get("inflight") or {"items": [], "nonce": None}
+        if outcome == "delivered":
+            for no in inf["items"]:
+                it = x["items"][str(no)]
+                it["to"][aid] = "delivered"
+                if aid in it.get("lat", {}) and aid in it.get("sent_at", {}):   # until the page showed it
+                    it.setdefault("dlat", {})[aid] = round(_now() - it["sent_at"][aid] + it["lat"][aid], 3)
+            if inf.get("intro"):
+                x["sessions"][aid]["intro"] = True
+            if inf.get("notes"):
+                x["long_notes"] = [n for n in x["long_notes"] if n not in inf["notes"]]
+            st.update(state="generating", since=_now(), inflight=None, retries=0, issue=None, detail=None,
+                      sent_nonce=inf["nonce"])
+        elif outcome == "uncertain":
+            for no in inf["items"]:
+                x["items"][str(no)]["to"][aid] = "uncertain"
+            st.update(state="uncertain", since=_now(), issue="uncertain", detail=detail)
+            self._event(x, "uncertain", show=True, agent=aid)
+        else:                                               # definitely not sent: back to the front of its queue
+            q = x["queues"].setdefault(aid, [])
+            for no in reversed(inf["items"]):
+                if aid in x["items"][str(no)]["to"] and no not in q:
+                    if x["items"][str(no)]["to"][aid] != "cancelled":
+                        x["items"][str(no)]["to"][aid] = "queued"
+                        q.insert(0, no)
+            st.update(inflight=None, since=_now())
+            if issue:
+                st.update(state="error", issue=issue, detail=detail)
+                self._event(x, "%s: %s" % (issue, detail or ""), show=True, agent=aid)
+            else:
+                st.update(state="idle", issue=None, detail=None, next_try=_now() + (retry_in or 0))
+
+    # -- the router ------------------------------------------------------------------
+    def _start_thread(self, mid):
+        with self._lock:
+            if self.active != mid:
+                return
+            if self._thread and self._thread.is_alive() and self._thread.mid == mid:
+                return
+            self._gen += 1
+            t = threading.Thread(target=self._run, args=(mid, self._gen), daemon=True)
+            t.mid = mid
+            self._thread = t
+            t.start()
+
+    def _stop_thread(self):
+        with self._lock:
+            self._gen += 1
+            t = self._thread
+        if t and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=90)
+
+    def _run(self, mid, gen):
+        while gen == self._gen and self.active == mid:
+            try:
+                with self._lock:                             # exit decision is atomic with _start_thread
+                    m = self.get(mid)
+                    live = m["status"] in ("running", "budget")
+                    busy = [a for a, s in m["agents"].items() if s["state"] in ("generating",)]
+                    if not live and not busy:
+                        if self._thread is threading.current_thread():
+                            self._thread = None
+                        return
+                if not self.connected():
+                    if live:
+                        self._mutate(mid, lambda x: self._set_status(x, "paused", "paused: browser disconnected"))
+                    return
+                for aid in busy:
+                    if gen != self._gen:
+                        return
+                    if self._poll(mid, aid):                 # a reply: forward it before reading the others
+                        self._deliver_all(mid, gen)
+                self._deliver_all(mid, gen)
+            except _Blocked:
+                self._mutate(mid, lambda x: self._set_status(x, "blocked", "unrecorded step: click Recover"))
+                return
+            except Exception as error:                       # never die silently
+                self._mutate(mid, lambda x, e=str(error): (self._event(x, "router error: " + e, show=True),
+                                                            self._set_status(x, "paused", "paused: error")))
+                return
+            time.sleep(self.poll_s)
+
+    def _deliver_all(self, mid, gen):
+        m = self.get(mid)
+        if m["status"] in ("running", "budget"):
+            for aid in list(m["members"]):
+                if gen == self._gen:
+                    self._deliver(mid, aid)
+
+    def _budget_hit(self, m):
+        b = m["budget"]
+        return m["ai_count"] >= b["max_ai"] or m["chain"] >= b["chain"] or self._elapsed_min(m) >= b["minutes"]
+
+    def _head(self, m, it):
+        L = self._L(m)
+        return L["head"].format(no=it["no"], who=self._who(m, it["from"]), hm=time.strftime("%H:%M", time.localtime(it["t"])))
+
+    def _compose(self, m, aid, nos):
+        L = self._L(m)
+        parts, intro = [], not m["sessions"][aid].get("intro")
+        if intro:
+            people = ("、" if m["lang"] == "zh" else ", ").join(self._who(m, a) for a in m["members"])
+            mode = L["modes"][m["mode"]].format(rules=m.get("rules") or L["none"])
+            parts.append(L["intro"].format(goal=m["goal"], people=people, me=self._who(m, aid), mode=mode,
+                                           chars=m["budget"]["chars"]))
+            if aid == m["host"]:
+                parts.append(L["host_cmds"])
+        for no in nos:
+            it = m["items"][str(no)]
+            parts.append(self._head(m, it) + "\n" + it["text"])
+        notes = []
+        if aid == m["host"]:
+            for no in m.get("long_notes", []):
+                it = m["items"][str(no)]
+                notes.append(no)
+                parts.append(L["long"].format(no=no, who=self._who(m, it["from"]), n=len(it["text"]),
+                                              chars=m["budget"]["chars"]))
+        free = any(m["items"][str(n)].get("label") == "final" for n in nos)
+        parts.append((L["footer_free"] if free else L["footer"]).format(me=self._who(m, aid), chars=m["budget"]["chars"]))
+        return "\n\n".join(parts), intro, notes
+
+    def _deliver(self, mid, aid):
+        def plan(x):
+            st = self._agent(x, aid)
+            q = x["queues"].get(aid) or []
+            if st["state"] != "idle" or not q or _now() < st.get("next_try", 0) or aid not in x["members"]:
+                return None
+            if x["status"] == "running" and self._budget_hit(x) and not all(x["items"][str(n)]["priority"] for n in q):
+                self._set_status(x, "budget", "budget reached")
+            nos = [n for n in q if x["status"] == "running" or x["items"][str(n)]["priority"]]
+            if not nos:
+                return None
+            text, intro, notes = self._compose(x, aid, nos)
+            nonce = secrets.token_hex(8)
+            st.update(state="sending", since=_now(), inflight={"nonce": nonce, "text": text, "items": nos,
+                                                               "intro": intro, "notes": notes})
+            x["queues"][aid] = [n for n in q if n not in nos]
+            for n in nos:                                    # forward-start latency: from when the message
+                it = x["items"][str(n)]                       # existed AND this agent was free to take it
+                it["to"][aid] = "sending"
+                it["sent_at"][aid] = _now()
+                it.setdefault("lat", {})[aid] = round(_now() - max(it["t"], st.get("since") or it["t"]), 3)
+            return dict(st["inflight"])
+        inf = self._mutate(mid, plan)
+        if not inf:
+            return
+        with self._project_lock(mid):
+            res = self.adapter.send(aid, inf["text"], mid, nonce=inf["nonce"])
+            if res.get("ok"):
+                self._record_sent(mid, aid, inf)
+        err = str(res.get("error") or "")
+        if res.get("ok"):
+            self._mutate(mid, lambda x: self._settle(x, aid, "delivered"))
+        elif err == "manual_recovery_required":
+            self._mutate(mid, lambda x: self._settle(x, aid, "requeue"))
+            raise _Blocked()
+        elif res.get("uncertain") or res.get("delivery") == "uncertain":
+            self._mutate(mid, lambda x: self._settle(x, aid, "uncertain", detail=err))
+        elif err == "send_button_disabled_streaming":         # the chat is still answering: wait, then send
+            self._mutate(mid, lambda x: self._settle(x, aid, "requeue", retry_in=3))
+        elif err.startswith("agent_unavailable"):
+            self._mutate(mid, lambda x: self._settle(x, aid, "requeue", issue="unavailable", detail=err))
+        else:                                                # definitely not sent: a few spaced retries
+            def fn(x):
+                st = self._agent(x, aid)
+                n = st.get("retries", 0)
+                if n < 3:
+                    self._settle(x, aid, "requeue", retry_in=2 * 2 ** n)
+                    st["retries"] = n + 1
+                else:
+                    self._settle(x, aid, "requeue", issue="not_sent", detail=err)
+            self._mutate(mid, fn)
+
+    def _poll(self, mid, aid):
+        m = self.get(mid)
+        st = m["agents"][aid]
+        with self._project_lock(mid):
+            res = self.adapter.read_latest(aid, mid)
+            if res.get("ok") and res.get("found") and not res.get("streaming"):
+                self._take_reply(mid, aid, res)
+                return True
+        err = str(res.get("error") or "")
+        if err == "manual_recovery_required":
+            raise _Blocked()
+        if err.startswith("agent_unavailable"):
+            self._mutate(mid, lambda x: self._agent(x, aid).update(state="error", issue="unavailable", detail=err))
+            self._mutate(mid, lambda x: self._event(x, "unavailable: " + err, show=True, agent=aid))
+            return
+        if err:
+            self._mutate(mid, lambda x: self._agent(x, aid).__setitem__("last_error", err))
+        if _now() - st.get("since", _now()) > self.reply_timeout_s:
+            self._mutate(mid, lambda x: (self._agent(x, aid).update(state="error", issue="no_reply",
+                                                                     detail=st.get("last_error")),
+                                         self._event(x, "no_reply", show=True, agent=aid)))
+
+    def _take_reply(self, mid, aid, res):
+        """Record a final reply (inside the project lock) and route it."""
+        records = file_log.read_records(self.log_path)
+        op = next((r for r in reversed(records) if r.get("kind") == "adapter_op" and r.get("nonce") == res["nonce"]), {})
+        reply_to = str(op.get("detail") or "")[len("final:"):] or None
+        self._store_reply(mid, aid, res["nonce"], reply_to, res.get("origin"), res["content"], records)
+
+    def _store_reply(self, mid, aid, read_nonce, reply_to, origin, content, records, recovered_from=None):
+        with self._lock:
+            m = self.get(mid)
+            no = m["next_no"]
+            rec = {"kind": "message", "project_id": mid, "message_id": "m-" + read_nonce, "read_nonce": read_nonce,
+                   "reply_to_nonce": reply_to, "origin": origin, "sender": aid,
+                   "sender_name": m["people"].get(aid, {}).get("name"), "host": aid == m["host"], "no": no,
+                   "msg_type": "reply", "turn_number": self._turn(mid, records) + 1, "content": content,
+                   "status": "received"}
+            if recovered_from:
+                rec["recovered_from_seq"] = recovered_from
+            self._record(rec)
+            self._mutate(mid, lambda x: self._route(x, aid, content))
+
+    def _route(self, x, aid, content):
+        is_member = aid in x["members"]
+        cmd = parse_command(content)
+        if cmd and (not is_member or aid != x["host"]):
+            self._event(x, "ignored command /%s from a non-host" % cmd[0], show=True, agent=aid)
+            cmd = None
+        others = [a for a in x["members"] if a != aid] if is_member and x["status"] != "ended" else []
+        kind = "reply"
+        if cmd and cmd[0] == "final":
+            others, kind = [], "final"
+        no = self._add_item(x, aid, kind, content, others)
+        it = x["items"][str(no)]
+        st = self._agent(x, aid)
+        st.update(state="idle", since=_now(), retries=0, next_try=0, issue=None, detail=None, last_error=None)
+        if not is_member:
+            it["former"] = True
+        if cmd:
+            c, arg, body = cmd
+            if c == "final":
+                art_kind, title = "final", (arg or ("最终方案" if x["lang"] == "zh" else "Final plan"))
+            elif c == "summary":
+                art_kind, title = "summary", (arg or ("阶段总结" if x["lang"] == "zh" else "Stage summary"))
+            else:
+                words = arg.split(None, 1)
+                art_kind = words[0].lower() if words and words[0].lower() in ARTIFACT_KINDS[2:] else "plan"
+                title = (words[1] if words and words[0].lower() in ARTIFACT_KINDS[2:] and len(words) > 1 else arg) or art_kind
+            it["cmd"] = c
+            self._artifact(x, art_kind, title, body, no, aid)
+            if c == "final":
+                for a, q in x["queues"].items():
+                    for n in q:
+                        x["items"][str(n)]["to"][a] = "cancelled"
+                    x["queues"][a] = []
+                self._set_status(x, "ended", "final plan by the host")
+        else:
+            if is_member:
+                x["ai_count"] += 1
+                x["chain"] += 1
+            if len(content) > x["budget"]["chars"] * LONG_FACTOR and aid != x["host"]:
+                x.setdefault("long_notes", []).append(no)
+            if len(content) > x["budget"]["chars"] * LONG_FACTOR:
+                it["long"] = True
+        return no
+
+    def _artifact(self, x, kind, title, content, source_no, by):
+        version = 1 + sum(1 for a in x["artifacts"] if a["kind"] == kind)
+        art = {"id": "A%d" % (len(x["artifacts"]) + 1), "kind": kind, "title": title[:120], "version": version,
+               "source_no": source_no, "by": by, "by_name": x["people"].get(by, {}).get("name"), "t": _now(),
+               "approved": False, "content": content}
+        x["artifacts"].append(art)
+        self._record({"kind": "artifact", "project_id": x["id"], "artifact_id": art["id"], "art_kind": kind,
+                      "title": art["title"], "version": version, "source_no": source_no, "by": by,
+                      "content": content})
+        self._event(x, "outcome saved: %s v%d" % (kind, version), show=True)
+
+    # -- restart and recovery ------------------------------------------------------------
+    def _after_restart(self, mid):
+        """Running meetings become paused. An agent caught in 'sending' is settled from the
+        ledger: delivered if the sent message is recorded, uncertain if the outcome is unknown,
+        back to its queue if it was definitely not sent or never started."""
+        recs = file_log.read_records(self.log_path)
+
+        def fn(x):
+            if x["status"] in ("running", "budget"):
+                self._set_status(x, "paused", "paused: Agent Relay restarted")
+            for aid, st in x["agents"].items():
+                inf = st.get("inflight")
+                if st["state"] != "sending" or not inf:
+                    continue
+                msg_id = "m-" + inf["nonce"]
+                kinds = {r.get("kind") for r in recs if r.get("message_id") == msg_id}
+                if any(r.get("kind") == "message" and r.get("send_nonce") == inf["nonce"] for r in recs):
+                    self._settle(x, aid, "delivered")
+                elif "send_success" in kinds:
+                    x["status"] = "blocked"                  # confirmed but not recorded: Recover
+                elif "send_failed" in kinds or "send_intent" not in kinds:
+                    self._settle(x, aid, "requeue")
+                else:
+                    if "send_uncertain" not in kinds:
+                        file_log.mark_uncertain(self.log_path, msg_id, reason="restart during send")
+                    self._settle(x, aid, "uncertain", detail="restart during send")
+        self._mutate(mid, fn)
+
+    def blockers(self, mid):
+        return file_log.project_view(file_log.read_records(self.log_path), mid)["blockers"]
+
+    def recover(self, mid):
+        """Record each unrecorded step from the ledger's own records, in event order. Nothing is
+        re-sent or re-read from a page."""
+        done = []
+        with self._project_lock(mid):
+            for _ in range(50):
+                records = file_log.read_records(self.log_path)
+                pv = file_log.project_view(records, mid)
+                seq = pv["next_recoverable"]
+                if seq is None:
+                    break
+                item = pv["blockers"][0]
+                src = next(r for r in records if r.get("seq") == seq)
+                if item["kind"] == "unrecorded_final_consumption":
+                    self._store_reply(mid, item["site"], item["read_nonce"], item["reply_to_nonce"], src.get("origin"),
+                                      src["content"], records, recovered_from=seq)
+                elif item["kind"] == "unrecorded_confirmed_send":
+                    m = self.get(mid)
+                    st = m["agents"].get(item["site"]) or {}
+                    inf = st.get("inflight")
+                    if not inf or inf["nonce"] != item["send_nonce"] or E._sha(inf["text"]) != src.get("content_sha256"):
+                        raise UserError("recover_failed", "the sent text is not known; cannot recover")
+                    self._record_sent(mid, item["site"], inf)
+                    self._mutate(mid, lambda x, a=item["site"]: self._settle(x, a, "delivered"))
+                else:
+                    raise UserError("recover_failed", "cannot recover %s; inspect the log" % item["kind"])
+                done.append(seq)
+        self._mutate(mid, lambda x: (self._set_status(x, "paused", "recovered %d step(s)" % len(done))
+                                     if x["status"] == "blocked" else None))
+        return done
+
+    # -- views -----------------------------------------------------------------------
+    def agent_state(self, m, aid):
+        st = m["agents"].get(aid) or {}
+        s = st.get("state", "idle")
+        if s == "idle" and m["queues"].get(aid):
+            s = "queued"
+        if not self.connected() and s in ("idle", "queued", "generating", "sending"):
+            s = "offline" if s != "generating" else s
+        return {"state": s, "issue": st.get("issue"), "detail": st.get("detail"), "queue": len(m["queues"].get(aid, [])),
+                "since": st.get("since"), "session": m["sessions"].get(aid, {}), "last_error": st.get("last_error")}
+
+    def view(self, mid):
+        m = self.get(mid)
+        chat = []
+        for it in sorted(m["items"].values(), key=lambda i: i["no"]):
+            chat.append({k: it.get(k) for k in ("no", "from", "kind", "t", "text", "label", "to", "cmd", "long", "former")})
+        notices = [e for e in m.get("events", []) if e.get("show")]
+        def p95(key):
+            v = sorted(x for it in m["items"].values() if it["kind"] == "reply" for x in it.get(key, {}).values())
+            return (round(v[min(len(v) - 1, int(round(0.95 * (len(v) - 1))))], 2) if v else None), len(v), \
+                (round(v[-1], 2) if v else None)
+        (start95, n, start_max), (del95, _, del_max) = p95("lat"), p95("dlat")
+        return {"m": {k: m.get(k) for k in ("id", "title", "goal", "mode", "rules", "lang", "status", "host", "members",
+                                            "former", "people", "budget", "ai_count", "chain", "archived", "created",
+                                            "updated", "warnings", "started")},
+                "elapsed_min": round(self._elapsed_min(m), 1), "budget_hit": self._budget_hit(m),
+                "agents": {a: self.agent_state(m, a) for a in m["members"]},
+                "chat": chat, "notices": notices[-200:], "artifacts": m["artifacts"],
+                "blocked": m["status"] == "blocked" or bool(self.blockers(mid)), "active": self.active == mid,
+                "latency": {"forwards": n, "p95_s": start95, "max_s": start_max,          # forward start
+                            "delivered_p95_s": del95, "delivered_max_s": del_max}}
+
+    def export_markdown(self, mid):
+        """From the ledger (the authoritative record)."""
+        m = self.get(mid)
+        zh = m["lang"] == "zh"
+        recs = file_log.read_records(self.log_path)
+        eff = {r.get("seq") for r in file_log.project_view(recs, mid)["effective"]}
+        out = ["# " + m["title"], "", ("**目标**：" if zh else "**Goal**: ") + m["goal"], ""]
+        for r in recs:
+            if r.get("project_id") != mid:
+                continue
+            k = r.get("kind")
+            hm = (r.get("ts") or "")[:19].replace("T", " ")
+            if k == "user_input":
+                out += ["### #%s %s · %s" % (r.get("no"), "用户" if zh else "User", hm), "", r["content"], ""]
+            elif k == "message" and r.get("status") == "received" and r.get("seq") in eff:
+                out += ["### #%s %s · %s" % (r.get("no"), r.get("sender_name") or r.get("sender"), hm), "", r["content"], ""]
+            elif k == "meeting_event" and r.get("no"):
+                out += ["*#%s Agent Relay: %s*" % (r["no"], (r.get("content") or "").splitlines()[0][:200]), ""]
+            elif k == "artifact":
+                out += ["## %s v%s: %s (#%s)" % (r.get("art_kind"), r.get("version"), r.get("title"), r.get("source_no")),
+                        "", r["content"], ""]
+        return "\n".join(out)
+
+    def artifact(self, mid, art_id):
+        for a in self.get(mid)["artifacts"]:
+            if a["id"] == art_id:
+                return a
+        raise UserError("not_found", "outcome not found")
+
+
+class _Blocked(Exception):
+    pass

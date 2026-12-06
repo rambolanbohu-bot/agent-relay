@@ -1,0 +1,87 @@
+{
+  "environment": "real Chrome (headless test profile) + official chrome-devtools-mcp 1.15.0; SYNTHETIC local chat pages, not real AI sites",
+  "post_without_token": 403,
+  "start_before_connect": "not_connected",
+  "connect": {
+    "ok": true
+  },
+  "start_s": 0.6,
+  "forwards": {
+    "ChatGPT->Muse": 3,
+    "Muse->ChatGPT": 3
+  },
+  "human_broadcast_to": {
+    "agent-309151": "delivered",
+    "agent-04e4c3": "delivered"
+  },
+  "human_mention_to": {
+    "agent-04e4c3": "delivered"
+  },
+  "pause": {
+    "status": "paused",
+    "new_submits_while_paused": 0,
+    "states": {
+      "ChatGPT": "queued",
+      "Muse": "queued"
+    }
+  },
+  "host_now": "Muse",
+  "artifacts": [
+    [
+      "final",
+      1,
+      "Muse",
+      false
+    ]
+  ],
+  "latency": {
+    "forwards": 11,
+    "p95_s": 0.0,
+    "max_s": 0.0,
+    "delivered_p95_s": 1.92,
+    "delivered_max_s": 1.92
+  },
+  "duplicate_deliveries": 0,
+  "items_delivered_twice": [],
+  "bindings_followed": {
+    "agent-309151": "/c/conv-b6uwlm",
+    "agent-04e4c3": "/chat/conv-qiqw99"
+  },
+  "chat_matches_pages": {
+    "ChatGPT": {
+      "page_replies": 8,
+      "chat_replies": 8,
+      "equal": true,
+      "page_user_turns": 8,
+      "ledger_sends": 8
+    },
+    "Muse": {
+      "page_replies": 6,
+      "chat_replies": 6,
+      "equal": true,
+      "page_user_turns": 6,
+      "ledger_sends": 6
+    }
+  },
+  "privacy_markers_in_ledger": [],
+  "mcp_tools_used": [
+    "evaluate_script",
+    "list_pages",
+    "new_page",
+    "press_key"
+  ],
+  "search": true,
+  "after_restart": {
+    "status": "ended",
+    "messages": 20,
+    "artifacts": 1,
+    "profiles": 2
+  },
+  "continued_same_chats": {
+    "ChatGPT": "ok",
+    "Muse": "ok"
+  },
+  "disconnect": {
+    "ok": true
+  }
+}

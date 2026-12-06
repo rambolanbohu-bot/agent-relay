@@ -33,19 +33,19 @@ BUILTIN = {
                 "user": _ROLE("user"), "assistant": _ROLE("assistant"),
                 # the model of the bound chat is only READ (never changed); Instant is expected
                 "model": ["button[data-testid='model-switcher-dropdown-button']", "[data-testid='model-switcher']"],
-                "preferred_model": r"instant|即时", "preferred_model_label": "Instant"},
+                "preferred_model": r"instant|即时", "preferred_model_label": "Instant", "new_chat_path": "/"},
     "muse": {"name": "Muse", "hosts": ["muse.ai"], "verified": False,
              "new_chat": [r"^/(new|chat)?/?(\?.*)?$"], "chat": [r"^/(chat|c)/[\w-]+"],
-             "composer": ["textarea", "[contenteditable='true']"],
+             "composer": ["textarea", "[contenteditable='true']"], "new_chat_path": "/",
              "stop": ["button[aria-label='Stop']", "button[aria-label='停止']"],
              "user": _ROLE("user"), "assistant": _ROLE("assistant")},
     "claude": {"name": "Claude", "hosts": ["claude.ai"], "verified": False,
-               "new_chat": [r"^/new/?(\?.*)?$", r"^/(\?.*)?$"], "chat": [r"^/chat/[\w-]+"],
+               "new_chat": [r"^/new/?(\?.*)?$", r"^/(\?.*)?$"], "chat": [r"^/chat/[\w-]+"], "new_chat_path": "/new",
                "composer": ["div[contenteditable='true'].ProseMirror", "[contenteditable='true']"],
                "stop": ["button[aria-label='Stop response']", "[data-is-streaming='true']"],
                "user": ["[data-testid='user-message']"], "assistant": [".font-claude-response"]},
     "gemini": {"name": "Gemini", "hosts": ["gemini.google.com"], "verified": False,
-               "new_chat": [r"^/app/?(\?.*)?$", r"^/(\?.*)?$"], "chat": [r"^/app/[0-9a-f]{8,}"],
+               "new_chat": [r"^/app/?(\?.*)?$", r"^/(\?.*)?$"], "chat": [r"^/app/[0-9a-f]{8,}"], "new_chat_path": "/app",
                "composer": ["rich-textarea [contenteditable='true']", "[contenteditable='true']"],
                "stop": ["button[aria-label='Stop response']"],
                "user": ["user-query"], "assistant": ["model-response"]},
@@ -76,6 +76,15 @@ def split_url(url):
     if not m:
         return None, None
     return m.group(1) + "://" + m.group(2), (m.group(3) or "/")
+
+
+def new_chat_url(cfg, url):
+    """The new-chat page on the same site as an agent's saved URL (V2: every new meeting
+    starts a fresh chat there)."""
+    origin, _ = split_url(url)
+    if origin is None:
+        return None
+    return url if classify(cfg, url) == "new" else origin + cfg.get("new_chat_path", "/")
 
 
 def classify(cfg, url):

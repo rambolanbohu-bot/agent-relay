@@ -9,6 +9,8 @@ one consumption and recovery gate run unchanged on top.
 Scope (enforced here; the MCP connection itself can reach every tab):
 - only tabs whose URL is EXACTLY a bound agent's chat URL; zero or several -> refused;
 - only the tools in ALLOWED_TOOLS, and evaluate_script only with platforms.py scripts;
+- new_page only through open_page(): a background tab with the agent's own platform's
+  new-chat URL or a conversation URL of that platform (V2 meeting sessions);
 - the tab list is filtered to known AI platform hosts before it is shown; titles and
   other URLs are never stored.
 """
@@ -26,7 +28,7 @@ from devtools_diagnostics import parse_pages  # noqa: E402
 
 from . import platforms as P  # noqa: E402
 
-ALLOWED_TOOLS = frozenset(("list_pages", "evaluate_script", "press_key", "type_text"))
+ALLOWED_TOOLS = frozenset(("list_pages", "evaluate_script", "press_key", "type_text", "new_page"))
 MCP_VERSION = "1.15.0"
 
 
@@ -154,6 +156,32 @@ class Browser:
                 raise Refused("tab_bound_to_another_agent")
         self.pins[agent_id] = page
 
+    def unpin(self, agent_id):
+        self.pins.pop(agent_id, None)
+
+    def open_page(self, agent_id, url):
+        """Open one background tab for an agent (a fresh chat, or a meeting's saved chat) and
+        pin it. Only URLs of the agent's own platform that are a new-chat or a conversation
+        page are accepted. Returns (page id, the URL the tab shows after loading)."""
+        a, cfg = self._agent(agent_id)
+        if P.platform_for_url(self.platforms, url) != a["platform"] or P.classify(cfg, url) is None:
+            raise Refused("url_not_allowed")
+        with self._lock:
+            before = dict(self.pages())
+            self._call("new_page", {"url": url, "background": True}, agent_id)
+            after = dict(self.pages())
+        new = [pid for pid in after if pid not in before]
+        if len(new) != 1:
+            raise Refused("new_page_not_found")
+        for other, pid in list(self.pins.items()):
+            if pid == new[0] and other != agent_id:
+                self.pins.pop(other)
+        self.pins[agent_id] = new[0]
+        return new[0], after[new[0]]
+
+    def probe(self, agent_id):
+        return self.script(agent_id, P.probe)[1]
+
     def _agent(self, agent_id):
         a = self.agents().get(agent_id)
         if not a:
@@ -237,19 +265,21 @@ class Browser:
     def _send(self, cmd):
         agent_id, text = cmd["site"], cmd["text"]
         prev = self._last_sent(agent_id, cmd.get("session_id"))
-        try:                                   # nothing typed yet: a refusal is definitely not sent
-            pid, st = self.script(agent_id, P.insert, text, expect=prev and prev.get("content"))
-        except Refused as error:
-            return {"ok": False, "error": "no_tab_for_site:" + str(error), "delivery": "not_sent"}
-        if not st.get("ok"):
-            err = st.get("error") or ""
-            return {"ok": False, "delivery": "not_sent", "detail": err,     # nothing typed: definitely not sent
-                    "error": err if err.startswith("agent_unavailable:") else "composer_or_send_button_missing"}
-        before = st["user_turns"]
-        try:
-            self._call("press_key", {"pageId": pid, "key": "Enter"}, agent_id)
-        except Refused:
-            return {"ok": True, "delivery": "uncertain", "error": "submit_unconfirmed"}
+        with self._lock:                       # insert + Enter are one step on the shared MCP connection
+            try:                               # nothing typed yet: a refusal is definitely not sent
+                pid, st = self.script(agent_id, P.insert, text, expect=prev and prev.get("content"))
+            except Refused as error:
+                return {"ok": False, "error": "no_tab_for_site:" + str(error), "delivery": "not_sent"}
+            if not st.get("ok"):
+                err = st.get("error") or ""
+                code = err if err.startswith("agent_unavailable:") else \
+                    "send_button_disabled_streaming" if err == "reply_in_progress" else "composer_or_send_button_missing"
+                return {"ok": False, "delivery": "not_sent", "detail": err, "error": code}   # nothing typed
+            before = st["user_turns"]
+            try:
+                self._call("press_key", {"pageId": pid, "key": "Enter"}, agent_id)
+            except Refused:
+                return {"ok": True, "delivery": "uncertain", "error": "submit_unconfirmed"}
         deadline = time.monotonic() + self.send_confirm_s
         while time.monotonic() < deadline:
             try:                               # the page may be navigating (new chat -> conversation)

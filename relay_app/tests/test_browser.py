@@ -2,6 +2,8 @@
 
 B1 only the bound agent's exact chat URL; missing or duplicate tabs are refused
 B2 tools outside the allowlist are refused before any call
+B8 V2 open_page: new_page only for the agent's own platform's new-chat / conversation URLs, in a
+   background tab, and the new tab is pinned to that agent
 B3 a reply is bound to our send only if the page's last user turn is our sent text
 B4 a refusal before anything is typed is "not sent" (never UNCERTAIN), and nothing is typed
 B5 the tab list shown to the user contains AI-platform tabs only
@@ -37,6 +39,10 @@ class FakeClient:
         if params["name"] == "list_pages":
             return {"content": [{"type": "text", "text": "\n".join(
                 ["## Pages"] + ["%d: %s" % (i, u) for i, u in enumerate(self.pages, 1)])}]}
+        if params["name"] == "new_page":
+            self.opened = params["arguments"]
+            self.pages.append(params["arguments"]["url"])
+            return {"content": [{"type": "text", "text": "ok"}]}
         if params["name"] == "evaluate_script":
             return {"content": [{"type": "text", "text": "```json\n%s\n```" % json.dumps(self.state)}]}
         return {"content": [{"type": "text", "text": "ok"}]}
@@ -59,10 +65,20 @@ class Tests(unittest.TestCase):
 
     def test_B2_tool_allowlist(self):
         b = browser([URL])
-        for tool in ("take_snapshot", "take_screenshot", "navigate_page", "list_network_requests", "new_page"):
+        for tool in ("take_snapshot", "take_screenshot", "navigate_page", "list_network_requests", "close_page"):
             with self.assertRaises(Refused):
                 b._call(tool, {}, "a1")
         self.assertEqual(b.client.calls, [])
+
+    def test_B8_open_page(self):
+        b = browser(["https://chatgpt.com/c/other"])
+        for url in ("https://muse.ai/", "https://chatgpt.com/settings", "https://evil.example/"):
+            with self.assertRaises(Refused):
+                b.open_page("a1", url)
+        self.assertNotIn("new_page", b.client.calls)
+        pid, loaded = b.open_page("a1", "https://chatgpt.com/")
+        self.assertEqual((pid, loaded, b.pins["a1"]), (2, "https://chatgpt.com/", 2))
+        self.assertEqual(b.client.opened, {"url": "https://chatgpt.com/", "background": True})
 
     def test_B3_reply_binding(self):
         log = os.path.join(tempfile.mkdtemp(), "d.jsonl")

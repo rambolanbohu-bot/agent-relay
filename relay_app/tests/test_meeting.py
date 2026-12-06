@@ -1,0 +1,391 @@
+"""V2 meeting router tests with a fake browser (synthetic agents; development aid only, not
+real-site evidence).
+
+M01 real-time two-way forwarding without rounds: originals with real sender and number, only
+    new messages per delivery (no history resend), >= 3 forwards each way
+M02 a message for a generating agent waits in its queue (shown as queued, never delivered) and
+    is merged with later ones into one delivery, one header per message, in order
+M03 an unknown delivery freezes only that agent; never re-sent; "it arrived" continues
+M04 human broadcast reaches both; human @ reaches only the named AI
+M05 host change: the new host gets the commands; a member's /final is ignored; the host's
+    /final saves a versioned final outcome (not approved) and ends the meeting
+M06 replace a member: history kept, the newcomer gets the intro and the originals
+M07 budget: normal exchange stops; "request final" still goes to the host; continue (+N)
+M08 restart while sending: the meeting is paused and that agent is uncertain (no resend)
+M09 pause while an AI is generating: its reply is recorded, forwarded only after resume
+M10 over-long reply: kept in full, the host is told to control length
+M11 Chinese full-text search over the meeting records
+M12 definitely-not-sent goes back to the queue and is retried; the chat being busy is waited for
+M13 crash between the consumption and its record: blocked, Recover records it from the ledger
+"""
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
+from relay_app import meeting as MT  # noqa: E402
+from relay_app import platforms as P  # noqa: E402
+from relay_app.engine import file_log  # noqa: E402
+from relay_app.registry import Registry  # noqa: E402
+from relay_app.search import Search  # noqa: E402
+
+ORIGIN = {"chatgpt": "https://chatgpt.com", "muse": "https://muse.ai", "claude": "https://claude.ai"}
+
+
+class FakeBrowser:
+    """Each agent answers its last delivery after `stream` streaming reads."""
+
+    def __init__(self, registry, reply=None, stream=None):
+        self.registry, self.reply = registry, reply or (lambda aid, text, n: "%s 的发言 %d" % (aid, n))
+        self.stream = stream or {}
+        self.pending, self.last, self.sends, self.opened = {}, {}, [], []
+        self.uncertain_once, self.not_sent, self.busy = set(), {}, {}
+        self.n = {}
+        self.lock = threading.Lock()
+        self.up = True
+
+    def connected(self):
+        return self.up
+
+    def open_page(self, aid, url):
+        self.opened.append((aid, url))
+        return len(self.opened), url
+
+    def unpin(self, aid):
+        pass
+
+    def page_id(self, aid, expect=None):
+        return 1
+
+    def write(self, cmd):
+        self.pending[cmd["nonce"]] = cmd
+
+    def wait(self, nonce, timeout):
+        cmd = self.pending.pop(nonce)
+        aid = cmd["site"]
+        origin = ORIGIN[self.registry.all()[aid]["platform"]]
+        if cmd["type"] == "send":
+            if self.busy.get(aid):
+                self.busy[aid] -= 1
+                return {"envelope": {"ok": False, "delivery": "not_sent", "error": "send_button_disabled_streaming"}}
+            if self.not_sent.get(aid):
+                self.not_sent[aid] -= 1
+                return {"envelope": {"ok": False, "delivery": "not_sent", "error": "no_tab_for_site:chat_tab_not_found"}}
+            with self.lock:
+                self.sends.append((aid, cmd["text"]))
+                self.n[aid] = self.n.get(aid, 0) + 1
+                self.last[aid] = {"nonce": nonce, "text": cmd["text"], "reads": 0,
+                                  "reply": self.reply(aid, cmd["text"], self.n[aid])}
+            if aid in self.uncertain_once:
+                self.uncertain_once.discard(aid)
+                return {"envelope": {"ok": True, "delivery": "uncertain", "origin": origin}}
+            return {"envelope": {"ok": True, "delivery": "message_sent", "message_id": "dom-" + nonce, "origin": origin}}
+        last = self.last.get(aid)
+        if not last or last["reply"] is None:
+            return {"envelope": {"found": False}}
+        last["reads"] += 1
+        streaming = last["reads"] <= self.stream.get(aid, 0)
+        return {"envelope": {"found": True, "content": last["reply"], "streaming": streaming,
+                             "reply_to_nonce": last["nonce"], "origin": origin}}
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="relay-m-")
+        self.platforms = P.load(None)
+        self.reg = Registry(self.dir, self.platforms)
+        self.reg.upsert({"id": "a-gpt", "platform": "chatgpt", "url": "https://chatgpt.com/", "name": "ChatGPT"})
+        self.reg.upsert({"id": "a-muse", "platform": "muse", "url": "https://muse.ai/", "name": "Muse"})
+        self.reg.upsert({"id": "a-claude", "platform": "claude", "url": "https://claude.ai/new", "name": "Claude"})
+        self.ms = []
+
+    def tearDown(self):
+        for m in self.ms:
+            m._stop_thread()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def make(self, fb=None, **kw):
+        M = MT.Meetings(self.dir, self.reg, self.platforms, poll_s=0.02, **kw)
+        if fb is not None:
+            M.set_browser(fb)
+        self.ms.append(M)
+        return M
+
+    def until(self, fn, timeout=15):
+        end = time.time() + timeout
+        while time.time() < end:
+            if fn():
+                return True
+            time.sleep(0.03)
+        self.fail("condition not reached")
+
+    def records(self):
+        return file_log.read_records(os.path.join(self.dir, "orchestrator", "state", "discussion.jsonl"))
+
+
+class Tests(Base):
+    def test_m01_realtime_two_way(self):
+        fb = FakeBrowser(self.reg)
+        M = self.make(fb)
+        mid = M.create("如何上线一款新 App？", ["a-gpt", "a-muse"], host="a-gpt", budget={"max_ai": 8, "chain": 50})
+        M.start(mid)
+        self.until(lambda: M.get(mid)["status"] == "budget")
+        sends = fb.sends
+        to_gpt = [t for a, t in sends if a == "a-gpt"]
+        to_muse = [t for a, t in sends if a == "a-muse"]
+        self.assertGreaterEqual(len([t for t in to_muse if "ChatGPT（主持人）" in t and "a-gpt 的发言" in t]), 3)
+        self.assertGreaterEqual(len([t for t in to_gpt if "Muse（成员）" in t and "a-muse 的发言" in t]), 3)
+        self.assertIn("【主持人指令】", to_gpt[0])                     # host intro once, with commands
+        self.assertNotIn("【主持人指令】", to_muse[0])
+        self.assertEqual(sum("【Agent Relay 会议】" in t for t in to_gpt), 1)
+        for i, t in enumerate(to_muse[1:], 2):                       # only the new message, no history
+            self.assertEqual(len(re.findall(r"【#\d+ ", t)), 1, t)
+            self.assertIn("a-gpt 的发言 %d" % i, t)
+            self.assertNotIn("a-gpt 的发言 %d" % (i - 1), t)
+        v = M.view(mid)
+        nos = [c["no"] for c in v["chat"]]
+        self.assertEqual(nos, sorted(nos))
+        self.assertEqual(len(set(t for _, t in sends)), len(sends))  # nothing sent twice
+        self.assertTrue(all(st == "delivered" for c in v["chat"] for a, st in c["to"].items() if c["kind"] == "reply"
+                            and c["no"] < v["chat"][-2]["no"]))
+        self.assertEqual(fb.opened, [("a-gpt", "https://chatgpt.com/"), ("a-muse", "https://muse.ai/")])
+        self.assertIsNotNone(v["latency"]["p95_s"])
+
+    def test_m02_queue_while_generating_and_merge(self):
+        fb = FakeBrowser(self.reg, stream={"a-muse": 10 ** 6})
+        M = self.make(fb)
+        mid = M.create("goal", ["a-gpt", "a-muse"], host="a-gpt", lang="en")
+        M.start(mid)
+        self.until(lambda: M.get(mid)["agents"]["a-muse"]["state"] == "generating")
+        no = M.say(mid, "human point A")
+        self.until(lambda: M.get(mid)["agents"]["a-gpt"]["state"] == "idle" and
+                   len([1 for a, _ in fb.sends if a == "a-gpt"]) == 2)
+        m = M.get(mid)
+        self.assertEqual(m["items"][str(no)]["to"]["a-muse"], "queued")   # never shown as delivered
+        self.assertEqual(M.view(mid)["agents"]["a-muse"]["state"], "generating")
+        self.until(lambda: len(M.get(mid)["queues"]["a-muse"]) == 2)
+        fb.stream["a-muse"] = 0
+        self.until(lambda: len([1 for a, _ in fb.sends if a == "a-muse"]) == 2)
+        merged = [t for a, t in fb.sends if a == "a-muse"][1]
+        heads = re.findall(r"\[#(\d+) ([^\]]+)\]", merged)
+        self.assertEqual([h[1].split(" ·")[0] for h in heads], ["User", "ChatGPT (host)"])
+        self.assertEqual([int(h[0]) for h in heads], sorted(int(h[0]) for h in heads))
+        self.assertIn("human point A", merged)
+
+    def test_m03_uncertain_freezes_one_agent(self):
+        fb = FakeBrowser(self.reg)
+        fb.uncertain_once.add("a-muse")
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        M.start(mid)
+        self.until(lambda: M.get(mid)["agents"]["a-muse"]["state"] == "uncertain")
+        n_muse = len([1 for a, _ in fb.sends if a == "a-muse"])
+        M.say(mid, "大家好")
+        self.until(lambda: len([1 for a, t in fb.sends if a == "a-gpt" and "大家好" in t]) == 1)
+        time.sleep(0.3)
+        self.assertEqual(len([1 for a, _ in fb.sends if a == "a-muse"]), n_muse)    # frozen, never re-sent
+        self.assertEqual(M.get(mid)["status"], "running")
+        M.resolve_uncertain(mid, "a-muse", True)
+        self.until(lambda: any(c["from"] == "a-muse" for c in M.view(mid)["chat"]))
+        self.assertEqual(len([1 for a, _ in fb.sends if a == "a-muse" and "【Agent Relay 会议】" in _]), 1)
+
+    def test_m04_human_broadcast_and_mention(self):
+        fb = FakeBrowser(self.reg, stream={"a-gpt": 10 ** 6})
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        M.start(mid)
+        no1 = M.say(mid, "所有人：请考虑成本")
+        no2 = M.say(mid, "@Muse 请评估风险")
+        m = M.get(mid)
+        self.assertEqual(sorted(m["items"][str(no1)]["to"]), ["a-gpt", "a-muse"])
+        self.assertEqual(list(m["items"][str(no2)]["to"]), ["a-muse"])
+        self.until(lambda: any(a == "a-muse" and "请评估风险" in t for a, t in fb.sends))
+        self.assertFalse(any(a == "a-gpt" and "请评估风险" in t for a, t in fb.sends))
+        recs = [r for r in self.records() if r.get("kind") == "user_input"]
+        self.assertEqual([r["no"] for r in recs], [no1, no2])
+
+    def test_m05_host_change_and_final(self):
+        def reply(aid, text, n):
+            if "请主持人在回复第一行写 /final" in text:
+                return "/final 上线方案\n## 方案\n先小范围试点。"
+            if aid == "a-gpt" and n == 2:
+                return "/final\n我想结束"                              # gpt is no longer host by then
+            return "%s 发言 %d" % (aid, n)
+        fb = FakeBrowser(self.reg, reply=reply)
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt", budget={"chain": 100, "max_ai": 100})
+        M.set_host(mid, "a-muse")
+        M.start(mid)
+        self.until(lambda: len([1 for a, _ in fb.sends if a == "a-gpt"]) >= 2)
+        self.until(lambda: any("ignored command" in e["text"] for e in M.get(mid)["events"]))
+        self.assertNotEqual(M.get(mid)["status"], "ended")
+        self.assertTrue(any(a == "a-muse" and "【主持人指令】" in t for a, t in fb.sends))
+        M.request(mid, "final")
+        self.until(lambda: M.get(mid)["status"] == "ended")
+        arts = M.get(mid)["artifacts"]
+        self.assertEqual([(a["kind"], a["version"], a["approved"], a["by"]) for a in arts], [("final", 1, False, "a-muse")])
+        self.assertIn("先小范围试点", arts[0]["content"])
+        self.assertEqual(arts[0]["title"], "上线方案")
+        M.approve(mid, arts[0]["id"])
+        self.assertTrue(M.get(mid)["artifacts"][0]["approved"])
+        self.assertTrue(any(r.get("kind") == "artifact" for r in self.records()))
+
+    def test_m06_replace_member_with_context(self):
+        fb = FakeBrowser(self.reg)
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt", budget={"max_ai": 3})
+        M.start(mid)
+        self.until(lambda: M.get(mid)["status"] == "budget" and
+                   all(s["state"] == "idle" for s in M.get(mid)["agents"].values()))
+        M.replace(mid, "a-muse", "a-claude")
+        M.extend_budget(mid, 2)
+        self.until(lambda: any(a == "a-claude" for a, _ in fb.sends))
+        first = next(t for a, t in fb.sends if a == "a-claude")
+        self.assertIn("【Agent Relay 会议】", first)
+        self.assertIn("a-muse 的发言 1", first)                         # originals of the old member kept
+        self.assertIn("Claude 替换 Muse 加入会议", first)
+        self.assertIn(("a-claude", "https://claude.ai/new"), fb.opened)
+        self.assertIn("a-muse", M.get(mid)["former"])
+
+    def test_m07_budget(self):
+        def reply(aid, text, n):
+            return "/final\n最终方案正文" if "/final" in text and "用户请求结束" in text else "%s %d" % (aid, n)
+        fb = FakeBrowser(self.reg, reply=reply)
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt", budget={"max_ai": 4})
+        M.start(mid)
+        self.until(lambda: M.get(mid)["status"] == "budget")
+        time.sleep(0.3)
+        m = M.get(mid)
+        self.assertEqual(m["ai_count"], 4)
+        n = len(fb.sends)
+        M.request(mid, "final")
+        self.until(lambda: M.get(mid)["status"] == "ended")
+        self.assertEqual(len(fb.sends), n + 1)
+        self.assertEqual(M.get(mid)["artifacts"][0]["kind"], "final")
+
+    def test_m07b_continue_and_chain(self):
+        fb = FakeBrowser(self.reg)
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt", budget={"chain": 3, "max_ai": 100})
+        M.start(mid)
+        self.until(lambda: M.get(mid)["status"] == "budget")
+        self.assertEqual(M.get(mid)["chain"], 3)
+        M.say(mid, "继续，但请聚焦成本")                                  # human resets the chain only
+        self.assertEqual(M.get(mid)["chain"], 0)
+        M.extend_budget(mid)
+        self.until(lambda: M.get(mid)["ai_count"] >= 5)
+
+    def test_m08_restart_while_sending(self):
+        fb = FakeBrowser(self.reg, stream={"a-gpt": 10 ** 6, "a-muse": 10 ** 6})
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        M.start(mid)
+        self.until(lambda: M.get(mid)["agents"]["a-gpt"]["state"] == "generating")
+        M._stop_thread()
+        # simulate a crash after the send_intent of a delivery to muse, before its outcome
+        nonce = "deadbeef00000001"
+        M.say(mid, "x")
+        m = M.get(mid)
+        m["agents"]["a-muse"].update(state="sending", inflight={"nonce": nonce, "text": "T", "items": [m["next_no"] - 1]})
+        M._save(m)
+        file_log.send_intent(M.log_path, mid, "m-" + nonce, nonce, MT.E._sha("T"), 1, extra={"site": "a-muse"})
+        M2 = self.make(fb)
+        m2 = M2.get(mid)
+        self.assertEqual(m2["status"], "paused")
+        self.assertEqual(m2["agents"]["a-muse"]["state"], "uncertain")
+        self.assertEqual(m2["agents"]["a-gpt"]["state"], "generating")
+        M2.resolve_uncertain(mid, "a-muse", False)
+        self.assertEqual(M2.get(mid)["agents"]["a-muse"]["state"], "idle")
+        self.assertEqual(M2.get(mid)["queues"]["a-muse"][0], m["next_no"] - 1)
+
+    def test_m09_pause_while_generating(self):
+        fb = FakeBrowser(self.reg, stream={"a-gpt": 15})
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        M.start(mid)
+        self.until(lambda: M.get(mid)["agents"]["a-gpt"]["state"] == "generating")
+        M.pause(mid)
+        self.until(lambda: any(c["from"] == "a-gpt" for c in M.view(mid)["chat"]))
+        time.sleep(0.3)
+        self.assertFalse(any(a == "a-muse" for a, _ in fb.sends))
+        c = next(c for c in M.view(mid)["chat"] if c["from"] == "a-gpt")
+        self.assertEqual(c["to"], {"a-muse": "queued"})
+        M.start(mid)
+        self.until(lambda: any(a == "a-muse" for a, _ in fb.sends))
+        self.assertEqual(len([1 for a, _ in fb.sends if a == "a-muse"]), 1)
+
+    def test_m10_long_reply(self):
+        long = "长" * 900
+        fb = FakeBrowser(self.reg, reply=lambda aid, t, n: long if aid == "a-muse" and n == 1 else "%s %d" % (aid, n))
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        M.start(mid)
+        self.until(lambda: len([1 for a, _ in fb.sends if a == "a-gpt"]) >= 2)
+        to_host = [t for a, t in fb.sends if a == "a-gpt"][1]
+        self.assertIn(long, to_host)                                 # never truncated
+        self.assertIn("超过约定的 500 字", to_host)
+
+    def test_m11_search(self):
+        fb = FakeBrowser(self.reg, reply=lambda aid, t, n: "我们建议采用灰度发布策略 %d" % n)
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt", budget={"max_ai": 2})
+        M.start(mid)
+        self.until(lambda: M.get(mid)["status"] == "budget")
+        s = Search(self.dir, M.log_path, file_log)
+        hits = s.query("灰度发布")
+        self.assertTrue(hits and all(h["meeting"] == mid for h in hits))
+        self.assertTrue(s.query("灰度"))                              # 2 chars: LIKE fallback
+        os.remove(s.path)                                            # rebuildable from the ledger
+        self.assertTrue(Search(self.dir, M.log_path, file_log).query("发布策略"))
+
+    def test_m12_not_sent_and_busy(self):
+        fb = FakeBrowser(self.reg)
+        fb.busy["a-gpt"] = 1
+        fb.not_sent["a-muse"] = 1
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt", budget={"max_ai": 2})
+        M.start(mid)
+        self.until(lambda: M.get(mid)["status"] == "budget", timeout=25)
+        self.assertEqual(len([1 for a, _ in fb.sends if a == "a-muse"]), 1)
+        self.assertEqual(M.get(mid)["agents"]["a-muse"]["state"], "idle")
+
+    def test_m13_recover(self):
+        fb = FakeBrowser(self.reg, stream={"a-gpt": 10 ** 6})
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        M.start(mid)
+        self.until(lambda: M.get(mid)["agents"]["a-gpt"]["state"] == "generating")
+        M._stop_thread()
+        orig = M._store_reply
+
+        def crash(*a, **k):
+            raise RuntimeError("crash")
+        M._store_reply = crash
+        fb.stream["a-gpt"] = 0
+        try:
+            M._poll(mid, "a-gpt")
+        except RuntimeError:
+            pass
+        M._store_reply = orig
+        self.assertTrue(M.blockers(mid))
+        res = M.adapter.read_latest("a-gpt", mid)
+        self.assertEqual(res.get("error"), "manual_recovery_required")
+        done = M.recover(mid)
+        self.assertEqual(len(done), 1)
+        self.assertFalse(M.blockers(mid))
+        c = [c for c in M.view(mid)["chat"] if c["from"] == "a-gpt"]
+        self.assertEqual(len(c), 1)
+        self.assertEqual(c[0]["to"], {"a-muse": "queued"})
+        self.assertEqual(len([1 for a, _ in fb.sends if a == "a-gpt"]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
