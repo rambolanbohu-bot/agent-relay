@@ -60,6 +60,7 @@ class App:
         self.browser = Browser(self.meetings.agent_views, self.platforms, self.meetings.log_path, file_log,
                                rebind=self.meetings.rebind)
         self.search = Search(data_dir, self.meetings.log_path, file_log)
+        self.browser.load_drafts(os.path.join(data_dir, "drafts.json"))   # Relay's own unsent drafts + owner
         self._apply_browser_settings()
         self.token = secrets.token_urlsafe(24)
         self.connecting = False
@@ -233,6 +234,12 @@ class App:
             return {"agent": agent}
         elif parts == ["platforms"]:
             return self.add_compatible_platform(body)
+        elif parts == ["inspect"]:                     # read-only page structure (Settings -> Diagnostics)
+            if not self.browser.connected():
+                raise UserError("not_connected", "connect Chrome first")
+            mid = self.meetings.active
+            agents = [body["agent"]] if body.get("agent") else (self.meetings.get(mid)["members"] if mid else [])
+            return {"meeting": mid, "pages": [self.browser.inspect(a) for a in agents]}
         elif parts[:1] == ["agents"] and len(parts) == 2 and body.get("delete"):
             self.registry.delete(parts[1])
         elif parts == ["meetings"]:
@@ -299,7 +306,8 @@ class App:
             b = self.browser
             return {"focus_audit": b.focus_audit, "submit_mode": b.submit_mode, "focus_log": b.focus_log[-100:],
                     "last_submit": b.last_submit, "completion": b.last_completion,
-                    "delivery_log": b.delivery_log[-100:], "build": self.build,
+                    "delivery_log": b.delivery_log[-100:], "build": self.build, "last_fill": b.last_fill,
+                    "drafts": [{k: d.get(k) for k in ("agent", "meeting", "nonce", "t")} for d in b.drafts],
                     "completion_log": b.completion_log[-100:], "errors": self.meetings.error_log[-20:],
                     "browser_events": b.events[-50:], "storage_error": self.meetings.storage_error,
                     "connected": b.connected()}

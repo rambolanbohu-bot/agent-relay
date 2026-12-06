@@ -384,6 +384,19 @@ class Delivery(unittest.TestCase):
         b = self.b({"user_turns": 4, "last_user": short, "composer_empty": True})
         self.assertEqual(b.verify_delivery("a1", ours, before=None), (None, "newest_user_message_differs"))
 
+    def test_D07_drafts_persist_with_owner(self):
+        path = os.path.join(tempfile.mkdtemp(), "drafts.json")
+        b = browser([URL])
+        b.load_drafts(path)
+        b._remember_draft("a1", "abc", {"nonce": "n1", "session_id": "M-1"})
+        b2 = browser([URL])
+        b2.load_drafts(path)                                    # after a restart
+        self.assertEqual([(d["agent"], d["hash"], d["meeting"], d["nonce"]) for d in b2.drafts], [("a1", "abc", "M-1", "n1")])
+        b2._forget_draft("a1", "abc")
+        b3 = browser([URL])
+        b3.load_drafts(path)
+        self.assertEqual(b3.drafts, [])
+
     def test_D05_other_new_message_is_not_ours(self):
         b = self.b({"user_turns": 4, "last_user": "the user typed something else", "composer_empty": True})
         self.assertEqual(b.verify_delivery("a1", "our text", before=3), (None, "newest_user_message_differs"))

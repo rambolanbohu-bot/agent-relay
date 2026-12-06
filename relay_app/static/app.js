@@ -307,6 +307,9 @@ $("#s-disconnect").onclick = async () => { await api("/api/disconnect", {}); awa
 $("#s-auto").onchange = () => api("/api/settings", {auto_connect: $("#s-auto").checked}).then(refresh);
 $("#s-audit").onchange = () => api("/api/settings", {focus_audit: $("#s-audit").checked}).then(refresh);
 $("#s-submit").onchange = () => api("/api/settings", {submit_mode: $("#s-submit").value}).then(refresh);
+$("#s-inspect").onclick = async () => {
+  try { const d = await api("/api/inspect", {}); $("#s-diag-out").classList.remove("hidden"); $("#s-diag-out").textContent = JSON.stringify(d, null, 1); }
+  catch (e) { alert(e.message); } };
 $("#s-diag").onclick = async () => { const d = await api("/api/diagnostics"); $("#s-diag-out").classList.remove("hidden");
   $("#s-diag-out").textContent = JSON.stringify(d, null, 1); };
 $("#s-launch").onchange = () => api("/api/settings", {launch_chrome: $("#s-launch").checked}).then(refresh);

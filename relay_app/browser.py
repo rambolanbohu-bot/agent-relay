@@ -163,7 +163,7 @@ class Browser:
         self.last_submit, self.last_completion, self.completion_log = {}, {}, []
         self.delivery_log = []
         self._stable, self.extra_stable_s = {}, 4.0
-        self.last_fill, self.own_unsent = {}, {}
+        self.last_fill, self.drafts, self.drafts_path = {}, [], None
         self.submit_wait_s = 15.0
 
     # -- connection ------------------------------------------------------------------
@@ -451,26 +451,29 @@ class Browser:
         prev = self._last_sent(agent_id, cmd.get("session_id"))
         with self._lock:                       # insert + Enter are one step on the shared MCP connection
             # stages 1-3 in the page: check what the box holds, fill, verify (nothing submitted yet)
-            own = self.own_unsent.get(agent_id, [])
+            own = [d["hash"] for d in self.drafts if d["agent"] == agent_id]
             try:
-                pid, st = self.script(agent_id, P.insert, {"text": text, "own": own},
+                pid, st = self.script(agent_id, P.insert, {"text": text, "own": own, "nonce": cmd["nonce"]},
                                       expect=prev and prev.get("content"))
             except Refused as error:
                 return {"ok": False, "error": "no_tab_for_site:" + str(error), "delivery": "not_sent"}
             diag = {k: st.get(k) for k in ("stage", "method", "match", "composer_kind", "expected_len", "expected_hash",
-                                           "actual_len", "actual_hash", "send_button", "composer_reason")}
+                                           "actual_len", "actual_hash", "send_button", "composer_reason", "composer_pick",
+                                           "composer_candidates", "composer_tag", "composer_id", "composer_testid",
+                                           "dom_len", "visible_len", "editor_len")}
             self.last_fill[agent_id] = dict(diag, nonce=cmd["nonce"], ok=bool(st.get("ok")), error=st.get("error"),
                                             t=time.time())
             if not st.get("ok"):
                 err = st.get("error") or ""
-                if err == "composer_fill_mismatch" and st.get("own_hash"):
-                    # our own text stays in the box: remembered so the next try may replace it
-                    # (and only it); a user's draft is never in this list
-                    self.own_unsent[agent_id] = (own + [st["own_hash"]])[-5:]
+                if st.get("own_hash"):
+                    # our own text stays in the box: remembered (with its meeting and transaction) so
+                    # a later try may replace it, and only it; a user's draft is never in this list
+                    self._remember_draft(agent_id, st["own_hash"], cmd)
                 code = err if err.startswith("agent_unavailable:") or err in (
                     "unsupported_chat_page", "composer_has_other_text") else \
                     "send_button_disabled_streaming" if err in ("reply_in_progress", "composer_not_ready") \
-                    else "composer_input_not_accepted" if err in ("composer_fill_mismatch", "composer_fill_empty") \
+                    else "composer_input_not_accepted" if err in ("composer_fill_mismatch", "composer_fill_empty",
+                                                                  "composer_fill_not_visible", "editor_state_mismatch") \
                     else "composer_or_send_button_missing"
                 self._delivery(agent_id, cmd["nonce"], "not_sent:%s:%s" % (st.get("stage") or "precheck", err), diag)
                 return {"ok": False, "delivery": "not_sent", "detail": err, "error": code}   # nothing submitted
@@ -487,7 +490,7 @@ class Browser:
             out = self._click_send(agent_id, cmd, text, pid, before)
             if out is not None:
                 return out                     # not submitted: definitely not sent
-        self.own_unsent.pop(agent_id, None)    # submitted: from now on only background checks decide
+        self._forget_draft(agent_id, P_loose_hash(text))   # submitted: only background checks decide now
         deadline = time.monotonic() + self.send_confirm_s
         while time.monotonic() < deadline:
             try:                               # the page may be navigating (new chat -> conversation)
@@ -504,6 +507,55 @@ class Browser:
         self._delivery(agent_id, cmd["nonce"], "unconfirmed_after_%ds" % self.send_confirm_s, self._why_unconfirmed(agent_id, text, before))
         return {"ok": True, "delivery": "uncertain", "error": "send_unconfirmed"}   # never resent automatically
 
+    # -- Relay's own unsent drafts: persisted with their owner (meeting, transaction) ---------
+    def load_drafts(self, path):
+        self.drafts_path = path
+        try:
+            with open(path, encoding="utf-8") as f:
+                self.drafts = [d for d in json.load(f) if time.time() - d.get("t", 0) < 7 * 86400]
+        except (OSError, ValueError):
+            self.drafts = []
+
+    def _save_drafts(self):
+        if self.drafts_path:
+            from . import storage
+            try:
+                storage.write_json(self.drafts_path, self.drafts)
+            except OSError:
+                pass
+
+    def _remember_draft(self, agent_id, h, cmd):
+        """A text Agent Relay itself left unsent in this agent's box (content-free: loose hash)."""
+        self.drafts = [d for d in self.drafts if not (d["agent"] == agent_id and d["hash"] == h)]
+        self.drafts.append({"agent": agent_id, "hash": h, "meeting": cmd.get("session_id"), "nonce": cmd["nonce"],
+                            "t": time.time()})
+        self.drafts = self.drafts[-50:]
+        self._save_drafts()
+
+    def _forget_draft(self, agent_id, h):
+        n = len(self.drafts)
+        self.drafts = [d for d in self.drafts if not (d["agent"] == agent_id and d["hash"] == h)]
+        if len(self.drafts) != n:
+            self._save_drafts()
+
+    def inspect(self, agent_id):
+        """Read-only diagnostics of the agent's bound chat page over the EXISTING connection:
+        binding (page id, URL match, duplicate tabs) and the page structure (P.inspect)."""
+        a, cfg = self._agent(agent_id)
+        pages = dict(self.pages())
+        pin = self.pins.get(agent_id)
+        out = {"agent": agent_id, "bound_page": pin, "pinned_url_matches": pin is not None and pages.get(pin) == a["url"],
+               "tabs_with_bound_url": sum(1 for u in pages.values() if u == a["url"]),
+               "bound_path": (P.split_url(a["url"])[1] or "")[:80]}
+        try:
+            pid = self.page_id(agent_id)
+        except Refused as error:
+            out["error"] = str(error)
+            return out
+        out["page"] = pid
+        out["structure"] = _json_of(self._call("evaluate_script", {"pageId": pid, "function": P.inspect(cfg)}, agent_id))
+        return out
+
     def _click_send(self, agent_id, cmd, text, pid, before):
         """Wait (bounded) for the send button to render and become usable after the fill, then
         click it from page JavaScript. The click script re-checks the reply state and that the box
@@ -515,7 +567,7 @@ class Browser:
         while True:
             polls += 1
             try:
-                _, sub = self.script(agent_id, P.submit, {"text": text})
+                _, sub = self.script(agent_id, P.submit, {"text": text, "nonce": cmd["nonce"]})
             except Refused as error:
                 sub = {"clicked": False, "reason": "tab:" + str(error)[:60]}
                 break
@@ -545,10 +597,12 @@ class Browser:
         # remembered as our own, so the next try reuses (or replaces) it instead of typing twice.
         self.last_submit[agent_id] = dict(info, method="not_submitted")
         self.last_fill.setdefault(agent_id, {}).update(nonce=cmd["nonce"], ok=False, error="send_" + reason)
-        if reason.startswith("button_"):
-            self.own_unsent[agent_id] = (self.own_unsent.get(agent_id, []) + [P_loose_hash(text)])[-5:]
+        if reason.startswith("button_") or reason == "composer_changed":
+            self._remember_draft(agent_id, P_loose_hash(text), cmd)
         self._delivery(agent_id, cmd["nonce"], "not_sent:submit:" + reason,
                        {k: info[k] for k in ("wait_ms", "polls", "candidates")})
+        if reason == "composer_changed":   # not the box we filled: never click into another one
+            return {"ok": False, "delivery": "not_sent", "detail": reason, "error": "composer_input_not_accepted"}
         if reason == "content_changed":
             return {"ok": False, "delivery": "not_sent", "detail": reason, "error": "composer_has_other_text"}
         if reason == "composer_empty":     # something emptied the box although we did not submit

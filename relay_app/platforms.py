@@ -27,7 +27,7 @@ UNAVAILABLE = [
 BUILTIN = {
     "chatgpt": {"name": "ChatGPT", "hosts": ["chatgpt.com"], "verified": False,
                 "new_chat": [r"^/(\?.*)?$", r"^/g/[^/]+/?(\?.*)?$"], "chat": [r"^/c/[\w-]+", r"^/g/[^/]+/c/[\w-]+"],
-                "composer": ["#prompt-textarea", "form textarea", "[contenteditable='true']"],
+                "composer": ["#prompt-textarea", "form textarea", "[contenteditable='true']"], "strict_composer": True,
                 "stop": ["button[data-testid='stop-button']", "button[aria-label='Stop']",
                          "button[aria-label='Stop generating']", "button[aria-label='停止']",
                          "button[aria-label='停止生成']"],
@@ -147,12 +147,25 @@ _COMMON = r"""
     for (const s of sels) for (const e of document.querySelectorAll(s)) if (!seen.has(e)) { seen.add(e); out.push(e); }
     return out.sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1); };
   const text = (e) => (e.innerText || e.textContent || '').trim();
-  const composer = () => {
-    if (!STRICT) return q(COMPOSER);
-    const visible = turns(COMPOSER).filter(e => e.getClientRects().length && !e.disabled &&
-      e.getAttribute('aria-disabled') !== 'true' && !e.readOnly && getComputedStyle(e).visibility === 'visible');
-    return visible.length === 1 ? visible[0] : null;
+  // strict platforms: every selector match is a CANDIDATE; only a visible, sized, editable box
+  // outside sidebars and message turns counts, the innermost of nested editors; exactly one must
+  // remain (none or several: no box, nothing is typed)
+  const editable = (e) => (e.tagName === 'TEXTAREA' || e.tagName === 'INPUT') ? !e.disabled && !e.readOnly : e.isContentEditable;
+  const pickComposer = () => {
+    const all = turns(COMPOSER), msgs = turns(USER).concat(turns(ASSISTANT));
+    const info = all.map((e) => { const r = e.getBoundingClientRect();
+      const why = !shown(e) ? 'hidden' : (r.width < 20 || r.height < 10) ? 'too_small'
+        : (e.disabled || e.getAttribute('aria-disabled') === 'true') ? 'disabled' : !editable(e) ? 'not_editable'
+        : e.closest('nav, aside') ? 'in_sidebar' : msgs.some((t) => t.contains(e)) ? 'in_message' : null;
+      return {e, why, sel: COMPOSER.findIndex((s) => e.matches(s))}; });
+    let ok = info.filter((x) => !x.why);
+    ok = ok.filter((x) => !ok.some((y) => y !== x && x.e.contains(y.e)));
+    return {el: ok.length === 1 ? ok[0].e : null, reason: ok.length === 1 ? 'unique_valid' : ok.length ? 'ambiguous' : 'no_valid',
+            info, valid: ok.length};
   };
+  const composer = () => STRICT ? pickComposer().el : q(COMPOSER);
+  // the box filled in this transaction (kept in the page's JS memory, not in the DOM)
+  const RELAY = Symbol.for('agentRelay.composer');
   // an element the user could actually see (not display:none / hidden / aria-hidden / inert /
   // zero-size / opacity 0). Layout is computed for background and minimised tabs too, so this
   // does not depend on the tab being in front.
@@ -169,7 +182,7 @@ _COMMON = r"""
   // a stop button counts only if it is visible, enabled and in the composer's control area
   // (or, on a site without a composer form, outside nav / sidebars / message turns)
   const stopInfo = () => {
-    const c = q(COMPOSER);
+    const c = composer();
     const area = c && (c.closest('form') || c.closest('[class*="composer" i]'));
     const all = turns(STOP);
     let visible = 0, enabled = 0, active = 0, selector = null;
@@ -198,7 +211,7 @@ _COMMON = r"""
   const SEND_RE = /send|发送|submit|提交/i;
   const NOT_SEND_RE = /voice|语音|dictat|听写|speech|attach|附件|upload|上传|stop|停止|添加|plus|search|搜索|model|模型|tool|工具/i;
   const sendCandidates = () => {
-    const c = q(COMPOSER), area = c && (c.closest('form') || c.closest('[class*="composer" i]'));
+    const c = composer(), area = c && (c.closest('form') || c.closest('[class*="composer" i]'));
     const seen = new Set(), list = [];
     SEND.forEach((s, i) => { for (const e of document.querySelectorAll(s)) if (!seen.has(e)) { seen.add(e); list.push({el: e, sel: 's' + i}); } });
     if (area) for (const e of area.querySelectorAll('button, [role="button"]')) {
@@ -212,12 +225,16 @@ _COMMON = r"""
   };
   const sendSummary = (list) => list.slice(0, 8).map((x) => ({sel: x.sel, visible: x.visible, enabled: x.enabled,
                                                               testid: x.el.getAttribute('data-testid') || null}));
+  const editorText = (c) => { try { const d = c.pmViewDesc && c.pmViewDesc.node; return d ? d.textContent : null; }
+                              catch (e) { return null; } };
   const sendState = () => { const l = sendCandidates();
     return !l.length ? 'missing' : l.some((x) => x.enabled) ? 'enabled' : l.some((x) => x.visible) ? 'disabled' : 'hidden'; };
   const fnv = (s) => { let h = 0x811c9dc5; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
     return (h >>> 0).toString(16); };
   // why the message box cannot take the next message (diagnostics; null = ready)
   const composerState = () => {
+    if (STRICT) { const p = pickComposer(); if (p.el) return usable(p.el) ? null : 'disabled';
+                  return p.reason === 'ambiguous' ? 'ambiguous' : p.info.length ? (p.info[0].why || 'unknown') : 'missing'; }
     const all = turns(COMPOSER);
     if (!all.length) return 'missing';
     if (all.some((e) => shown(e) && usable(e) && !e.readOnly && e.getAttribute('contenteditable') !== 'false')) return null;
@@ -293,6 +310,11 @@ def insert(cfg, arg):
     browser's own editing command, so multi-line text is not submitted early."""
     return _fn(cfg, """
   const c = composer();
+  if (!c && STRICT) {                                       // no uniquely valid box: nothing is typed
+    const p = pickComposer(), dis = p.info.filter((x) => x.why === 'disabled');
+    if (!p.valid && dis.length === 1) return {ok: false, error: 'composer_not_ready', composer_reason: 'disabled'};
+    return {ok: false, error: 'unsupported_chat_page', composer_pick: p.reason, composer_candidates: p.info.length};
+  }
   if (!c || !recognizable()) return {ok: false, error: 'unsupported_chat_page'};
   // only clear-cut states of the box we would type into (a box that merely looks hidden to the
   // readiness heuristic is still tried: the typed text is verified below and after submit)
@@ -305,9 +327,14 @@ def insert(cfg, arg):
   const T = typeof arg === 'string' ? arg : arg.text, OWN = (arg && arg.own) || [];
   const rich = c.value === undefined;
   const val = () => (c.value !== undefined ? c.value : text(c)) || '';
-  const diag = (stage, method) => ({stage, method, composer_kind: rich ? 'contenteditable' : 'textarea',
-    expected_len: T.length, expected_hash: fnv(nrm(T)), actual_len: val().length, actual_hash: fnv(nrm(val())),
-    send_button: sendState()});
+  const pick = STRICT ? pickComposer() : null;
+  const diag = (stage, method) => { const ed = rich ? editorText(c) : null;
+    return {stage, method, composer_kind: rich ? 'contenteditable' : 'textarea',
+      composer_pick: pick ? pick.reason : 'first_match', composer_candidates: pick ? pick.info.length : null,
+      composer_tag: c.tagName.toLowerCase(), composer_id: c.id || null, composer_testid: c.getAttribute('data-testid'),
+      expected_len: T.length, expected_hash: fnv(nrm(T)), actual_len: val().length, actual_hash: fnv(nrm(val())),
+      dom_len: (c.value !== undefined ? c.value : c.textContent || '').length, visible_len: rich ? (c.innerText || '').length : val().length,
+      editor_len: ed === null ? null : ed.length, send_button: sendState()}; };
   const ok = (m) => m === 'exact' || m === 'compact' || (m === 'loose' && rich);
   // stage 1: what is already in the box
   let stage = 'fill';
@@ -340,10 +367,17 @@ def insert(cfg, arg):
       set.call(c, T); c.dispatchEvent(new Event('input', {bubbles: true})); method = 'value';
     }
   }
-  // stage 3: verify the box holds exactly this text (same rule as everywhere else)
+  // stage 3: verify the box holds exactly this text (same rule as everywhere else), and for a rich
+  // editor that the text is also visibly rendered and in the editor's own document when readable
   const m = cmp(val(), T);
   if (!ok(m)) return Object.assign({ok: false, error: val().trim() ? 'composer_fill_mismatch' : 'composer_fill_empty',
                                     match: m, own_hash: val().trim() ? fnv(loose(val())) : null}, diag(stage, method));
+  if (rich && !(c.innerText || '').trim())
+    return Object.assign({ok: false, error: 'composer_fill_not_visible', own_hash: fnv(loose(val()))}, diag(stage, method));
+  const ed = rich ? editorText(c) : null;
+  if (ed !== null && loose(ed) !== loose(T))
+    return Object.assign({ok: false, error: 'editor_state_mismatch', own_hash: fnv(loose(val()))}, diag(stage, method));
+  if (arg && arg.nonce) window[RELAY] = {nonce: arg.nonce, ref: new WeakRef(c)};
   return Object.assign({ok: true, match: m, user_turns: turns(USER).length, origin: location.origin}, diag(stage, method));""", arg)
 
 
@@ -391,7 +425,7 @@ def hide_file_input(cfg, arg):
 def clear_if(cfg, arg):
     """Empty the message box only if its normalised text hashes to arg (our proven-unsent text)."""
     return _fn(cfg, """
-  const c = q(COMPOSER);
+  const c = composer();
   if (!c) return {cleared: false};
   const val = () => (c.value !== undefined ? c.value : text(c)) || '';
   if (fnv(nrm(val())) !== arg) return {cleared: false};
@@ -403,6 +437,35 @@ def clear_if(cfg, arg):
     set.call(c, ''); c.dispatchEvent(new Event('input', {bubbles: true}));
   }
   return {cleared: !val().trim()};""", arg)
+
+
+def inspect(cfg, arg=None):
+    """READ-ONLY structure of the bound chat page for diagnostics: message-box candidates (tag, id,
+    role, test id, contenteditable, visible, size, editable, text length + hash, container), the
+    chosen box and why, and send / voice button candidates. No text, no typing, no clicks."""
+    return _fn(cfg, """
+  const desc = (e) => { const r = e.getBoundingClientRect(), f = e.closest('form');
+    return {tag: e.tagName.toLowerCase(), id: e.id || null, role: e.getAttribute('role'), testid: e.getAttribute('data-testid'),
+            aria_label: e.getAttribute('aria-label'), contenteditable: e.getAttribute('contenteditable'),
+            visible: shown(e), width: Math.round(r.width), height: Math.round(r.height),
+            editable: editable(e) && usable(e), text_len: ((e.value !== undefined ? e.value : e.innerText) || '').length,
+            text_hash: fnv(nrm((e.value !== undefined ? e.value : e.innerText) || '')),
+            editor_len: (() => { const t = editorText(e); return t === null ? null : t.length; })(),
+            container: f ? {tag: 'form', id: f.id || null, testid: f.getAttribute('data-testid')} : null}; };
+  const p = pickComposer(), chosen = composer();
+  const area = chosen && (chosen.closest('form') || chosen.closest('[class*="composer" i]'));
+  const buttons = area ? [...area.querySelectorAll('button, [role="button"]')] : [];
+  const sends = sendCandidates();
+  return {strict: STRICT, composer_candidates: p.info.map((x) => Object.assign(desc(x.e), {selector: x.sel, rejected: x.why})),
+          chosen: chosen ? Object.assign(desc(chosen), {reason: STRICT ? p.reason : 'first_match'}) : null,
+          chosen_reason: STRICT ? p.reason : (chosen ? 'first_match' : 'missing'),
+          send_candidates: sends.map((x) => ({sel: x.sel, tag: x.el.tagName.toLowerCase(), id: x.el.id || null,
+                                               testid: x.el.getAttribute('data-testid'), aria_label: x.el.getAttribute('aria-label'),
+                                               visible: x.visible, enabled: x.enabled, in_composer_area: !!(area && area.contains(x.el))})),
+          area_buttons: buttons.slice(0, 15).map((e) => ({tag: e.tagName.toLowerCase(), id: e.id || null,
+                                                         testid: e.getAttribute('data-testid'), aria_label: e.getAttribute('aria-label'),
+                                                         type: e.getAttribute('type'), visible: shown(e), enabled: usable(e)})),
+          stop: stopInfo(), visibility: document.visibilityState, ready_state: document.readyState};""")
 
 
 def submit(cfg, arg=None):
@@ -418,6 +481,9 @@ def submit(cfg, arg=None):
   const c = composer();
   if (T != null) {
     if (!c) return {clicked: false, reason: 'composer_missing', candidates: cands};
+    const rec = window[RELAY];
+    if (STRICT && arg.nonce && !(rec && rec.nonce === arg.nonce && rec.ref.deref() === c))
+      return {clicked: false, reason: 'composer_changed', candidates: cands};
     const rich = c.value === undefined, v = (c.value !== undefined ? c.value : text(c)) || '';
     if (!v.trim()) return {clicked: false, reason: 'composer_empty', candidates: cands};
     const m = cmp(v, T);
@@ -448,7 +514,7 @@ def state(cfg, arg=None):
   const replies = after.filter((a) => !after.some((b) => b !== a && b.contains(a)));
   const choiceRequired = MULTIPLE_ANSWERS && replies.length > 1;
   const reply = choiceRequired ? null : replies.at(-1);
-  const c = q(COMPOSER);
+  const c = composer();
   const strip = (t) => t && STRIP_USER_LABEL ? t.replace(/^(?:You|你)\\s*[:：]\\s*/i, '') : t;
   const rawUser = lastUser ? text(lastUser) : null;
   const userText = strip(rawUser);     // Muse includes the speaker label in its visible bubble

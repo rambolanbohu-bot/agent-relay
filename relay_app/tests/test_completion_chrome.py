@@ -12,6 +12,9 @@ F03 the user's own draft in the box: refused, draft untouched     F04 this trans
 F05 Relay's own earlier unsent text: replaced by the new text     F06 an editor that changes the text: mismatch with lengths / hashes
 S01 the send button renders only 1.5 s after the fill (a voice button before): waited for, clicked, delivered, no Enter
 S02 a send button found by its label inside the form (no test id)    S03 no send button ever: not sent, no Enter, text kept
+K01 hidden fallback textarea + visible editor: only the visible editor is filled and sent
+K02 two visible editable boxes: ambiguous, nothing typed anywhere      K03 read-only inspection of the page structure
+K04 the filled box was replaced before the click: no click             K05 editor document differs from the DOM text: refused
 
 Skipped when Chrome or the MCP server is not available (RELAY_TEST_CHROME=<chrome binary>).
 """
@@ -43,6 +46,11 @@ POST = ("<script>const e=document.getElementById('prompt-textarea');document.get
         "ev.preventDefault();const d=document.createElement('div');d.setAttribute('data-user-message-bubble','true');"
         "const t=document.createElement('div');t.setAttribute('data-search-result-target','');t.textContent=e.value;d.appendChild(t);"
         "document.querySelector('main').appendChild(d);e.value='';});</script>")
+POSTCE = ("<script>const e=document.getElementById('%s');e.addEventListener('paste',(ev)=>{ev.preventDefault();"
+          "e.textContent=ev.clipboardData.getData('text/plain');});document.getElementById('%s').addEventListener('click',(ev)=>{"
+          "ev.preventDefault();const d=document.createElement('div');d.setAttribute('data-user-message-bubble','true');"
+          "const t=document.createElement('div');t.setAttribute('data-search-result-target','');t.textContent=e.innerText;"
+          "d.appendChild(t);document.querySelector('main').appendChild(d);e.textContent='';});</script>")
 LAZY = ("<script>const e=document.getElementById('prompt-textarea');e.addEventListener('input',()=>{setTimeout(()=>{"
         "document.getElementById('slot').innerHTML='<button data-testid=\"send-button\" id=\"sb\">S</button>';"
         "document.getElementById('sb').addEventListener('click',(ev)=>{ev.preventDefault();const d=document.createElement('div');"
@@ -84,6 +92,17 @@ PAGES = {
                 POST % "go"),
     "s_none": ("", '<form><textarea id="prompt-textarea"></textarea>'
                '<button data-testid="composer-speech-button" aria-label="Start voice">V</button></form>', ""),
+    # message-box identification fixtures (K01-K05)
+    "k_hidden": ("", '<form><textarea id="prompt-textarea" style="display:none"></textarea>'
+                 '<div contenteditable="true" class="ProseMirror" id="pm"></div><button data-testid="send-button" id="kb">S</button></form>',
+                 POSTCE % ("pm", "kb")),
+    "k_two": ("", '<form><div contenteditable="true" id="a"></div></form><section><div contenteditable="true" id="b"></div></section>', ""),
+    "k_swap": ("", '<form id="kf"><textarea id="prompt-textarea"></textarea><button data-testid="send-button" id="ks">S</button></form>',
+               "<script>const f=document.getElementById('kf');f.querySelector('textarea').addEventListener('input',()=>{setTimeout(()=>{"
+               "const n=document.createElement('textarea');n.id='prompt-textarea';n.value=f.querySelector('textarea').value;"
+               "f.replaceChild(n,f.querySelector('textarea'));},50);});</script>" + POST % "ks"),
+    "k_pm": ("", '<form><div contenteditable="true" id="pm2"></div><button data-testid="send-button">S</button></form>',
+             "<script>document.getElementById('pm2').pmViewDesc={node:{textContent:'something else entirely'}};</script>"),
     "busy": (TURNS % '<article><div data-response-body class="result-streaming">partial</div></article>', FORM % "", ""),
 }
 
@@ -102,7 +121,7 @@ class Site(http.server.BaseHTTPRequestHandler):
         turns, form, extra = PAGES[name]
         if name == "f_reuse":
             form = form % MD
-        late = name.startswith(("f_", "s_"))              # fixture scripts run after the form exists
+        late = name.startswith(("f_", "s_", "k_"))              # fixture scripts run after the form exists
         body = "<!doctype html><html><body>%s<main>%s</main>%s</body></html>" % ("" if late else extra, turns,
                                                                                   form + (extra if late else ""))
         self.send_response(200)
@@ -154,7 +173,7 @@ class PageScript(unittest.TestCase):
                 res = cls.cl.request("tools/call", {"name": "evaluate_script",
                                                     "arguments": {"pageId": pid, "function": P.state(cls.cfg)}})
                 cls.results[name] = _json_of(_text(res))
-                if name.startswith("s_"):
+                if name.startswith(("s_", "k_")):
                     cls.pages_by_name[name] = (pid, url)
                 if name.startswith("f_"):
                     from relay_app.browser import fnv, loose
@@ -264,6 +283,49 @@ class PageScript(unittest.TestCase):
         pid, _ = self.pages_by_name["s_none"]
         v = _json_of(_text(self.cl.request("tools/call", {"name": "evaluate_script", "arguments": {"pageId": pid, "function": READ}})))
         self.assertEqual(v["v"], "第一行\n第二行 hello")                # kept for the next try (reused, not retyped)
+
+    def read_box(self, name, sel):
+        pid, _ = self.pages_by_name[name]
+        fn = "() => { const c = document.querySelector(%s); return {v: c.value !== undefined ? c.value : c.innerText}; }" % json.dumps(sel)
+        return _json_of(_text(self.cl.request("tools/call", {"name": "evaluate_script", "arguments": {"pageId": pid, "function": fn}})))["v"]
+
+    def test_K01_hidden_fallback(self):
+        b, env = self.send("k_hidden")
+        f = b.last_fill["a1"]
+        self.assertEqual((env["delivery"], f["composer_pick"], f["composer_tag"], f["composer_id"]),
+                         ("message_sent", "unique_valid", "div", "pm"))
+        self.assertEqual(self.read_box("k_hidden", "textarea"), "")          # the hidden box was never used
+
+    def test_K02_ambiguous(self):
+        b, env = self.send("k_two", wait_s=1)
+        self.assertEqual((env["delivery"], env["error"]), ("not_sent", "unsupported_chat_page"))
+        self.assertEqual((self.read_box("k_two", "#a"), self.read_box("k_two", "#b")), ("", ""))
+
+    def test_K03_inspect(self):
+        from relay_app.browser import Browser
+        from relay_app.engine import file_log
+        pid, url = self.pages_by_name["k_hidden"]
+        b = Browser(lambda: {"a1": {"url": url, "platform": "chatgpt"}}, P.load(), os.path.join(self.work, "none.jsonl"), file_log)
+        b.client = self.cl
+        calls = []
+        orig = b._call
+        b._call = lambda tool, args, aid: (calls.append(tool), orig(tool, args, aid))[1]
+        out = b.inspect("a1")
+        st = out["structure"]
+        self.assertEqual((out["tabs_with_bound_url"], st["chosen"]["id"], st["chosen_reason"]), (1, "pm", "unique_valid"))
+        self.assertEqual([c["rejected"] for c in st["composer_candidates"]], ["hidden", None])
+        self.assertTrue(any(x["testid"] == "send-button" for x in st["send_candidates"]))
+        self.assertEqual(set(calls), {"list_pages", "evaluate_script"})       # read-only tools only
+        self.assertNotIn("第一行", json.dumps(out, ensure_ascii=False))
+
+    def test_K04_box_replaced(self):
+        b, env = self.send("k_swap", wait_s=2)
+        sub = b.last_submit["a1"]
+        self.assertEqual((env["delivery"], sub["method"], sub["reason"]), ("not_sent", "not_submitted", "composer_changed"))
+
+    def test_K05_editor_state(self):
+        b, env = self.send("k_pm", wait_s=1)
+        self.assertEqual((env["delivery"], b.last_fill["a1"]["error"]), ("not_sent", "editor_state_mismatch"))
 
     def test_P10_identity_fields(self):
         st = self.results["hidden"]
