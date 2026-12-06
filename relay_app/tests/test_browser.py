@@ -127,6 +127,23 @@ class Transition(unittest.TestCase):
         self.assertEqual((agents["a1"]["url"], moved), (self.CONV, [self.CONV]))
         self.assertEqual(b.page_id("a1"), 1)               # now an exact match
 
+    def test_first_turn_can_follow_one_verified_canonical_redirect(self):
+        b, agents, moved = self.make(self.CONV, "our task")
+        self.assertEqual(b.page_id("a1", expect="our task"), 1)
+        canonical = "https://chatgpt.com/c/canonical"
+        b.client.pages[0] = canonical
+        self.assertEqual(b.page_id("a1", expect="our task"), 1)
+        self.assertEqual(agents["a1"]["url"], canonical)
+        b.client.pages[0] = "https://chatgpt.com/c/third"
+        with self.assertRaises(Refused):
+            b.page_id("a1", expect="our task")
+        self.assertEqual(moved, [self.CONV, canonical])
+
+    def test_gemini_page_refusal_is_definitely_not_sent(self):
+        from transport.adapter import DEFINITELY_NOT_SENT
+        self.assertIn("unsupported_chat_page", DEFINITELY_NOT_SENT)
+        self.assertEqual(P.BUILTIN["gemini"]["composer"], ["rich-textarea [role='textbox'][contenteditable='true']"])
+
     def test_B7_refused_cases(self):
         for after, last, bound, others, why in (
                 (self.CONV, "someone else's text", None, (), "chat_url_changed_unverified"),

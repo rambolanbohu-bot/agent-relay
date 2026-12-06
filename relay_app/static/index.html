@@ -66,11 +66,14 @@
       <div id="found"></div>
       <details id="add-agent">
         <summary data-t="add_manual"></summary>
+        <label><span data-t="pick_tab"></span><select id="a-tab"></select></label>
         <label><span data-t="chat_url"></span><input id="a-url" placeholder="https://chatgpt.com/c/…"></label>
         <label><span data-t="platform"></span><select id="a-platform"></select></label>
         <label><span data-t="name"></span><input id="a-name"></label>
         <label><span data-t="role"></span><input id="a-role" data-tp="role_ph"></label>
         <button id="btn-add" data-t="save"></button>
+        <button id="btn-compatible" class="outline" data-t="add_compatible"></button>
+        <small data-t="compatible_hint"></small>
       </details>
       <p class="muted" data-t="new_chat_hint"></p>
       <h5 data-t="history"></h5>

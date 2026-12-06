@@ -2,6 +2,7 @@
 
 Every state-changing request needs the per-start token embedded in the page and a
 loopback Host header, so other websites cannot drive the console."""
+import hashlib
 import json
 import os
 import re
@@ -13,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 from . import platforms as P
-from .browser import Browser, Refused, find_entry
+from .browser import Browser, Refused, find_entry, _json_of
 from .engine import MODES, MODE_ZH, Engine, UserError, file_log
 from .registry import Registry
 
@@ -34,17 +35,23 @@ class App:
                                rebind=self.registry.rebind)
         self.engine.set_hooks(None)
         self.token = secrets.token_urlsafe(24)
+        self._platform_lock = threading.Lock()
 
     def state(self):
         b = self.browser
-        return {"browser": {"connected": b.connected(), "mode": b.mode, "error": b.error,
+        discussions = self.engine.list()
+        last_issue = {}
+        for discussion in discussions:
+            for aid, issue in discussion.get("issues", {}).items():
+                last_issue.setdefault(aid, issue)
+        return {"last_issue": last_issue, "browser": {"connected": b.connected(), "mode": b.mode, "error": b.error,
                             "mcp_installed": bool(find_entry(self.data_dir)), "node": bool(shutil.which(self.node))},
                 "agents": list(self.registry.all().values()),
                 "platforms": {k: {"name": v["name"], "verified": v.get("verified", False), "hosts": v["hosts"]}
                               for k, v in self.platforms.items()},
                 "modes": MODES, "modes_zh": MODE_ZH, "browser_events": self.browser.events[-20:],
                 "discussions": [{k: d.get(k) for k in ("id", "question", "status", "mode", "created", "round")}
-                                for d in self.engine.list()]}
+                                for d in discussions]}
 
     def discussion(self, did):
         v = self.engine.view(did)
@@ -82,6 +89,28 @@ class App:
                 "agreed": agreed, "disagree": disagree, "blockers": v["blockers"], "uncertain": v["uncertain"],
                 "rejected": v["rejected"]}
 
+    def binding_status(self, tabs):
+        status = {}
+        for aid, agent in self.registry.all().items():
+            candidates = [t for t in tabs if t["bound_to"] == aid and t["url"] == agent["url"]]
+            if not self.browser.connected():
+                status[aid] = "offline"
+            elif len(candidates) != 1:
+                status[aid] = "mismatch" if any(t["platform"] == agent["platform"] for t in tabs) else "missing"
+            else:
+                tab = candidates[0]
+                try:
+                    cfg = self.platforms[agent["platform"]]
+                    result = _json_of(self.browser._call("evaluate_script", {
+                        "pageId": tab["page"], "function": P.probe(cfg, tab["url"])}, aid))
+                    if result.get("unavailable") == "quota":
+                        status[aid] = "quota"
+                    else:
+                        status[aid] = "ready" if result.get("ok") and not result.get("unavailable") else "unsupported"
+                except (Refused, ValueError, KeyError):
+                    status[aid] = "unsupported"
+        return status
+
     def precheck(self, agents):
         """Read (never change) each bound chat's model and banner state. Returns the agents that
         need the user's attention: not the preferred model (ChatGPT: Instant), model unreadable,
@@ -97,10 +126,15 @@ class App:
             except Refused as error:
                 out[aid] = {"name": a["name"], "problem": "tab", "detail": str(error)}
                 continue
-            if st.get("unavailable"):
+            if not st.get("ok") and not st.get("unavailable"):
+                out[aid] = {"name": a["name"], "problem": "tab", "detail": "unsupported_chat_page"}
+            elif st.get("unavailable"):
                 out[aid] = {"name": a["name"], "problem": "unavailable", "detail": st["unavailable"]}
-            elif cfg.get("preferred_model") and not (st.get("model") and re.search(cfg["preferred_model"], st["model"], re.I)):
-                out[aid] = {"name": a["name"], "problem": "model", "model": st.get("model"),
+            elif cfg.get("preferred_model"):
+                model = st.get("model")
+                preferred = model and re.search(cfg["preferred_model"], model, re.I)
+                # An Instant label establishes the model, but not Chat versus Work.
+                out[aid] = {"name": a["name"], "problem": "mode" if preferred else "model", "model": model,
                             "expected": cfg.get("preferred_model_label")}
         return out
 
@@ -115,6 +149,32 @@ class App:
         self.browser.disconnect()
         self.engine.set_hooks(None)
 
+    def add_compatible_platform(self, body):
+        url = (body.get("url") or "").strip()
+        if not self.browser.connected():
+            raise UserError("not_connected", "connect Chrome first")
+        with self._platform_lock:
+            cfg = P.compatible_chat(self.platforms, url, body.get("template"), (body.get("name") or "").strip())
+            matches = [pid for pid, address in self.browser.pages() if address == url]
+            if len(matches) != 1:
+                raise UserError("unsupported_chat_page", "open exactly one tab with the complete chat URL")
+            result = _json_of(self.browser._call("evaluate_script", {"pageId": matches[0], "function": P.probe(cfg, url)}, None))
+            if (not result.get("ok") or not result.get("document_readiness_verified")
+                    or result.get("origin") != P.split_url(url)[0]):
+                raise UserError("unsupported_chat_page", "the selected template did not identify the chat")
+            key = "custom-" + hashlib.sha256(url.encode("utf-8")).hexdigest()[:12]
+            path = os.path.join(self.data_dir, "platforms.json")
+            overrides = {}
+            if os.path.isfile(path):
+                with open(path, encoding="utf-8") as f:
+                    overrides = json.load(f)
+            overrides[key] = cfg
+            with open(path + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(overrides, f, ensure_ascii=False, indent=2)
+            os.replace(path + ".tmp", path)
+            self.platforms[key] = cfg
+            return {"platform": key}
+
     def post(self, path, body):
         parts = path.strip("/").split("/")[1:]
         e = self.engine
@@ -122,7 +182,18 @@ class App:
             self.connect(body.get("mode") or "autoConnect")
         elif parts == ["disconnect"]:
             self.disconnect()
+        elif parts == ["platforms"]:
+            return self.add_compatible_platform(body)
         elif parts == ["agents"]:
+            old = self.registry.all().get(body.get("id"))
+            if old and body.get("url") != old["url"] and any(
+                    old["id"] in d["agents"] and d["status"] in ("running", "pausing") for d in e.list()):
+                raise UserError("active_binding", "pause the running discussion before rebinding")
+            if body.get("page") is not None:
+                if not self.browser.connected() or dict(self.browser.pages()).get(int(body["page"])) != body.get("url"):
+                    raise Refused("chat_tab_not_found")
+                if any(pid == int(body["page"]) and aid != body.get("id") for aid, pid in self.browser.pins.items()):
+                    raise Refused("tab_bound_to_another_agent")
             agent = self.registry.upsert(body)
             if body.get("page") is not None and self.browser.connected():
                 self.browser.pin(agent["id"], int(body["page"]))
@@ -133,6 +204,8 @@ class App:
             if not self.browser.connected() and self.engine.hooks is None:
                 raise UserError("not_connected", "connect Chrome first")
             checks = self.precheck(body.get("agents") or [])
+            if any(check["problem"] == "tab" for check in checks.values()):
+                return {"blocked_agents": checks}
             if checks and not body.get("confirmed"):
                 return {"needs_confirm": checks}           # the user switches the model in the chat, or confirms
             did = e.create(body.get("question", ""), body.get("agents") or [], body.get("mode", "collaborate"),
@@ -146,6 +219,13 @@ class App:
             if action in ("pause", "stop", "finish", "recover"):
                 return {"result": getattr(e, action)(did)}
             if action == "resume":
+                discussion = e.get(did)
+                candidates = [a for a in discussion["agents"] if a not in discussion.get("dropped", {})]
+                if discussion["phase"] == "synthesis":
+                    candidates = [discussion["synthesizer"]]
+                checks = self.precheck(candidates)
+                if checks and not body.get("confirmed"):
+                    return {"needs_confirm": checks}
                 e.start(did)
             elif action == "require":
                 e.add_requirement(did, body.get("text", ""))
@@ -191,7 +271,8 @@ def make_handler(app, port):
                 if path == "/api/state":
                     return self._send(200, app.state())
                 if path == "/api/tabs":
-                    return self._send(200, {"tabs": app.browser.bindable_tabs()})
+                    tabs = app.browser.bindable_tabs()
+                    return self._send(200, {"tabs": tabs, "bindings": app.binding_status(tabs)})
                 if path.startswith("/api/discussions/") and path.endswith("/export.md"):
                     did = path.split("/")[3]
                     return self._send(200, app.engine.export_markdown(did).encode("utf-8"),

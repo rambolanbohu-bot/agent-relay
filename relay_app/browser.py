@@ -63,6 +63,7 @@ class Browser:
         """agents(): {agent_id: agent dict with 'url' and 'platform'} (live view of the registry);
         rebind(agent_id, new_url): persists a verified new-chat -> conversation URL change."""
         self.agents, self.platforms, self.rebind = agents, platforms, rebind
+        self.first_transitions = {}
         self.pins, self.events = {}, []          # agent_id -> MCP page id of its tab (this connection)
         self.ledger_path, self.file_log = ledger_path, file_log
         self.send_confirm_s, self.stable_s = send_confirm_s, stable_s
@@ -107,6 +108,7 @@ class Browser:
                 except Exception:
                     pass
             self.client, self.mode = None, None
+            self.first_transitions.clear()
             self.pins = {}                       # page ids belong to one MCP connection
 
     def connected(self):
@@ -139,7 +141,7 @@ class Browser:
         out = []
         for pid, url in self.pages():
             key = P.platform_for_url(self.platforms, url)
-            if key:
+            if key and P.classify(self.platforms[key], url):
                 out.append({"page": pid, "url": url, "platform": key, "new_chat": P.classify(self.platforms[key], url) == "new",
                             "bound_to": pinned.get(pid) or bound.get(url)})
         return out
@@ -152,6 +154,7 @@ class Browser:
         for other, pid in list(self.pins.items()):
             if pid == page and other != agent_id:
                 raise Refused("tab_bound_to_another_agent")
+        self.first_transitions.pop(agent_id, None)
         self.pins[agent_id] = page
 
     def _agent(self, agent_id):
@@ -176,17 +179,24 @@ class Browser:
             url = pages[pin]
             if url == a["url"]:
                 return pin
-            if self._transition_ok(agent_id, a, cfg, url):
+            same_first_tab = self.first_transitions.get(agent_id) == pin
+            if self._transition_ok(agent_id, a, cfg, url, same_first_tab):
                 if expect is not None:
                     st = _json_of(self._call("evaluate_script", {"pageId": pin, "function": P.state(cfg)}, agent_id))
-                    if st.get("last_user") and norm(st["last_user"]) == norm(expect):
+                    if (st.get("last_user") and norm(st["last_user"]) == norm(expect)
+                            and (not same_first_tab or st.get("user_turns") == 1)):
                         old = a["url"]
+                        if a["platform"] == "chatgpt" and P.classify(cfg, old) == "new":
+                            self.first_transitions[agent_id] = pin
+                        else:
+                            self.first_transitions.pop(agent_id, None)
                         if self.rebind:
                             self.rebind(agent_id, url)
                         self.events.append({"t": time.time(), "agent": agent_id, "event": "chat_url_followed",
                                             "from": P.split_url(old)[1], "to": P.split_url(url)[1]})
                         return pin
                 raise Refused("chat_url_changed_unverified")
+            self.first_transitions.pop(agent_id, None)
             self.pins.pop(agent_id, None)        # this tab now shows another chat: never used
         ids = [pid for pid, url in pages.items() if url == a["url"]]
         if len(ids) != 1:
@@ -196,10 +206,12 @@ class Browser:
         self.pins[agent_id] = ids[0]
         return ids[0]
 
-    def _transition_ok(self, agent_id, a, cfg, url):
+    def _transition_ok(self, agent_id, a, cfg, url, same_first_tab=False):
         old_origin, _ = P.split_url(a["url"])
         new_origin, _ = P.split_url(url)
-        if old_origin != new_origin or P.classify(cfg, a["url"]) != "new" or P.classify(cfg, url) != "chat":
+        old_kind = P.classify(cfg, a["url"])
+        if (old_origin != new_origin or P.classify(cfg, url) != "chat"
+                or not (old_kind == "new" or same_first_tab and old_kind == "chat")):
             return False
         return not any(o["url"] == url for aid, o in self.agents().items() if aid != agent_id)
 
@@ -244,7 +256,8 @@ class Browser:
         if not st.get("ok"):
             err = st.get("error") or ""
             return {"ok": False, "delivery": "not_sent", "detail": err,     # nothing typed: definitely not sent
-                    "error": err if err.startswith("agent_unavailable:") else "composer_or_send_button_missing"}
+                    "error": err if err.startswith("agent_unavailable:") or err == "unsupported_chat_page"
+                    else "composer_or_send_button_missing"}
         before = st["user_turns"]
         try:
             self._call("press_key", {"pageId": pid, "key": "Enter"}, agent_id)
@@ -268,6 +281,8 @@ class Browser:
         expect = last and last.get("content")
         _, a = self.script(agent_id, P.state, expect=expect)
         ours = bool(last) and norm(a.get("last_user")) == norm(expect)
+        if a.get("choice_required") and ours:
+            return {"ok": False, "found": False, "error": "answer_choice_required"}
         if a.get("unavailable") and not a.get("streaming") and (not a.get("reply") or not ours):
             # quota used up / error banner and no reply to our message: report, do not keep guessing
             return {"ok": False, "found": False, "error": "agent_unavailable:" + a["unavailable"]}
@@ -275,6 +290,8 @@ class Browser:
             return {"found": False}
         time.sleep(self.stable_s)
         _, b = self.script(agent_id, P.state, expect=expect)
+        if b.get("choice_required"):
+            return {"ok": False, "found": False, "error": "answer_choice_required"}
         if not b.get("reply"):
             return {"found": False}
         # bound to our send only if the page's last user turn is exactly the text we sent

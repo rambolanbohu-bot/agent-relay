@@ -2,6 +2,10 @@
 // Lightweight dictionary (zh / en). Default: browser language; the choice is saved.
 window.I18N = {
   zh: {
+    issue: {uncertain:"发送结果待核实", not_sent:"发送失败", no_reply:"回复采集失败", unavailable:"Agent 暂不可用"},
+    available_agents: "已添加且当前可用", unavailable_agents: "已添加但当前不可用",
+    rebind_agent: "编辑 / 重新绑定", confirm_synthesizer: "题目提及其他 Agent。仍按控制台设置由 {who} 综合吗？", binding: {ready:"已连接，可以使用", missing:"聊天窗口未打开", mismatch:"地址不匹配", unsupported:"页面不支持", quota:"额度耗尽", offline:"未连接 Chrome"},
+    pick_tab: "选择打开的 AI 聊天", add_compatible: "验证并添加兼容页面", compatible_hint: "新平台请粘贴已有聊天地址，选择相近的页面模板，再验证并保存。",
     tagline: "多 Agent 协作", lang_btn: "English", connected: "浏览器已连接", not_connected: "浏览器未连接", disconnect: "断开连接",
     step_connect: "1 连接浏览器", step_chats: "2 打开聊天", step_agents: "3 添加 Agent", step_question: "4 输入问题", step_start: "5 开始讨论",
     connect_title: "连接你的 Chrome",
@@ -37,16 +41,21 @@ window.I18N = {
     issue_unavailable: "{who} 暂时无法继续（{why}）。已完成的内容已保留，不会重试或重复发送。请在该聊天处理后点“继续”，或替换、移出该 Agent。",
     why: {quota: "检测到额度已用完", error: "聊天显示错误或已冻结"},
     precheck_title: "开始前请确认：", pc_model: "{who}：当前模型是“{model}”，建议 {want}。Agent Relay 不会自动切换模型，请在该聊天中自行选择。",
-    pc_model_unknown: "{who}：无法读取当前模型，请在该聊天中确认（建议 {want}）。", pc_unavailable: "{who}：聊天显示 {why}。",
+    pc_mode: "{who}：已识别 Instant。请在原聊天确认已选择 Chat 模式。",
+    pc_model_unknown: "{who}：无法读取当前模型，请在该聊天中确认模式及模型（建议 Chat / {want}）。", pc_unavailable: "{who}：聊天显示 {why}。",
     pc_tab: "{who}：找不到聊天标签页。", pc_continue: "仍要按当前设置开始吗？", left: "{who} 已退出讨论", incomplete: "注意：{who} 未参与最后一轮。",
     modes: {collaborate: "协作讨论：先独立提案，再互相补充、纠错、修订。", debate: "多方辩论：从不同角度质疑、反驳并比较替代方案。", review: "独立评审：第一轮互不可见，之后交叉审核。"},
     err: {not_connected: "请先连接浏览器。", need_question: "请输入讨论主题。", need_two_agents: "请选择至少两个不同的 Agent。",
           duplicate_names: "参与者名称不能重复。", name_taken: "已有同名 Agent。", url_taken: "这个聊天已绑定到其他 Agent。",
           wrong_host: "这个地址不属于所选平台。", need_https: "聊天地址必须以 https:// 开头。", unknown_mention: "只能 @ 本次讨论的参与者。",
-          chat_tab_not_found: "找不到这个聊天的标签页。", tab_bound_to_another_agent: "这个标签页已绑定到其他 Agent。", closed: "讨论已结束。",
+          answer_choice_required: "等待你在 ChatGPT 页面手动处理双答案。", unsupported_chat_page: "无法可靠识别这个聊天页面，未发送。请检查标签页和模板。", chat_tab_not_found: "找不到这个聊天的标签页。", tab_bound_to_another_agent: "这个标签页已绑定到其他 Agent。", closed: "讨论已结束。",
           need_text: "请输入内容。", resolve_uncertain_first: "请先确认发给它的上一条消息是否到达。", bad_replace: "请选择要替换的参与者和新的 Agent。", not_participant: "不是本次讨论的参与者。"}
   },
   en: {
+    issue: {uncertain:"Delivery unconfirmed", not_sent:"Send failed", no_reply:"Reply collection failed", unavailable:"Agent unavailable"},
+    available_agents: "Added and available", unavailable_agents: "Added but unavailable",
+    rebind_agent: "Edit / rebind", confirm_synthesizer: "The question mentions another agent. Keep {who} as synthesizer?", binding: {ready:"Connected and ready", missing:"Chat tab is not open", mismatch:"Chat address mismatch", unsupported:"Unsupported page", quota:"Quota exhausted", offline:"Chrome disconnected"},
+    pick_tab: "Choose an open AI chat", add_compatible: "Verify compatible page", compatible_hint: "For a new platform, paste an existing chat URL, choose a similar platform template, then verify and save.",
     tagline: "multi-agent collaboration", lang_btn: "中文", connected: "Browser connected", not_connected: "Browser not connected", disconnect: "Disconnect",
     step_connect: "1 Connect browser", step_chats: "2 Open chats", step_agents: "3 Add agents", step_question: "4 Enter question", step_start: "5 Start",
     connect_title: "Connect your Chrome",
@@ -82,13 +91,14 @@ window.I18N = {
     issue_unavailable: "{who} cannot continue for now ({why}). Completed replies are kept; nothing is retried or re-sent. Fix it in that chat and Resume, or replace or remove the agent.",
     why: {quota: "usage limit reached", error: "the chat shows an error or is frozen"},
     precheck_title: "Please check before starting:", pc_model: "{who}: the chat uses \"{model}\"; {want} is recommended. Agent Relay never switches models; choose it yourself in that chat.",
-    pc_model_unknown: "{who}: the model could not be read; please check it in that chat ({want} recommended).", pc_unavailable: "{who}: the chat shows {why}.",
+    pc_mode: "{who}: Instant detected. Please verify that Chat mode is selected in the original chat.",
+    pc_model_unknown: "{who}: the model could not be read; please check the mode and model in that chat (Chat / {want} recommended).", pc_unavailable: "{who}: the chat shows {why}.",
     pc_tab: "{who}: chat tab not found.", pc_continue: "Start anyway with the current settings?", left: "{who} left the discussion", incomplete: "Note: {who} did not take part in the last round.",
     modes: {collaborate: "Collaborative: independent proposals, then mutual additions, corrections and revisions.", debate: "Debate: challenge, rebut and compare alternatives from different angles.", review: "Independent review: round 1 is blind, then cross-review."},
     err: {not_connected: "Connect the browser first.", need_question: "Enter a question.", need_two_agents: "Choose at least two different agents.",
           duplicate_names: "Participants need different names.", name_taken: "Another agent already has this name.", url_taken: "This chat is already bound to another agent.",
           wrong_host: "This URL is not on the chosen platform.", need_https: "The chat URL must start with https://.", unknown_mention: "You can only @ participants of this discussion.",
-          chat_tab_not_found: "The chat tab was not found.", tab_bound_to_another_agent: "This tab is bound to another agent.", closed: "The discussion has ended.",
+          answer_choice_required: "Choose or skip the alternatives in ChatGPT manually.", unsupported_chat_page: "This chat could not be identified reliably. Check the tab and template.", chat_tab_not_found: "The chat tab was not found.", tab_bound_to_another_agent: "This tab is bound to another agent.", closed: "The discussion has ended.",
           need_text: "Enter some text.", resolve_uncertain_first: "First answer whether the last message to it arrived.", bad_replace: "Choose a participant and a new agent.", not_participant: "Not a participant."}
   }
 };

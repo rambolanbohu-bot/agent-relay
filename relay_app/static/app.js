@@ -5,7 +5,7 @@ const esc = (t) => String(t ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<
 const md = (t) => DOMPurify.sanitize(marked.parse(String(t || ""), {breaks: true}));   // agent text is untrusted
 const qs = new URLSearchParams(location.search);
 let LANG = qs.get("lang") || localStorage.getItem("relay.lang") || ((navigator.language || "en").toLowerCase().startsWith("zh") ? "zh" : "en");
-let S = null, TABS = [], current = qs.has("open") ? (qs.get("open") || null) : localStorage.getItem("relay.current"), timer = null;
+let S = null, TABS = [], BINDINGS = {}, current = qs.has("open") ? (qs.get("open") || null) : localStorage.getItem("relay.current"), timer = null;
 const t = (k, vars) => { let s = k.split(".").reduce((o, x) => (o || {})[x], I18N[LANG]); if (s === undefined) s = k;
   for (const [a, b] of Object.entries(vars || {})) s = s.replaceAll("{" + a + "}", b); return s; };
 const color = (id) => { let h = 0; for (const c of String(id)) h = (h * 31 + c.charCodeAt(0)) % 360; return `hsl(${h} 55% 45%)`; };
@@ -39,8 +39,19 @@ $("#mode").onchange = () => $("#mode-help").textContent = t("modes." + $("#mode"
 
 async function refresh() {
   S = await api("/api/state");
-  if (S.browser.connected) { try { TABS = (await api("/api/tabs")).tabs; } catch (e) { TABS = []; } } else TABS = [];
-  if (!$("#a-platform").options.length) for (const [k, p] of Object.entries(S.platforms)) $("#a-platform").add(new Option(p.name, k));
+  TABS = []; BINDINGS = {};
+  if (S.browser.connected) {
+    try { ({tabs: TABS, bindings: BINDINGS = {}} = await api("/api/tabs")); } catch (e) { }
+  }
+  const platform = $("#a-platform"), previous = platform.value;
+  if (platform.options.length !== Object.keys(S.platforms).length) {
+    platform.replaceChildren(...Object.entries(S.platforms).map(([k, p]) => new Option(p.name, k)));
+    if (S.platforms[previous]) platform.value = previous;
+  }
+  const tabs = $("#a-tab"), picked = tabs.value;
+  tabs.replaceChildren(new Option(t("pick_tab"), ""), ...TABS.filter(x => !x.bound_to)
+    .map(x => new Option(S.platforms[x.platform].name + " · " + x.url, String(x.page))));
+  tabs.value = [...tabs.options].some(o => o.value === picked) ? picked : "";
   if (!$("#mode").options.length) fillModes();
   const a = document.activeElement;
   if (a && (a.closest("#found") || a.closest("#add-agent") || a.closest("#pick"))) return;   // do not wipe what the user types
@@ -55,13 +66,17 @@ function render() {
   $("#connect-box").hidden = b.connected;
   show($("#connect-err"), !b.mcp_installed ? t("mcp_missing") : !b.node ? t("node_missing") : (!b.connected && b.error) ? t("connect_failed") + " (" + b.error + ")" : "");
   renderSteps();
-  $("#agents").innerHTML = S.agents.map((a) => `<div class="agent">${av(a.id, a.name)}<div class="meta"><b>${esc(a.name)}</b>${a.role ? " — " + esc(a.role) : ""}
-      <small>${esc(S.platforms[a.platform]?.name || a.platform)}${S.platforms[a.platform]?.verified ? "" : t("unverified")} · ${esc(a.url)}</small></div>
-      <button class="small outline" data-edit="${esc(a.id)}">${t("edit")}</button><button class="small outline secondary" data-del="${esc(a.id)}">×</button></div>`).join("")
-    || `<p class="muted">${t("no_agents")}</p>`;
+  const card = (a) => `<div class="agent">${av(a.id, a.name)}<div class="meta"><b>${esc(a.name)}</b>${a.role ? " — " + esc(a.role) : ""}
+      <small>${esc(S.platforms[a.platform]?.name || a.platform)} · ${esc(t("binding." + (BINDINGS[a.id] || "offline")))}</small>
+      ${S.last_issue?.[a.id] ? `<small>${esc(t("issue." + S.last_issue[a.id]))}</small>` : ""}</div>
+      <button class="small outline" data-edit="${esc(a.id)}">${t("rebind_agent")}</button><button class="small outline secondary" data-del="${esc(a.id)}">×</button></div>`;
+  $("#agents").innerHTML = [["available_agents", true], ["unavailable_agents", false]].map(([label, ready]) => {
+    const agents = S.agents.filter(a => (BINDINGS[a.id] === "ready") === ready);
+    return agents.length ? `<p class="muted">${t(label)}</p>` + agents.map(card).join("") : "";
+  }).join("") || `<p class="muted">${t("no_agents")}</p>`;
   $$("[data-del]").forEach((x) => x.onclick = () => confirm(t("remove_q")) && api("/api/agents/" + x.dataset.del, {delete: true}).then(refresh));
   $$("[data-edit]").forEach((x) => x.onclick = () => { const a = S.agents.find((y) => y.id === x.dataset.edit);
-    $("#add-agent").open = true; $("#add-agent").dataset.id = a.id; $("#a-url").value = a.url; $("#a-platform").value = a.platform; $("#a-name").value = a.name; $("#a-role").value = a.role || ""; });
+    $("#add-agent").open = true; $("#a-tab").value = ""; $("#add-agent").dataset.id = a.id; $("#a-url").value = a.url; $("#a-platform").value = a.platform; $("#a-name").value = a.name; $("#a-role").value = a.role || ""; });
   const free = TABS.filter((x) => !x.bound_to);
   $("#found").innerHTML = b.connected ? `<p class="muted" style="margin-bottom:.3rem">${t("found_tabs")} <button class="small outline" id="btn-tabs">${t("refresh")}</button></p>` +
     (free.map((x, i) => `<div class="agent">${av(x.platform, S.platforms[x.platform].name)}<div class="meta"><small>${esc(x.url)}</small>
@@ -71,27 +86,52 @@ function render() {
   if ($("#btn-tabs")) $("#btn-tabs").onclick = refresh;
   $$("[data-found]").forEach((x) => x.onclick = async () => { const i = +x.dataset.found, tab = free[i];
     try { await api("/api/agents", {url: tab.url, platform: tab.platform, page: tab.page, name: $("#fn" + i).value, role: $("#fr" + i).value}); refresh(); } catch (e) { alert(e.message); } });
-  const picked = new Set($$("#pick input:checked").map((x) => x.value));
-  if (!picked.size && S.agents.length <= 3) S.agents.forEach((a) => picked.add(a.id));
+  const existing = $$("#pick input");
+  const picked = new Set(existing.filter(x => x.checked).map(x => x.value));
+  if (!existing.length) S.agents.filter(a => BINDINGS[a.id] === "ready").slice(0, 3).forEach(a => picked.add(a.id));
   $("#pick").innerHTML = `<legend>${t("participants")}</legend>` + S.agents.map((a) =>
     `<label><input type="checkbox" value="${esc(a.id)}" ${picked.has(a.id) ? "checked" : ""}> ${esc(a.name)}</label>`).join("");
-  const syn = $("#syn").value;
-  $("#syn").innerHTML = S.agents.map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join("");
-  if (syn) $("#syn").value = syn;
+  renderSynthesizers();
   $("#history").innerHTML = S.discussions.map((d) => `<div><a href="#" data-open="${esc(d.id)}">${esc(d.question.slice(0, 60))}</a> <span class="pill">${esc(t("st." + d.status))}</span></div>`).join("") || `<small class="muted">${t("none_yet")}</small>`;
   $$("[data-open]").forEach((x) => x.onclick = (e) => { e.preventDefault(); open(x.dataset.open); });
 }
+function renderSynthesizers() {
+  const field = $("#syn"), old = field.value;
+  const selected = new Set($$("#pick input:checked").map(x => x.value));
+  const candidates = S.agents.filter(a => selected.has(a.id));
+  field.replaceChildren(...candidates.map(a => new Option(a.name, a.id)));
+  if (selected.has(old)) field.value = old;
+}
+$("#pick").addEventListener("change", renderSynthesizers);
+
 function renderSteps() {
   const b = S.browser;
-  const steps = [["step_connect", b.connected], ["step_chats", TABS.length > 0 || S.agents.length > 1], ["step_agents", S.agents.length >= 2],
+  const steps = [["step_connect", b.connected], ["step_chats", Object.values(BINDINGS).includes("ready")], ["step_agents", S.agents.length >= 2],
                  ["step_question", !!$("#q").value.trim() || !!current], ["step_start", !!current]];
   $("#steps").innerHTML = steps.map(([k, ok]) => `<li class="${ok ? "done" : ""}">${ok ? "✓ " : ""}${t(k)}</li>`).join("");
 }
 function suggestName(p) { const base = S.platforms[p].name; let n = base, i = 2; while (S.agents.some((a) => a.name === n)) n = base + " " + i++; return n; }
 
+$("#a-tab").onchange = () => {
+  const tab = TABS.find(x => String(x.page) === $("#a-tab").value);
+  if (!tab) return;
+  $("#a-url").value = tab.url;
+  $("#a-platform").value = tab.platform;
+  if (!$("#a-name").value) $("#a-name").value = suggestName(tab.platform);
+};
+$("#btn-compatible").onclick = async () => {
+  try {
+    const url = $("#a-url").value.trim(), name = $("#a-name").value.trim();
+    const r = await api("/api/platforms", {url, name, template: $("#a-platform").value});
+    await refresh();
+    $("#a-platform").value = r.platform;
+    $("#a-tab").value = "";
+  } catch (e) { alert(e.message); }
+};
 $("#btn-add").onclick = async () => {
-  try { await api("/api/agents", {id: $("#add-agent").dataset.id || undefined, url: $("#a-url").value, platform: $("#a-platform").value, name: $("#a-name").value, role: $("#a-role").value});
-        for (const f of ["#a-url", "#a-name", "#a-role"]) $(f).value = ""; delete $("#add-agent").dataset.id; $("#add-agent").open = false; refresh();
+  const tab = TABS.find(x => String(x.page) === $("#a-tab").value && x.url === $("#a-url").value.trim());
+  try { await api("/api/agents", {id: $("#add-agent").dataset.id || undefined, page: tab?.page, url: $("#a-url").value, platform: $("#a-platform").value, name: $("#a-name").value, role: $("#a-role").value});
+        for (const f of ["#a-url", "#a-name", "#a-role"]) $(f).value = ""; delete $("#add-agent").dataset.id; $("#a-tab").value = ""; $("#add-agent").open = false; refresh();
   } catch (e) { alert(e.message); }
 };
 $("#btn-connect").onclick = async () => {
@@ -105,13 +145,11 @@ $("#btn-start").onclick = async () => {
       max_rounds: +$("#rounds").value, max_minutes: +$("#minutes").value, reply_timeout_s: +$("#timeout").value, lang: $("#dlang").value,
       context_chars: +$("#ctx").value, synthesizer: agents.includes($("#syn").value) ? $("#syn").value : agents[0]};
   try {
-    let r = await api("/api/discussions", body);
-    if (r.needs_confirm) {                      // model / banner check: the user decides, nothing is switched
-      const lines = Object.values(r.needs_confirm).map((c) => c.problem === "model" ? (c.model ? t("pc_model", {who: c.name, model: c.model, want: c.expected})
-        : t("pc_model_unknown", {who: c.name, want: c.expected})) : c.problem === "unavailable" ? t("pc_unavailable", {who: c.name, why: t("why." + c.detail)}) : t("pc_tab", {who: c.name}));
-      if (!confirm(t("precheck_title") + "\n\n" + lines.join("\n") + "\n\n" + t("pc_continue"))) return;
-      r = await api("/api/discussions", Object.assign(body, {confirmed: true}));
-    }
+    const specified = S.agents.filter(a => a.id !== body.synthesizer && body.question.includes("@" + a.name));
+    if (specified.length && /最终|综合|final|synthesi/i.test(body.question)
+       && !confirm(t("confirm_synthesizer", {who: S.agents.find(a => a.id === body.synthesizer)?.name || ""}))) return;
+    const r = await confirmedAction("/api/discussions", body);
+    if (!r) return;
     show($("#start-err"), ""); open(r.id);
   } catch (e) { show($("#start-err"), e.message); }
 };
@@ -119,8 +157,20 @@ $("#btn-new").onclick = () => { current = null; localStorage.removeItem("relay.c
 $$("#controls [data-act]").forEach((b) => b.onclick = () => act(b.dataset.act));
 $("#btn-req").onclick = async () => { if ($("#req").value.trim()) { if (await act("require", {text: $("#req").value})) $("#req").value = ""; } };
 $("#req").onkeydown = (e) => { if (e.key === "Enter" && !e.isComposing) $("#btn-req").click(); };
+async function confirmedAction(path, body) {
+    let r = await api(path, body);
+    if (r.blocked_agents) throw new Error(Object.values(r.blocked_agents)
+      .filter(c => c.problem === "tab").map(c => c.name + ": " + errText(c.detail)).join("\n"));
+    if (r.needs_confirm) {                      // model / banner check: the user decides, nothing is switched
+      const lines = Object.values(r.needs_confirm).map((c) => c.problem === "mode" ? t("pc_mode", {who: c.name}) : c.problem === "model" ? (c.model ? t("pc_model", {who: c.name, model: c.model, want: c.expected})
+        : t("pc_model_unknown", {who: c.name, want: c.expected})) : c.problem === "unavailable" ? t("pc_unavailable", {who: c.name, why: t("why." + c.detail)}) : t("pc_tab", {who: c.name}));
+      if (!confirm(t("precheck_title") + "\n\n" + lines.join("\n") + "\n\n" + t("pc_continue"))) return;
+      r = await api(path, Object.assign(body, {confirmed: true}));
+    }
+    return r;
+}
 async function act(action, body) {
-  try { await api(`/api/discussions/${current}/${action}`, body || {}); poll(); return true; } catch (e) { alert(e.message); poll(); return false; }
+  try { const r = await confirmedAction(`/api/discussions/${current}/${action}`, body || {}); poll(); return Boolean(r); } catch (e) { alert(e.message); poll(); return false; }
 }
 function open(id) { current = id; localStorage.setItem("relay.current", id); $("#new").hidden = true; $("#disc").hidden = false; poll(); }
 
