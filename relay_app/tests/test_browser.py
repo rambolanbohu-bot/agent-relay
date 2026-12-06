@@ -236,3 +236,80 @@ class Transition(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _sig(stop_found=0, stop_active=0, busy=False, composer_ready=True, replies=1):
+    return {"stop_found": stop_found, "stop_visible": stop_active, "stop_enabled": stop_active,
+            "stop_active": stop_active, "busy": busy, "composer_ready": composer_ready, "replies": replies,
+            "reply_len": 5, "reply_hash": "x", "visibility": "hidden"}
+
+
+class SeqClient(FakeClient):
+    """evaluate_script answers with the next page state of a scripted sequence."""
+
+    def __init__(self, pages, states):
+        super().__init__(pages)
+        self.states = list(states)
+
+    def request(self, method, params):
+        if params["name"] == "evaluate_script":
+            self.calls.append("evaluate_script")
+            st = self.states.pop(0) if len(self.states) > 1 else self.states[0]
+            return {"content": [{"type": "text", "text": "```json\n%s\n```" % json.dumps(st)}]}
+        return super().request(method, params)
+
+
+class Completion(unittest.TestCase):
+    """C01-C08 reply completion is judged from several signals (P0, Business evidence: every
+    snapshot was 'still generating' although ChatGPT had finished)."""
+
+    def read(self, *states):
+        log = os.path.join(tempfile.mkdtemp(), "d.jsonl")
+        file_log.append_record(log, {"kind": "message", "project_id": "P", "message_id": "m-1", "send_nonce": "n-1",
+                                     "recipient": "a1", "content": "our task", "status": "sent"})
+        b = browser([URL], ledger=log)
+        b.client = SeqClient([URL], [dict(user_turns=1, last_user="our task", streaming=False, **s) for s in states])
+        b.write({"nonce": "r", "type": "read_latest", "site": "a1", "session_id": "P"})
+        env = b.wait("r", 1)["envelope"]
+        return env, b.last_completion["a1"]["reason"]
+
+    def test_C01_hidden_or_unrelated_stop_button_does_not_block(self):
+        # stop_found > 0 but none visible + enabled + in the composer area (the page script decides)
+        s = {"reply": "done", "completion": _sig(stop_found=2, stop_active=0)}
+        env, why = self.read(s, s)
+        self.assertEqual((env["found"], env["streaming"], env["reply_to_nonce"], why), (True, False, "n-1", "complete"))
+
+    def test_C02_active_stop_button_means_generating(self):
+        s = {"reply": "partial", "completion": _sig(stop_found=1, stop_active=1)}
+        env, why = self.read(s, s)
+        self.assertEqual((env["streaming"], why), (True, "stop_active"))
+
+    def test_C03_text_still_changing(self):
+        env, why = self.read({"reply": "part", "completion": _sig()}, {"reply": "part two", "completion": _sig()})
+        self.assertEqual((env["streaming"], why), (True, "text_changing"))
+
+    def test_C04_stable_text_is_not_enough_while_busy_or_composer_unusable(self):
+        env, why = self.read({"reply": "x", "completion": _sig(busy=True)}, {"reply": "x", "completion": _sig(busy=True)})
+        self.assertEqual((env["streaming"], why), (True, "busy_marker"))
+        env, why = self.read({"reply": "x", "completion": _sig()}, {"reply": "x", "completion": _sig(composer_ready=False)})
+        self.assertEqual((env["streaming"], why), (True, "composer_not_ready"))
+
+    def test_C05_two_answers_to_choose(self):
+        env, why = self.read({"reply": None, "choice_required": True, "completion": _sig(replies=2)})
+        self.assertEqual((env.get("error"), why), ("answer_choice_required", "choice_required"))
+
+    def test_C06_background_tab_is_not_a_signal(self):
+        s = {"reply": "done", "completion": dict(_sig(), visibility="hidden")}
+        env, why = self.read(s, s)
+        self.assertEqual(why, "complete")
+
+    def test_C07_no_reply_yet(self):
+        env, why = self.read({"reply": None, "completion": _sig(replies=0)})
+        self.assertEqual((env["found"], why), (False, "no_reply_yet"))
+
+    def test_C08_submit_method_recorded(self):
+        b = browser([URL], {"ok": True, "user_turns": 0, "clicked": False, "last_user": None})
+        b.submit_mode = "click"
+        b.write({"nonce": "s9", "type": "send", "site": "a1", "text": "hi", "session_id": "P"})
+        b.wait("s9", 1)
+        self.assertEqual(b.last_submit["a1"]["method"], "enter_fallback")    # no enabled send button found

@@ -153,6 +153,37 @@ _COMMON = r"""
       e.getAttribute('aria-disabled') !== 'true' && !e.readOnly && getComputedStyle(e).visibility === 'visible');
     return visible.length === 1 ? visible[0] : null;
   };
+  // an element the user could actually see (not display:none / hidden / aria-hidden / inert /
+  // zero-size / opacity 0). Layout is computed for background and minimised tabs too, so this
+  // does not depend on the tab being in front.
+  const shown = (e) => {
+    if (!e || !e.isConnected || !e.getClientRects().length) return false;
+    for (let n = e; n && n.nodeType === 1; n = n.parentElement) {
+      const cs = getComputedStyle(n);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse' || +cs.opacity === 0) return false;
+      if (n.hidden || n.getAttribute('aria-hidden') === 'true' || n.inert) return false;
+    }
+    return true;
+  };
+  const usable = (e) => !e.disabled && e.getAttribute('aria-disabled') !== 'true';
+  // a stop button counts only if it is visible, enabled and in the composer's control area
+  // (or, on a site without a composer form, outside nav / sidebars / message turns)
+  const stopInfo = () => {
+    const c = q(COMPOSER);
+    const area = c && (c.closest('form') || c.closest('[class*="composer" i]'));
+    const all = turns(STOP);
+    let visible = 0, enabled = 0, active = 0, selector = null;
+    for (const e of all) {
+      const v = shown(e), u = usable(e);
+      const inArea = area ? area.contains(e) : !e.closest('nav, aside') && !turns(USER).concat(turns(ASSISTANT)).some((t) => t.contains(e));
+      if (v) visible++;
+      if (v && u) enabled++;
+      if (v && u && inArea) { active++; if (selector === null) selector = STOP.findIndex((x) => e.matches(x)); }
+    }
+    return {stop_found: all.length, stop_visible: visible, stop_enabled: enabled, stop_active: active, stop_selector: selector};
+  };
+  const fnv = (s) => { let h = 0x811c9dc5; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+    return (h >>> 0).toString(16); };
   const recognizable = () => !REQUIRE_TURNS || turns(USER).some(e => text(e)) && turns(ASSISTANT).some(e => text(e));
   const unavailable = () => {      // banner text outside the message turns, nav and sidebars; key only
     const ts = turns(USER).concat(turns(ASSISTANT)), w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
@@ -185,7 +216,7 @@ _COMMON = r"""
 def _fn(cfg, body, arg=None):
     """The relay's own text is embedded as a JSON string literal (evaluate_script's args are
     element uids, not values)."""
-    return ("() => {\n  const arg = %s, COMPOSER = %s, STOP = %s, USER = %s, ASSISTANT = %s, MODEL = %s, UNAV = %s, STRIP_USER_LABEL = %s, STRICT = %s, REQUIRE_TURNS = %s, MULTIPLE_ANSWERS = %s, FILE_INPUT = %s, UPLOAD_BUSY = %s, UPLOAD_ERROR = %s, LOGIN = %s, SEND = %s, MODEL_HINT = %s;%s%s\n}"
+    return ("() => {\n  const arg = %s, COMPOSER = %s, STOP = %s, USER = %s, ASSISTANT = %s, MODEL = %s, UNAV = %s, STRIP_USER_LABEL = %s, STRICT = %s, REQUIRE_TURNS = %s, MULTIPLE_ANSWERS = %s, FILE_INPUT = %s, UPLOAD_BUSY = %s, UPLOAD_ERROR = %s, LOGIN = %s, SEND = %s, MODEL_HINT = %s, BUSY = %s;%s%s\n}"
             % (json.dumps(arg), json.dumps(cfg["composer"]), json.dumps(cfg["stop"]), json.dumps(cfg["user"]),
                json.dumps(cfg["assistant"]), json.dumps(cfg.get("model", [])),
                json.dumps(cfg.get("unavailable", UNAVAILABLE)), json.dumps(cfg.get("strip_user_label", False)),
@@ -197,7 +228,9 @@ def _fn(cfg, body, arg=None):
                json.dumps(cfg.get("send", ["button[data-testid='send-button']", "#composer-submit-button",
                                            "button[aria-label='Send message']", "button[aria-label='发送消息']",
                                            "button[aria-label='发送']"])),
-               json.dumps(cfg.get("model_hint", "")), _COMMON, body))
+               json.dumps(cfg.get("model_hint", "")),
+               json.dumps(cfg.get("busy", ["[data-is-streaming='true']", ".result-streaming", "[aria-busy='true']"])),
+               _COMMON, body))
 
 
 def probe(cfg, arg=None):
@@ -205,7 +238,7 @@ def probe(cfg, arg=None):
   if (arg && location.href !== arg) return {ok: false};
   const c = composer();
   return {ok: !!c && recognizable(), composer_found: !!c, document_readiness_verified: document.readyState === 'complete',
-          streaming: !!q(STOP), model: model(), unavailable: unavailable(), origin: location.origin,
+          streaming: stopInfo().stop_active > 0, model: model(), unavailable: unavailable(), origin: location.origin,
           login: LOGIN.length > 0 && !!q(LOGIN)};""")
 
 
@@ -215,7 +248,7 @@ def insert(cfg, arg):
     return _fn(cfg, """
   const c = composer();
   if (!c || !recognizable()) return {ok: false, error: 'unsupported_chat_page'};
-  if (q(STOP)) return {ok: false, error: 'reply_in_progress'};
+  if (stopInfo().stop_active > 0) return {ok: false, error: 'reply_in_progress'};
   const un = unavailable();
   if (un) return {ok: false, error: 'agent_unavailable:' + un};
   const val = () => (c.value !== undefined ? c.value : text(c)) || '';
@@ -296,14 +329,27 @@ def state(cfg, arg=None):
     return _fn(cfg, """
   const us = turns(USER), as = turns(ASSISTANT);
   const lastUser = us.length ? us[us.length - 1] : null;
-  const replies = lastUser ? as.filter(a => (lastUser.compareDocumentPosition(a) & Node.DOCUMENT_POSITION_FOLLOWING)
-      && (!MULTIPLE_ANSWERS || a.getClientRects().length && text(a))) : [];
+  const after = lastUser ? as.filter(a => (lastUser.compareDocumentPosition(a) & Node.DOCUMENT_POSITION_FOLLOWING)
+      && (!MULTIPLE_ANSWERS || shown(a) && text(a))) : [];
+  // one answer may contain nested answer bodies: only the outermost ones are separate answers
+  const replies = after.filter((a) => !after.some((b) => b !== a && b.contains(a)));
   const choiceRequired = MULTIPLE_ANSWERS && replies.length > 1;
   const reply = choiceRequired ? null : replies.at(-1);
   const c = q(COMPOSER);
+  const strip = (t) => t && STRIP_USER_LABEL ? t.replace(/^(?:You|你)\\s*[:：]\\s*/i, '') : t;
   const rawUser = lastUser ? text(lastUser) : null;
-  // Muse includes the speaker label in its visible bubble.
-  const userText = rawUser && STRIP_USER_LABEL ? rawUser.replace(/^(?:You|你)\\s*[:：]\\s*/i, '') : rawUser;
-  return {user_turns: us.length, last_user: userText,
-          reply: reply ? text(reply) : null, choice_required: choiceRequired, streaming: !!q(STOP), unavailable: unavailable(),
-          composer_empty: !c || !((c.value !== undefined ? c.value : text(c)) || '').trim(), origin: location.origin};""")
+  const userText = strip(rawUser);     // Muse includes the speaker label in its visible bubble
+  const replyText = reply ? text(reply) : null;
+  const turn = reply && (reply.closest('article, [data-testid^="conversation-turn"], [data-message-author-role]') || reply);
+  const busy = !!turn && BUSY.some((s) => turn.matches(s) || turn.querySelector(s));
+  const stop = stopInfo();
+  const composerReady = !!c && shown(c) && usable(c) && !c.readOnly;
+  return {user_turns: us.length, last_user: userText, first_user: us.length ? strip(text(us[0])) : null,
+          reply: replyText, choice_required: choiceRequired, streaming: stop.stop_active > 0 || busy,
+          unavailable: unavailable(),
+          composer_empty: !c || !((c.value !== undefined ? c.value : text(c)) || '').trim(), origin: location.origin,
+          // content-free completion signals (diagnostics): counts, flags, length and a short hash only
+          completion: Object.assign(stop, {busy, composer_ready: composerReady, replies: replies.length,
+                                           reply_len: replyText ? replyText.length : 0,
+                                           reply_hash: replyText ? fnv(replyText) : null,
+                                           visibility: document.visibilityState})};""")

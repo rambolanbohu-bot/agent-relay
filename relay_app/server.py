@@ -266,6 +266,8 @@ class App:
                 M.resolve_uncertain(mid, body["agent"], bool(body.get("arrived")))
             elif action == "retry":
                 M.retry(mid, body["agent"])
+            elif action == "bind":
+                M.bind_tab(mid, body["agent"], body["page"])
             elif action == "rebuild":
                 M.rebuild_session(mid, body["agent"])
             elif action == "recover":
@@ -290,6 +292,8 @@ class App:
         if path == "/api/diagnostics":            # technical; shown only under Settings → Diagnostics
             b = self.browser
             return {"focus_audit": b.focus_audit, "submit_mode": b.submit_mode, "focus_log": b.focus_log[-100:],
+                    "last_submit": b.last_submit, "completion": b.last_completion,
+                    "completion_log": b.completion_log[-100:], "errors": self.meetings.error_log[-20:],
                     "browser_events": b.events[-50:], "storage_error": self.meetings.storage_error,
                     "connected": b.connected()}
         if path == "/api/search":
@@ -377,6 +381,19 @@ def make_handler(app, port):
 
 
 def serve(data_dir, port=8770, open_browser=True, node="node"):
+    # one console per data folder: a second instance would run a second router on the same
+    # meetings (double sends) and pause the first one's meetings at start-up
+    os.makedirs(data_dir, exist_ok=True)
+    from locking import FileLock                      # Candidate 8 OS-held lock (msvcrt / flock)
+    instance = FileLock(os.path.join(data_dir, "console.lock"), timeout=1)
+    try:
+        instance.__enter__()
+    except TimeoutError:
+        url = "http://127.0.0.1:%d/" % port
+        print("Agent Relay is already running for this data folder: " + url)
+        if open_browser:
+            webbrowser.open(url)
+        return None
     app = App(data_dir, node)
     srv = ThreadingHTTPServer(("127.0.0.1", port), make_handler(app, port))
     url = "http://127.0.0.1:%d/" % port
@@ -390,4 +407,5 @@ def serve(data_dir, port=8770, open_browser=True, node="node"):
         pass
     finally:
         app.browser.disconnect()
+        instance.release()
     return app

@@ -27,6 +27,12 @@ M19 P0-01/02 (field failure): the state save fails (WinError 5) right after a re
     the router survives, and once saving works the reply is shown and forwarded exactly once
 M20 a human message whose state save fails is in the ledger and is delivered once later
 M21 restart after a lost save: the recorded reply is repaired from the ledger, no resend
+R01 restore after delivery, saved URL is only a new-chat page, no verified tab: no blank chat is
+    opened or reported restored, the opening task is not re-sent, the user is told
+R02 one verified tab among a blank page and another private chat: bound, the saved URL follows it,
+    the AI keeps "replying" (its delivered message is not sent again)
+R03 two verified tabs: the user chooses; the choice is verified again
+R04 the saved conversation URL opens a blank / different chat: session unavailable, never "ok"
 """
 import json
 import os
@@ -606,6 +612,127 @@ class TestsP0(Base):
         M2.start(mid)
         self.until(lambda: any(a == "a-muse" for a, _ in fb.sends))
         self.assertEqual(len([1 for a, _ in fb.sends if a == "a-gpt"]), 1)
+
+
+class SessionFake(FakeBrowser):
+    """Tabs with a first / last user message; identify() mirrors browser.identify."""
+
+    def __init__(self, registry, tabs, **kw):
+        super().__init__(registry, **kw)
+        self.tabs = dict(tabs)                       # pid -> (url, first, last)
+        self.pins, self.opened = {}, []
+
+    def pages(self):
+        return [(p, t[0]) for p, t in self.tabs.items()]
+
+    def open_page(self, aid, url):
+        pid = max(self.tabs or {0: 0}) + 1
+        self.tabs[pid] = (url, None, None)          # a page that loads blank
+        self.opened.append((aid, url))
+        self.pins[aid] = pid
+        return pid, url
+
+    def unpin(self, aid):
+        self.pins.pop(aid, None)
+
+    def identify(self, aid, pid, first, last):
+        url, f, l = self.tabs.get(pid, (None, None, None))
+        site = self.registry.all()[aid]["url"].split("/")[2]
+        if not url or url.split("/")[2] != site:
+            return False, "other_site"
+        if f is None:
+            return False, "empty_chat"
+        return (f == first and l == last), ("verified" if f == first and l == last else "first_message_differs")
+
+    def candidates(self, aid, first, last):
+        out = []
+        for pid, (url, f, l) in self.tabs.items():
+            if pid in {p for a, p in self.pins.items() if a != aid}:
+                continue
+            ok, why = self.identify(aid, pid, first, last)
+            if why != "other_site":
+                out.append({"page": pid, "path": "/" + url.split("/", 3)[-1], "url": url, "ok": ok, "reason": why})
+        return out
+
+    def bind_verified(self, aid, pid, first, last):
+        from relay_app.browser import Refused
+        if not self.identify(aid, pid, first, last)[0]:
+            raise Refused("session_not_verified")
+        self.pins[aid] = pid
+        return self.tabs[pid][0]
+
+
+class TestsSession(Base):
+    def delivered_meeting(self):
+        """The field case: the opening task was delivered to the host; it is still 'replying';
+        Agent Relay then restarted."""
+        fb = FakeBrowser(self.reg, stream={"a-gpt": 10 ** 6})
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        M.start(mid)
+        self.until(lambda: M.get(mid)["agents"]["a-gpt"]["state"] == "generating")
+        M._stop_thread()
+        opening = next(t for a, t in fb.sends if a == "a-gpt")
+        return mid, opening
+
+    def restart(self, tabs):
+        fb = SessionFake(self.reg, tabs, stream={"a-gpt": 10 ** 6, "a-muse": 10 ** 6})
+        M = self.make(fb)
+        return M, fb
+
+    def test_r01_no_blank_chat(self):
+        mid, opening = self.delivered_meeting()
+        M, fb = self.restart({1: ("https://chatgpt.com/", None, None),
+                              2: ("https://chatgpt.com/c/private", "my own chat", "my own chat")})
+        M.start(mid)
+        st = M.get(mid)["agents"]["a-gpt"]
+        self.assertEqual((st["state"], st["issue"], st["detail"]), ("error", "session_unavailable", "new_chat_url_only"))
+        self.assertNotIn("a-gpt", [a for a, _ in fb.opened])         # no blank ChatGPT chat opened
+        self.assertNotEqual(M.get(mid)["sessions"]["a-gpt"]["state"], "verified")
+        time.sleep(0.4)
+        self.assertFalse(any(a == "a-gpt" for a, _ in fb.sends))     # the opening task is not re-sent
+        self.assertNotIn("a-gpt", fb.pins)                           # the private chat is not bound
+
+    def test_r02_one_verified_tab(self):
+        mid, opening = self.delivered_meeting()
+        M, fb = self.restart({1: ("https://chatgpt.com/", None, None),
+                              2: ("https://chatgpt.com/c/private", "my own chat", "my own chat"),
+                              3: ("https://chatgpt.com/c/real-1", opening, opening)})
+        M.start(mid)
+        m = M.get(mid)
+        self.assertEqual(m["bindings"]["a-gpt"], "https://chatgpt.com/c/real-1")
+        self.assertEqual((m["agents"]["a-gpt"]["state"], m["sessions"]["a-gpt"]["state"]), ("generating", "verified"))
+        self.assertEqual(fb.pins["a-gpt"], 3)
+        time.sleep(0.4)
+        self.assertFalse(any(a == "a-gpt" for a, _ in fb.sends))
+        fb.stream["a-gpt"] = 0                                        # the reply completes: forwarded to Muse
+        fb.last["a-gpt"] = {"nonce": [r for r in self.records() if r.get("kind") == "send_intent"][-1]["nonce"],
+                            "text": opening, "reads": 0, "reply": "主持人开场"}
+        self.until(lambda: any(a == "a-muse" and "主持人开场" in t for a, t in fb.sends))
+
+    def test_r03_choose(self):
+        mid, opening = self.delivered_meeting()
+        M, fb = self.restart({3: ("https://chatgpt.com/c/a", opening, opening), 4: ("https://chatgpt.com/c/b", opening, opening)})
+        M.start(mid)
+        st = M.get(mid)["agents"]["a-gpt"]
+        self.assertEqual(st["issue"], "session_choose")
+        self.assertEqual(sorted(c["page"] for c in M.get(mid)["sessions"]["a-gpt"]["candidates"]), [3, 4])
+        M.bind_tab(mid, "a-gpt", 4)
+        m = M.get(mid)
+        self.assertEqual((m["bindings"]["a-gpt"], m["agents"]["a-gpt"]["state"]), ("https://chatgpt.com/c/b", "generating"))
+
+    def test_r04_saved_url_opens_blank(self):
+        mid, opening = self.delivered_meeting()
+        M, fb = self.restart({})
+        M.session_wait_s = 2
+        x = M.get(mid)
+        x["bindings"]["a-gpt"] = "https://chatgpt.com/c/gone"
+        M._save(x)
+        M.start(mid)
+        st = M.get(mid)["agents"]["a-gpt"]
+        self.assertEqual((st["state"], st["issue"]), ("error", "session_unavailable"))
+        self.assertIn(("a-gpt", "https://chatgpt.com/c/gone"), fb.opened)
+        self.assertEqual(M.get(mid)["sessions"]["a-gpt"]["state"], "unavailable")
 
 
 if __name__ == "__main__":

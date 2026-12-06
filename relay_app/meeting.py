@@ -140,6 +140,7 @@ def parse_command(text):
 
 
 class Meetings:
+    session_wait_s = 20
     def __init__(self, data_dir, registry, platforms, poll_s=1.0, reply_timeout_s=900):
         self.data_dir, self.registry, self.platforms = data_dir, registry, platforms
         self.poll_s, self.reply_timeout_s = poll_s, reply_timeout_s
@@ -149,6 +150,7 @@ class Meetings:
         self.mdir = os.path.join(data_dir, "meetings")
         os.makedirs(self.mdir, exist_ok=True)
         self.browser, self.active, self.storage_error = None, None, None
+        self.error_log = []
         self._lock = threading.RLock()
         self._thread, self._gen = None, 0
         self.set_browser(None)
@@ -268,6 +270,10 @@ class Meetings:
         records = records if records is not None else file_log.read_records(self.log_path)
         return max([r["no"] for r in records if r.get("project_id") == mid and isinstance(r.get("no"), int)] or [0])
 
+    def _ledger_max_seq(self):
+        recs = file_log.read_records(self.log_path)
+        return recs[-1]["seq"] if recs else 0
+
     def _reserve_no(self, mid, records=None):
         """The next meeting number: above both the state's counter and every number already
         in the ledger (a lost state save can never make two messages share a number)."""
@@ -338,49 +344,140 @@ class Meetings:
         return mid
 
     # -- sessions (fresh chat per meeting; restore when continuing) ----------------------
-    def _ensure_sessions(self, mid):
-        """Open (or find) each member's chat for this meeting. A fresh meeting gets a new chat
-        per member; a continued one reopens its own chat. If that chat cannot be opened (the
-        site shows another page), the agent is marked session_unavailable: never pretended."""
+    def _sent_texts(self, mid, aid, since_seq=0):
+        """(first, last, count) of the texts Agent Relay delivered to this agent in this meeting
+        (effective ledger messages; after since_seq when its chat was rebuilt)."""
+        recs = file_log.read_records(self.log_path)
+        sent = [r for r in file_log.project_view(recs, mid)["effective"]
+                if r.get("status") == "sent" and r.get("recipient") == aid and (r.get("seq") or 0) > since_seq]
+        if not sent:
+            return None, None, 0
+        return sent[0]["content"], sent[-1]["content"], len(sent)
+
+    def _resume_state(self, mid, aid):
+        """After a session problem is solved: replying if its last delivery has no reply yet."""
+        recs = file_log.read_records(self.log_path)
+        eff = file_log.project_view(recs, mid)["effective"]
+        last_sent = max([r["seq"] for r in eff if r.get("status") == "sent" and r.get("recipient") == aid] or [0])
+        last_reply = max([r["seq"] for r in eff if r.get("status") == "received" and r.get("sender") == aid] or [0])
+        return "generating" if last_sent > last_reply else "idle"
+
+    def _ensure_sessions(self, mid, only=None):
+        """Find each member's chat for this meeting.
+        - Nothing delivered to it yet: a fresh chat is opened (or the one opened earlier in this
+          connection is kept).
+        - Something was delivered: ONLY a tab that is verified to be this meeting's chat is used
+          (browser.identify: same site, first and last user messages are exactly the first and
+          last texts Agent Relay delivered there). A blank page, another private chat or a
+          lookalike is never bound and never reported as restored. One verified tab -> bound
+          (and the saved URL follows it); several -> the user chooses; none -> the saved
+          conversation URL is opened in the background and verified the same way; if that
+          fails (or the saved URL is only a new-chat page) the agent is marked
+          session_unavailable. Nothing already delivered is ever sent again."""
         b = self.browser
         if not hasattr(b, "open_page"):
             return
+        from .platforms import classify, new_chat_url
         known = self.registry.all()
         m = self.get(mid)
-        for aid in m["members"]:
-            url = m["bindings"].get(aid)
-            st = self._agent(m, aid)
-            if st["state"] == "error" and st["issue"] == "session_unavailable":
+        for aid in (only or m["members"]):
+            if aid not in m["members"]:
                 continue
+            st = self._agent(m, aid)
+            if st["state"] in ("sending", "uncertain"):
+                continue                                     # the user resolves that first
+            if st["state"] == "error" and st["issue"] in ("session_unavailable", "session_choose") and not only:
+                continue
+            url = m["bindings"].get(aid)
             cfg = self.platforms.get(known.get(aid, {}).get("platform"), {})
+            first, last, n = self._sent_texts(mid, aid, m["sessions"].get(aid, {}).get("since_seq", 0))
             try:
-                if not url:
-                    from .platforms import classify, new_chat_url
+                if n == 0:
+                    pin = b.pins.get(aid) if hasattr(b, "pins") else None
+                    if url and pin is not None and dict(b.pages()).get(pin) == url:
+                        self._mutate(mid, lambda x: x["sessions"][aid].update(state="ok"))
+                        continue
                     _, loaded = b.open_page(aid, new_chat_url(cfg, known[aid]["url"]))
                     kind = classify(cfg, loaded)
                     self._mutate(mid, lambda x: (x["bindings"].__setitem__(aid, loaded),
                                                  x["sessions"][aid].update(state="ok" if kind else "unknown")))
                     continue
-                try:                                          # the chat may still be open in a tab
-                    b.unpin(aid)
-                    b.page_id(aid)
-                    self._mutate(mid, lambda x: x["sessions"][aid].update(state="ok"))
-                    continue
-                except Exception:
-                    pass
-                _, loaded = b.open_page(aid, url)
-                if loaded != url:
-                    b.unpin(aid)
-
-                    def bad(x, loaded=loaded):
-                        x["sessions"][aid].update(state="unavailable", shown=loaded)
-                        self._agent(x, aid).update(state="error", issue="session_unavailable", detail=None)
-                        self._event(x, "session_unavailable", show=True, agent=aid)
-                    self._mutate(mid, bad)
-                else:
-                    self._mutate(mid, lambda x: x["sessions"][aid].update(state="ok"))
+                self._verify_session(mid, aid, url, cfg, first, last)
             except Exception as error:                      # the router reports a missing tab per agent
-                self._mutate(mid, lambda x, e=str(error): self._event(x, "open_page_failed: " + e, agent=aid))
+                self._mutate(mid, lambda x, e=str(error): self._event(x, "open_page_failed: " + e[:160], agent=aid))
+
+    def _verify_session(self, mid, aid, url, cfg, first, last):
+        from .platforms import classify
+        b = self.browser
+        pin = b.pins.get(aid)
+        if pin is not None and b.identify(aid, pin, first, last)[0]:
+            self._session_ok(mid, aid, dict(b.pages())[pin])
+            return
+        b.unpin(aid)
+        cands = b.candidates(aid, first, last)
+        good = [c for c in cands if c["ok"]]
+        if len(good) == 1:
+            self._session_ok(mid, aid, b.bind_verified(aid, good[0]["page"], first, last))
+            return
+        if len(good) > 1:
+            self._session_problem(mid, aid, "session_choose", [{k: c[k] for k in ("page", "path")} for c in good])
+            return
+        if url and classify(cfg, url) == "chat":                # reopen the saved conversation, then verify
+            pid, _ = b.open_page(aid, url)
+            why = "empty_chat"
+            for _ in range(self.session_wait_s):          # the saved chat may take a while to render
+                ok, why = b.identify(aid, pid, first, last)
+                if ok or why not in ("empty_chat", "first_message_differs", "last_message_differs"):
+                    break
+                time.sleep(1)
+            if ok:
+                self._session_ok(mid, aid, b.bind_verified(aid, pid, first, last))
+                return
+            b.unpin(aid)
+            self._session_problem(mid, aid, "session_unavailable", [], why)
+            return
+        self._session_problem(mid, aid, "session_unavailable", [], "new_chat_url_only")
+
+    def _session_ok(self, mid, aid, url):
+        state = self._resume_state(mid, aid)
+
+        def fn(x):
+            old = x["bindings"].get(aid)
+            x["bindings"][aid] = url
+            x["sessions"][aid].update(state="verified", candidates=[], reason=None)
+            st = self._agent(x, aid)
+            if st["state"] == "error" and str(st.get("issue")).startswith("session_"):
+                st.update(state=state, issue=None, detail=None, since=_now())
+            if old != url:
+                self._event(x, "session_verified", show=True, agent=aid)
+        self._mutate(mid, fn)
+
+    def _session_problem(self, mid, aid, issue, candidates, reason=None):
+        def fn(x):
+            x["sessions"][aid].update(state="unavailable" if issue == "session_unavailable" else "choose",
+                                      candidates=candidates, reason=reason)
+            st = self._agent(x, aid)
+            if st["state"] in ("idle", "generating", "error"):
+                st.update(state="error", issue=issue, detail=reason)
+            self._event(x, issue, show=True, agent=aid)
+        self._mutate(mid, fn)
+
+    def bind_tab(self, mid, aid, page):
+        """The user picked one of the verified tabs (session_choose). It is verified again."""
+        m = self.get(mid)
+        if aid not in m["members"]:
+            raise UserError("not_participant", "not a member")
+        first, last, n = self._sent_texts(mid, aid, m["sessions"].get(aid, {}).get("since_seq", 0))
+        if not n:
+            raise UserError("nothing_delivered", "nothing was delivered to this AI yet")
+        from .browser import Refused
+        try:
+            url = self.browser.bind_verified(aid, int(page), first, last)
+        except Refused as error:
+            raise UserError("session_not_verified", str(error)) from None
+        self._session_ok(mid, aid, url)
+        if self.get(mid)["status"] in ("running", "budget"):
+            self._start_thread(mid)
 
     def _page_check(self, mid):
         """Read (never change) each member's chat: is it a usable, signed-in chat page, and
@@ -549,6 +646,7 @@ class Meetings:
             try:
                 self._mutate(mid, fn)
             except storage.StorageError as error:          # recorded: the router queues it (_reconcile)
+                self._log_error(mid, error)
                 self.storage_error = {"mid": mid, "error": str(error)[:200], "t": _now()}
         return no
 
@@ -612,7 +710,7 @@ class Meetings:
             if x["host"] == old:
                 x["host"] = new
             x["bindings"][new] = None
-            x["sessions"][new] = {"intro": False, "state": "new"}
+            x["sessions"][new] = {"intro": False, "state": "new", "since_seq": self._ledger_max_seq()}
             x["agents"].pop(new, None)
             self._agent(x, new)
             x["queues"][new] = []
@@ -647,7 +745,8 @@ class Meetings:
 
         def fn(x):
             x["bindings"][aid] = None
-            x["sessions"][aid] = {"intro": False, "state": "new", "rebuilt": True}
+            x["sessions"][aid] = {"intro": False, "state": "new", "rebuilt": True,
+                                  "since_seq": self._ledger_max_seq()}
             self._agent(x, aid).update(state="idle", issue=None, detail=None)
             ctx = self._context_text(x, rebuilt=True)
             no = self._add_item(x, RELAY, "system", ctx, [aid], label="rebuilt", priority=True)
@@ -696,9 +795,13 @@ class Meetings:
             st = self._agent(x, aid)
             if st["state"] != "error":
                 return
+            if str(st.get("issue")).startswith("session_"):
+                return                                       # handled by _ensure_sessions below
             st.update(state="generating" if st.get("issue") == "no_reply" else "idle", issue=None, detail=None,
                       since=_now(), retries=0, next_try=0)
         self._mutate(mid, fn)
+        if self.active == mid and self.connected():
+            self._ensure_sessions(mid, only=[aid])
         m = self.get(mid)
         if m["status"] in ("running", "budget"):
             self._start_thread(mid)
@@ -743,10 +846,11 @@ class Meetings:
         return max([r.get("turn_number", 0) for r in file_log.project_view(records, mid)["effective"]] or [0])
 
     def _record_sent(self, mid, aid, inf):
+        sub = (getattr(self.browser, "last_submit", None) or {}).get(aid) or {}
         self._record({"kind": "message", "project_id": mid, "message_id": "m-" + inf["nonce"],
                       "send_nonce": inf["nonce"], "sender": file_log.MULTI_SENT_SENDER, "recipient": aid,
                       "items": inf["items"], "turn_number": self._turn(mid) + 1, "content": inf["text"],
-                      "status": "sent"})
+                      "status": "sent", "submit_method": sub.get("method") if sub.get("nonce") == inf["nonce"] else None})
 
     def _settle(self, x, aid, outcome, issue=None, detail=None, retry_in=None):
         """Apply a delivery outcome to the agent and the messages it carried."""
@@ -846,10 +950,12 @@ class Meetings:
             except OSError as error:                         # e.g. Windows refused a file replace (WinError 5)
                 # the state on disk is the last good one; the ledger has every message. Wait and
                 # repair (_reconcile) on the next pass. No send is retried because of this.
+                self._log_error(mid, error)
                 self.storage_error = {"mid": mid, "error": str(error)[:200], "t": _now()}
                 time.sleep(2)
                 continue
             except Exception as error:                       # never die silently
+                self._log_error(mid, error)
                 try:
                     self._mutate(mid, lambda x, e=str(error): (self._event(x, "router error: " + e, show=True),
                                                                 self._set_status(x, "paused", "paused: error")))
@@ -857,6 +963,18 @@ class Meetings:
                     self.storage_error = {"mid": mid, "error": str(e2)[:200], "t": _now()}
                 return
             time.sleep(self.poll_s)
+
+    def _log_error(self, mid, error):
+        """Sanitized traceback, in memory (diagnostics) and in relay_data/logs/errors.jsonl."""
+        rec = dict(sanitized_trace(error), mid=mid, t=_now())
+        self.error_log = (self.error_log + [rec])[-50:]
+        try:
+            folder = os.path.join(self.data_dir, "logs")
+            os.makedirs(folder, exist_ok=True)
+            with open(os.path.join(folder, "errors.jsonl"), "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
 
     def _deliver_all(self, mid, gen):
         m = self.get(mid)
@@ -1024,7 +1142,21 @@ class Meetings:
                                          self._event(x, "record_failed", show=True, agent=aid)))
             return
         attention = "choice" if err == "answer_choice_required" else None   # ChatGPT shows two answers
-        self._mutate(mid, lambda x: self._agent(x, aid).update(last_error=err or None, attention=attention))
+        comp = (getattr(self.browser, "last_completion", None) or {}).get(aid)
+        lost = err.startswith(("chat_tab_not_found", "chat_url_changed", "tab_bound", "chat_tab_ambiguous"))
+
+        def fn(x):
+            a = self._agent(x, aid)
+            a.update(last_error=err or None, attention=attention,
+                     completion={"reason": comp["reason"], "t": comp["t"]} if comp else None)
+            if lost and not a.get("tab_lost_since"):
+                a["tab_lost_since"] = _now()
+            elif not lost:
+                a.pop("tab_lost_since", None)
+            return lost and _now() - a["tab_lost_since"] > 20
+        if self._mutate(mid, fn):                            # the tab is gone or navigated: verified search only
+            self._mutate(mid, lambda x: self._agent(x, aid).pop("tab_lost_since", None))
+            self._ensure_sessions(mid, only=[aid])
         if _now() - st.get("since", _now()) > self.reply_timeout_s:
             self._mutate(mid, lambda x: (self._agent(x, aid).update(state="error", issue="no_reply",
                                                                      detail=st.get("last_error")),
@@ -1231,7 +1363,7 @@ class Meetings:
             s = "offline" if s != "generating" else s
         return {"state": s, "issue": st.get("issue"), "detail": st.get("detail"), "queue": len(m["queues"].get(aid, [])),
                 "since": st.get("since"), "session": m["sessions"].get(aid, {}), "last_error": st.get("last_error"),
-                "attention": st.get("attention")}
+                "attention": st.get("attention"), "completion": st.get("completion")}
 
     def view(self, mid):
         m = self.get(mid)
@@ -1288,6 +1420,17 @@ class Meetings:
             if a["id"] == art_id:
                 return a
         raise UserError("not_found", "outcome not found")
+
+
+def sanitized_trace(error):
+    """Exception type, message and the last frames as file:line in function. No locals, no
+    arguments, the user's home folder shortened to ~."""
+    import traceback
+    home = os.path.expanduser("~")
+    frames = [("%s:%d in %s" % (os.path.basename(f.filename), f.lineno, f.name))
+              for f in traceback.extract_tb(error.__traceback__)[-8:]]
+    msg = ("%s: %s" % (type(error).__name__, error)).replace(home, "~")[:300]
+    return {"error": msg, "frames": frames}
 
 
 class _Blocked(Exception):

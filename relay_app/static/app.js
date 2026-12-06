@@ -169,7 +169,7 @@ function drawMeeting() {
   $("#btn-arch").textContent = m.archived ? t("unarchive") : t("archive");
   $("#m-members").innerHTML = m.members.map((a) => { const s = V.agents[a];
     return `<div class="mem">${av(a)}<div><b>${esc(nm(a))}</b> ${roleOf(a)}${m.people[a].duty ? `<small>${esc(m.people[a].duty)}</small>` : ""}</div>
-      <span class="pill ${agCls(s.state)}" ${s.state === "generating" ? 'aria-busy="true"' : ""}>${t("ag." + s.state)}${s.queue ? " · " + s.queue : ""}</span></div>`; }).join("");
+      <span class="pill ${agCls(s.state)}" title="${esc(s.completion ? s.completion.reason : "")}" ${s.state === "generating" ? 'aria-busy="true"' : ""}>${t("ag." + s.state)}${s.queue ? " · " + s.queue : ""}</span></div>`; }).join("");
   const b = m.budget;
   $("#m-budget").textContent = t("budget_line", {n: m.ai_count, max: b.max_ai, min: V.elapsed_min, maxmin: b.minutes});
   $("#m-budget").title = V.latency.p95_s != null ? t("p95", {s: V.latency.p95_s}).replace(/^ · /, "") : "";
@@ -198,7 +198,9 @@ function drawAlerts() {
   for (const a of m.members) {
     const s = V.agents[a], who = esc(nm(a));
     if (s.state === "uncertain") out.push(`<div class="note bad">${t("a_uncertain", {who})} ${btn(t("arrived"), `data-unc="${esc(a)}" data-arr="1"`)} ${btn(t("not_arrived"), `data-unc="${esc(a)}" data-arr=""`, "secondary")}</div>`);
-    else if (s.state === "error" && s.issue === "session_unavailable") out.push(`<div class="note warn">${t("a_session", {who})} ${btn(t("rebuild"), `data-rebuild="${esc(a)}"`)}</div>`);
+    else if (s.state === "error" && s.issue === "session_unavailable") out.push(`<div class="note warn">${t("a_session", {who})} ${btn(t("retry"), `data-retry="${esc(a)}"`)} ${btn(t("rebuild"), `data-rebuild="${esc(a)}"`, "secondary")}</div>`);
+    else if (s.state === "error" && s.issue === "session_choose") out.push(`<div class="note warn">${t("a_session_choose", {who})} ${(s.session.candidates || []).map((c) =>
+      btn(t("bind_this", {p: c.path}), `data-bind="${esc(a)}" data-page="${c.page}"`)).join(" ")} ${btn(t("rebuild"), `data-rebuild="${esc(a)}"`, "secondary")}</div>`);
     else if (s.state === "error") out.push(`<div class="note bad">${t(has("a_" + s.issue) ? "a_" + s.issue : "a_not_sent", {who, d: esc(has("err." + s.detail) ? t("err." + s.detail) : s.detail || "")})} ${btn(t("retry"), `data-retry="${esc(a)}"`)}</div>`);
     if (s.attention === "choice") out.push(`<div class="note warn">${t("a_choice", {who})}</div>`);
   }
@@ -210,6 +212,7 @@ function drawAlerts() {
   $("#alerts").innerHTML = out.join("");
   $$("[data-unc]").forEach((x) => x.onclick = () => act("uncertain", {agent: x.dataset.unc, arrived: !!x.dataset.arr}));
   $$("[data-retry]").forEach((x) => x.onclick = () => act("retry", {agent: x.dataset.retry}));
+  $$("[data-bind]").forEach((x) => x.onclick = () => confirm(t("bind_confirm")) && act("bind", {agent: x.dataset.bind, page: +x.dataset.page}));
   $$("[data-rebuild]").forEach((x) => x.onclick = () => act("rebuild", {agent: x.dataset.rebuild}));
   $$("[data-x]").forEach((x) => x.onclick = () => ({connect: () => connect(x), recover: () => act("recover"), continue: () => act("continue", {}),
     summary: () => act("request", {what: "summary"}), final: () => act("request", {what: "final"})})[x.dataset.x]());
@@ -235,7 +238,7 @@ function drawChat() {
   rows.sort((a, b) => a.t - b.t);
   box.innerHTML = rows.map(({c, e}) => {
     if (e) { const who = e.agent ? nm(e.agent) + "：" : "";
-      return `<div class="sys"><span>${hm(e.t)} ${esc(has("ev." + e.text) ? t("ev." + e.text) : who + e.text)}</span></div>`; }
+      return `<div class="sys"><span>${hm(e.t)} ${esc(has("ev." + e.text) ? who + t("ev." + e.text) : who + e.text)}</span></div>`; }
     if (c.from === "relay" || c.kind === "request") {
       const label = has("sys." + c.label) ? t("sys." + c.label) : c.label || "";
       return `<div class="sys" id="no-${c.no}"><span>#${c.no} ${hm(c.t)} ${esc(label)}</span>

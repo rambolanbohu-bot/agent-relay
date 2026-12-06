@@ -87,6 +87,7 @@ class Browser:
         # how a message is submitted: "enter" (CDP key event, RC14-validated default) or
         # "click" (the page's own send button clicked from page JavaScript: no CDP input at all)
         self.submit_mode = os.environ.get("RELAY_SUBMIT_MODE") or "enter"
+        self.last_submit, self.last_completion, self.completion_log = {}, {}, []
 
     # -- connection ------------------------------------------------------------------
     def connect(self, node, entry, connect):
@@ -389,6 +390,8 @@ class Browser:
                     clicked = bool(sub.get("clicked"))
                 except Refused:
                     return {"ok": True, "delivery": "uncertain", "error": "submit_unconfirmed"}
+            method = "click" if clicked else ("enter_fallback" if self.submit_mode == "click" else "enter")
+            self.last_submit[agent_id] = {"nonce": cmd["nonce"], "method": method, "page": pid, "t": time.time()}
             if not clicked:
                 try:
                     self._call("press_key", {"pageId": pid, "key": "Enter"}, agent_id)
@@ -406,6 +409,37 @@ class Browser:
             time.sleep(0.5)
         return {"ok": True, "delivery": "uncertain", "error": "send_unconfirmed"}   # never resent automatically
 
+    def _completion(self, agent_id, reason, a, b=None):
+        """Content-free record of how completion was judged (Settings -> Diagnostics)."""
+        rec = {"t": time.time(), "agent": agent_id, "reason": reason,
+               "a": (a or {}).get("completion"), "b": (b or {}).get("completion")}
+        prev = self.last_completion.get(agent_id)
+        self.last_completion[agent_id] = rec
+        if not prev or prev["reason"] != reason:
+            self.completion_log.append(rec)
+            self.completion_log = self.completion_log[-300:]
+
+    @staticmethod
+    def _still_generating(a, b):
+        """Why the reply is not complete yet, or None. Multi-signal: a visible, enabled stop
+        button in the composer's control area (hidden / disabled / unrelated ones never count),
+        a busy marker on the reply, text that changed between the two samples, or a composer
+        that is not usable again. Text stability alone is never enough; the tab being in the
+        background or minimised is not a signal either way."""
+        ca, cb = a.get("completion") or {}, b.get("completion") or {}
+        if "stop_active" in ca or "stop_active" in cb:
+            if ca.get("stop_active") or cb.get("stop_active"):
+                return "stop_active"
+            if ca.get("busy") or cb.get("busy"):
+                return "busy_marker"
+        elif a.get("streaming") or b.get("streaming"):          # older page script without signals
+            return "streaming"
+        if a.get("reply") != b.get("reply"):
+            return "text_changing"
+        if cb and not cb.get("composer_ready", True):
+            return "composer_not_ready"
+        return None
+
     def _read_latest(self, cmd):
         agent_id = cmd["site"]
         last = self._last_sent(agent_id, cmd.get("session_id"))
@@ -413,22 +447,77 @@ class Browser:
         _, a = self.script(agent_id, P.state, expect=expect)
         ours = bool(last) and norm(a.get("last_user")) == norm(expect)
         if a.get("choice_required") and ours:
+            self._completion(agent_id, "choice_required", a)
             return {"ok": False, "found": False, "error": "answer_choice_required"}
         if a.get("unavailable") and not a.get("streaming") and (not a.get("reply") or not ours):
             # quota used up / error banner and no reply to our message: report, do not keep guessing
+            self._completion(agent_id, "unavailable", a)
             return {"ok": False, "found": False, "error": "agent_unavailable:" + a["unavailable"]}
         if not a.get("reply"):
+            self._completion(agent_id, "no_reply_yet" if ours else "last_user_not_ours", a)
             return {"found": False}
         time.sleep(self.stable_s)
         _, b = self.script(agent_id, P.state, expect=expect)
         if b.get("choice_required"):
+            self._completion(agent_id, "choice_required", a, b)
             return {"ok": False, "found": False, "error": "answer_choice_required"}
         if not b.get("reply"):
+            self._completion(agent_id, "reply_vanished", a, b)
             return {"found": False}
         # bound to our send only if the page's last user turn is exactly the text we sent
         reply_to = None
         if last and norm(b["last_user"]) == norm(expect):
             reply_to = last.get("send_nonce")
-        streaming = bool(a["streaming"] or b["streaming"] or a["reply"] != b["reply"])
-        return {"found": True, "content": b["reply"], "streaming": streaming, "reply_to_nonce": reply_to,
+        why = self._still_generating(a, b)
+        self._completion(agent_id, why or ("complete" if reply_to else "complete_unlinked"), a, b)
+        return {"found": True, "content": b["reply"], "streaming": why is not None, "reply_to_nonce": reply_to,
                 "strategy": "mcp_evaluate_script"}
+
+    def identify(self, agent_id, pid, first, last):
+        """Is tab `pid` this meeting's chat for this agent? Same platform and site, a usable
+        chat page, and its FIRST user message is the first text Agent Relay sent there (it
+        carries the meeting's intro: goal, participants, numbers) and its LAST user message is
+        the last text Agent Relay sent. Returns (ok, reason). Page text is compared, not kept."""
+        a, cfg = self._agent(agent_id)
+        url = dict(self.pages()).get(pid)
+        if not url:
+            return False, "tab_closed"
+        if P.platform_for_url(self.platforms, url) != a["platform"] or P.split_url(url)[0] != P.split_url(a["url"])[0]:
+            return False, "other_site"
+        if P.classify(cfg, url) is None:
+            return False, "not_a_chat"
+        st = _json_of(self._call("evaluate_script", {"pageId": pid, "function": P.state(cfg)}, agent_id))
+        if not st.get("user_turns"):
+            return False, "empty_chat"
+        if norm(st.get("first_user")) != norm(first):
+            return False, "first_message_differs"
+        if norm(st.get("last_user")) != norm(last):
+            return False, "last_message_differs"
+        return True, "verified"
+
+    def candidates(self, agent_id, first, last):
+        """Open tabs of the agent's platform that pass identify(), plus the ones that do not
+        (with the reason, path only). Tabs pinned to another agent are skipped."""
+        a, cfg = self._agent(agent_id)
+        out = []
+        others = {pid for aid, pid in self.pins.items() if aid != agent_id}
+        for pid, url in self.pages():
+            if pid in others or P.platform_for_url(self.platforms, url) != a["platform"]:
+                continue
+            try:
+                ok, why = self.identify(agent_id, pid, first, last)
+            except Refused as error:
+                ok, why = False, str(error)[:60]
+            out.append({"page": pid, "path": (P.split_url(url)[1] or "")[:80], "url": url, "ok": ok, "reason": why})
+        return out
+
+    def bind_verified(self, agent_id, pid, first, last):
+        ok, why = self.identify(agent_id, pid, first, last)
+        if not ok:
+            raise Refused("session_not_verified:" + why)
+        for other, p in list(self.pins.items()):
+            if p == pid and other != agent_id:
+                raise Refused("tab_bound_to_another_agent")
+        self.first_transitions.pop(agent_id, None)
+        self.pins[agent_id] = pid
+        return dict(self.pages())[pid]
