@@ -53,8 +53,22 @@ MIN_PREFIX = 80
 
 
 def norm2(text):
-    """norm() that also ignores invisible characters and non-breaking spaces (page rendering)."""
-    return norm(_INVISIBLE.sub("", (text or "").replace("\u00a0", " ")))
+    """The page scripts' nrm(): Unicode NFC, invisible characters removed, non-breaking spaces as
+    spaces, whitespace collapsed."""
+    import unicodedata
+    return norm(_INVISIBLE.sub("", unicodedata.normalize("NFC", text or "").replace("\u00a0", " ")))
+
+
+_MARK = re.compile(r"^\s*(?:[-*+\u2022]\s+|\d+[.)]\s+|>\s?|#{1,6}\s+)")
+
+
+def loose(text):
+    """The page scripts' loose(): what a rich-text editor keeps of Markdown (list, quote, heading,
+    emphasis and code marks dropped), whitespace removed; every other character must match."""
+    import unicodedata
+    t = _INVISIBLE.sub("", unicodedata.normalize("NFC", text or "").replace("\u00a0", " "))
+    t = "\n".join(_MARK.sub("", line) for line in re.split(r"\r?\n", t))
+    return re.sub(r"\s+", "", re.sub(r"[`*_~]", "", t))
 
 
 def matches(page_text, ours):
@@ -69,6 +83,8 @@ def matches(page_text, ours):
         return "exact"
     if re.sub(r"\s+", "", a) == re.sub(r"\s+", "", b):
         return "compact"
+    if loose(page_text) and loose(page_text) == loose(ours):
+        return "loose"
     cut = re.sub(r"[\s.…]+$", "", a)
     if len(cut) >= MIN_PREFIX and len(cut) < len(b) and b.startswith(cut):
         return "prefix"
@@ -86,8 +102,8 @@ def is_ours(page_text, ours, turns=None, expect_turns=None):
     how = matches(page_text, ours)
     if strong(how):
         return how
-    if how == "prefix" and expect_turns is not None and turns == expect_turns:
-        return "prefix+position"
+    if how in ("prefix", "loose") and expect_turns is not None and turns == expect_turns:
+        return how + "+position"
     return None
 
 
@@ -143,6 +159,7 @@ class Browser:
         self.last_submit, self.last_completion, self.completion_log = {}, {}, []
         self.delivery_log = []
         self._stable, self.extra_stable_s = {}, 4.0
+        self.last_fill, self.own_unsent = {}, {}
 
     # -- connection ------------------------------------------------------------------
     def connect(self, node, entry, connect):
@@ -428,18 +445,31 @@ class Browser:
         agent_id, text = cmd["site"], cmd["text"]
         prev = self._last_sent(agent_id, cmd.get("session_id"))
         with self._lock:                       # insert + Enter are one step on the shared MCP connection
-            try:                               # nothing typed yet: a refusal is definitely not sent
-                pid, st = self.script(agent_id, P.insert, text, expect=prev and prev.get("content"))
+            # stages 1-3 in the page: check what the box holds, fill, verify (nothing submitted yet)
+            own = self.own_unsent.get(agent_id, [])
+            try:
+                pid, st = self.script(agent_id, P.insert, {"text": text, "own": own},
+                                      expect=prev and prev.get("content"))
             except Refused as error:
                 return {"ok": False, "error": "no_tab_for_site:" + str(error), "delivery": "not_sent"}
+            diag = {k: st.get(k) for k in ("stage", "method", "match", "composer_kind", "expected_len", "expected_hash",
+                                           "actual_len", "actual_hash", "send_button", "composer_reason")}
+            self.last_fill[agent_id] = dict(diag, nonce=cmd["nonce"], ok=bool(st.get("ok")), error=st.get("error"),
+                                            t=time.time())
             if not st.get("ok"):
                 err = st.get("error") or ""
-                code = err if err.startswith("agent_unavailable:") or err == "unsupported_chat_page" else \
+                if err == "composer_fill_mismatch" and st.get("own_hash"):
+                    # our own text stays in the box: remembered so the next try may replace it
+                    # (and only it); a user's draft is never in this list
+                    self.own_unsent[agent_id] = (own + [st["own_hash"]])[-5:]
+                code = err if err.startswith("agent_unavailable:") or err in (
+                    "unsupported_chat_page", "composer_has_other_text") else \
                     "send_button_disabled_streaming" if err in ("reply_in_progress", "composer_not_ready") \
+                    else "composer_input_not_accepted" if err in ("composer_fill_mismatch", "composer_fill_empty") \
                     else "composer_or_send_button_missing"
-                if err == "composer_not_ready":
-                    self._delivery(agent_id, cmd["nonce"], "not_sent:composer_not_ready", st.get("composer_reason"))
-                return {"ok": False, "delivery": "not_sent", "detail": err, "error": code}   # nothing typed
+                self._delivery(agent_id, cmd["nonce"], "not_sent:%s:%s" % (st.get("stage") or "precheck", err), diag)
+                return {"ok": False, "delivery": "not_sent", "detail": err, "error": code}   # nothing submitted
+            self._delivery(agent_id, cmd["nonce"], "filled:%s" % st.get("stage"), diag)
             before = st["user_turns"]
             clicked = False
             if self.submit_mode == "click":
@@ -451,11 +481,12 @@ class Browser:
             method = "click" if clicked else ("enter_fallback" if self.submit_mode == "click" else "enter")
             self.last_submit[agent_id] = {"nonce": cmd["nonce"], "method": method, "page": pid, "t": time.time(),
                                           "before": before}
-            if not clicked:
+            if not clicked:                    # stage 4: submit
                 try:
                     self._call("press_key", {"pageId": pid, "key": "Enter"}, agent_id)
                 except Refused:
                     return {"ok": True, "delivery": "uncertain", "error": "submit_unconfirmed"}
+            self.own_unsent.pop(agent_id, None)    # submitted: from now on only background checks decide
         deadline = time.monotonic() + self.send_confirm_s
         while time.monotonic() < deadline:
             try:                               # the page may be navigating (new chat -> conversation)

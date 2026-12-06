@@ -85,6 +85,8 @@ SITE_ORIGINS = {
 # Errors that prove the message was definitely NOT sent.
 DEFINITELY_NOT_SENT = {
     "composer_or_send_button_missing",
+    # Agent Relay V2: the message box holds someone else's text; nothing was typed or submitted
+    "composer_has_other_text",
     "unsupported_chat_page",
     "send_button_disabled_streaming",
     "composer_input_not_accepted",

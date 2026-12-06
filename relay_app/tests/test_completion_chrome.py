@@ -7,6 +7,9 @@ P05 transparent (opacity 0) stop button                         P06 visible, ena
 P07 two visible answers after the last user message = choice    P08 nested answer bodies = one answer
 P09 a busy marker on the reply                                  P10 first / last user message for session identity
 P11 a hidden fallback box next to a usable editor = ready       P12 a disabled box: reason, and the next send refuses
+F01 rich editor: Markdown text pasted as plain text, verified     F02 rich editor that turns Markdown into lists: "loose" match
+F03 the user's own draft in the box: refused, draft untouched     F04 this transaction's text already in the box: reused, not doubled
+F05 Relay's own earlier unsent text: replaced by the new text     F06 an editor that changes the text: mismatch with lengths / hashes
 
 Skipped when Chrome or the MCP server is not available (RELAY_TEST_CHROME=<chrome binary>).
 """
@@ -46,8 +49,26 @@ PAGES = {
     "cready": (TURNS % '<div data-response-body>done</div>',
                '<form><textarea id="prompt-textarea" style="display:none"></textarea><div contenteditable="true"></div></form>', ""),
     "cdisabled": (TURNS % '<div data-response-body>done</div>', '<form><textarea id="prompt-textarea" disabled></textarea></form>', ""),
+    # message-box fixtures (F01-F06); RICH* mimic a ProseMirror-style editor
+    "f_paste": ("", '<form><div id="prompt-textarea" contenteditable="true"></div><button data-testid="send-button">S</button></form>',
+                "<script>const e=document.getElementById('prompt-textarea');e.addEventListener('paste',(ev)=>{ev.preventDefault();"
+                "e.innerHTML=ev.clipboardData.getData('text/plain').split('\\n').map(l=>'<p>'+l.replace(/</g,'&lt;')+'</p>').join('');});</script>"),
+    "f_rules": ("", '<form><div id="prompt-textarea" contenteditable="true"></div></form>',
+                "<script>const e=document.getElementById('prompt-textarea');e.addEventListener('input',()=>{"
+                "if(e.dataset.done)return;e.dataset.done=1;const ls=e.innerText.split('\\n');"
+                "e.innerHTML=ls.map(l=>/^(?:- |\\d+\\. )/.test(l)?'<ul><li>'+l.replace(/^(?:- |\\d+\\. )/,'')+'</li></ul>':'<p>'+l+'</p>').join('');});</script>"),
+    "f_draft": ("", '<form><textarea id="prompt-textarea">我自己的草稿，还没写完</textarea></form>', ""),
+    "f_reuse": ("", '<form><textarea id="prompt-textarea">%s</textarea></form>', ""),
+    "f_own": ("", '<form><textarea id="prompt-textarea">旧的未发送文本 old unsent</textarea></form>', ""),
+    "f_trunc": ("", '<form><textarea id="prompt-textarea"></textarea><button data-testid="send-button" disabled>S</button></form>',
+                "<script>const e=document.getElementById('prompt-textarea');e.addEventListener('input',()=>{"
+                "if(!e.dataset.cut){e.dataset.cut=1;e.value=e.value.slice(0,-3);}});</script>"),
     "busy": (TURNS % '<article><div data-response-body class="result-streaming">partial</div></article>', FORM % "", ""),
 }
+
+
+MD = "【#7 Muse（成员）· 10:02】\n1. 先试点\n- **重点**：控制预算\n> 引用 \u00a0原文\n结尾 ✓"
+READ = "() => { const c = document.querySelector('#prompt-textarea'); return {v: c.value !== undefined ? c.value : c.innerText}; }"
 
 
 class Site(http.server.BaseHTTPRequestHandler):
@@ -58,7 +79,10 @@ class Site(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             return
         turns, form, extra = PAGES[name]
-        body = "<!doctype html><html><body>%s<main>%s</main>%s</body></html>" % (extra, turns, form)
+        if name == "f_reuse":
+            form = form % MD
+        body = "<!doctype html><html><body>%s<main>%s</main>%s</body></html>" % (extra if not name.startswith("f_") else "",
+                                                                                  turns, form + (extra if name.startswith("f_") else ""))
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.end_headers()
@@ -108,6 +132,14 @@ class PageScript(unittest.TestCase):
                 res = cls.cl.request("tools/call", {"name": "evaluate_script",
                                                     "arguments": {"pageId": pid, "function": P.state(cls.cfg)}})
                 cls.results[name] = _json_of(_text(res))
+                if name.startswith("f_"):
+                    from relay_app.browser import fnv, loose
+                    own = [fnv(loose("旧的未发送文本 old unsent"))] if name == "f_own" else []
+                    ins = cls.cl.request("tools/call", {"name": "evaluate_script", "arguments": {
+                        "pageId": pid, "function": P.insert(cls.cfg, {"text": MD, "own": own})}})
+                    after = cls.cl.request("tools/call", {"name": "evaluate_script",
+                                                          "arguments": {"pageId": pid, "function": READ}})
+                    cls.results[name] = (_json_of(_text(ins)), _json_of(_text(after))["v"])
                 if name == "cdisabled":
                     ins = cls.cl.request("tools/call", {"name": "evaluate_script",
                                                         "arguments": {"pageId": pid, "function": P.insert(cls.cfg, "hi")}})
@@ -153,6 +185,28 @@ class PageScript(unittest.TestCase):
         self.assertFalse(self.results["cdisabled"]["streaming"])           # a finished reply is not "generating"
         self.assertEqual(self.results["cdisabled_insert"], {"ok": False, "error": "composer_not_ready",
                                                             "composer_reason": "disabled"})
+
+    def test_F01_F06_fill_and_verify(self):
+        from relay_app.browser import matches
+        r, v = self.results["f_paste"]
+        self.assertEqual((r["ok"], r["stage"], r["method"], r["composer_kind"], r["send_button"]),
+                         (True, "fill", "paste", "contenteditable", "enabled"))
+        self.assertEqual(matches(v, MD), "exact")
+        r, v = self.results["f_rules"]
+        self.assertEqual((r["ok"], r["match"], r["method"]), (True, "loose", "insertText"))
+        r, v = self.results["f_draft"]
+        self.assertEqual((r["ok"], r["error"], r["stage"]), (False, "composer_has_other_text", "precheck"))
+        self.assertEqual(v, "我自己的草稿，还没写完")                      # untouched
+        r, v = self.results["f_reuse"]
+        self.assertEqual((r["ok"], r["stage"], r["method"]), (True, "reuse", "reuse"))
+        self.assertEqual(v, MD)                                       # not filled twice
+        r, v = self.results["f_own"]
+        self.assertEqual((r["ok"], r["stage"]), (True, "replace_own"))
+        self.assertEqual(matches(v, MD), "exact")
+        r, v = self.results["f_trunc"]
+        self.assertEqual((r["ok"], r["error"], r["send_button"]), (False, "composer_fill_mismatch", "disabled"))
+        self.assertEqual((r["expected_len"] - r["actual_len"], r["expected_hash"] != r["actual_hash"]), (3, True))
+        self.assertNotIn("先试点", json.dumps(r, ensure_ascii=False))          # diagnostics are content-free
 
     def test_P10_identity_fields(self):
         st = self.results["hidden"]

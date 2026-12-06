@@ -38,6 +38,8 @@ V02 not sent only when the box still holds the text on an idle page over several
     time (one look is never enough): then emptied and sent again as a new delivery
 V03 undecided for the whole window: only then the user is asked
 V04 restart during a send: verified automatically from the chat
+F01 the user's own draft in the message box: one attempt, then the user is told; never retried
+F02 the same fill failure twice in a row stops the retries (field: 9 failed pairs)
 """
 import json
 import os
@@ -816,6 +818,45 @@ class TestsVerify(Base):
         self.until(lambda: M2.get(mid)["agents"]["a-muse"]["state"] == "generating")
         self.assertEqual(fb2.checks[0], ("a-muse", None))
         self.assertFalse(any(a == "a-muse" for a, _ in fb2.sends))
+
+
+class FillFake(FakeBrowser):
+    def __init__(self, registry, fill, **kw):
+        super().__init__(registry, **kw)
+        self.fill, self.last_fill, self.attempts = dict(fill), {}, []
+
+    def wait(self, nonce, timeout):
+        cmd = self.pending.get(nonce)
+        if cmd and cmd["type"] == "send" and cmd["site"] in self.fill:
+            self.pending.pop(nonce)
+            err = self.fill[cmd["site"]]
+            self.attempts.append(cmd["site"])
+            self.last_fill[cmd["site"]] = {"nonce": nonce, "error": err}
+            code = "composer_has_other_text" if err == "composer_has_other_text" else "composer_input_not_accepted"
+            return {"envelope": {"ok": False, "delivery": "not_sent", "error": code}}
+        return super().wait(nonce, timeout)
+
+
+class TestsFill(Base):
+    def test_f01_user_draft(self):
+        fb = FillFake(self.reg, {"a-gpt": "composer_has_other_text"})
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        M.start(mid)
+        self.until(lambda: M.get(mid)["agents"]["a-gpt"]["state"] == "error")
+        time.sleep(0.5)
+        st = M.get(mid)["agents"]["a-gpt"]
+        self.assertEqual((st["issue"], fb.attempts), ("composer_has_other_text", ["a-gpt"]))
+
+    def test_f02_same_failure_stops(self):
+        fb = FillFake(self.reg, {"a-gpt": "composer_fill_mismatch"})
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        M.start(mid)
+        self.until(lambda: M.get(mid)["agents"]["a-gpt"]["state"] == "error", timeout=20)
+        st = M.get(mid)["agents"]["a-gpt"]
+        self.assertEqual((st["issue"], st["detail"], len(fb.attempts)), ("fill_failed", "composer_fill_mismatch", 2))
+        self.assertEqual(M.get(mid)["queues"]["a-gpt"], [1])          # still queued, nothing lost
 
 
 if __name__ == "__main__":

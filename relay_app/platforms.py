@@ -182,7 +182,18 @@ _COMMON = r"""
     }
     return {stop_found: all.length, stop_visible: visible, stop_enabled: enabled, stop_active: active, stop_selector: selector};
   };
-  const nrm = (s) => s.replace(/[\u200b-\u200d\u2060\ufeff]/g, '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+  // ONE comparison rule (mirrored in browser.py: norm2 / loose / matches): Unicode NFC, invisible
+  // characters removed, non-breaking spaces as spaces, whitespace collapsed
+  const nrm = (s) => s.normalize('NFC').replace(/[\u200b-\u200d\u2060\ufeff]/g, '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+  // "loose": what a rich-text editor keeps of Markdown typed into it (list markers, quote and
+  // heading marks, emphasis and code marks become formatting) - all other characters must match
+  const loose = (s) => s.normalize('NFC').replace(/[\u200b-\u200d\u2060\ufeff]/g, '').replace(/\u00a0/g, ' ')
+    .split(/\r?\n/).map((l) => l.replace(/^\s*(?:[-*+\u2022]\s+|\d+[.)]\s+|>\s?|#{1,6}\s+)/, '')).join('\n')
+    .replace(/[`*_~]/g, '').replace(/\s+/g, '');
+  const cmp = (a, b) => { const x = nrm(a), y = nrm(b); if (!x || !y) return null; if (x === y) return 'exact';
+    if (x.replace(/\s+/g, '') === y.replace(/\s+/g, '')) return 'compact'; return loose(a) === loose(b) ? 'loose' : null; };
+  const sendState = () => { const b = SEND.map((s) => document.querySelector(s)).find(Boolean);
+    return !b ? 'missing' : !shown(b) ? 'hidden' : usable(b) ? 'enabled' : 'disabled'; };
   const fnv = (s) => { let h = 0x811c9dc5; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
     return (h >>> 0).toString(16); };
   // why the message box cannot take the next message (diagnostics; null = ready)
@@ -270,19 +281,49 @@ def insert(cfg, arg):
   if (stopInfo().stop_active > 0) return {ok: false, error: 'reply_in_progress'};
   const un = unavailable();
   if (un) return {ok: false, error: 'agent_unavailable:' + un};
+  const T = typeof arg === 'string' ? arg : arg.text, OWN = (arg && arg.own) || [];
+  const rich = c.value === undefined;
   const val = () => (c.value !== undefined ? c.value : text(c)) || '';
-  if (val().trim()) return {ok: false, error: 'composer_not_empty'};
-  c.focus();
-  let inserted = false;
-  try { inserted = document.execCommand('insertText', false, arg); } catch (e) { inserted = false; }
-  if (!inserted || !val().trim()) {
-    if (c.value !== undefined) {
+  const diag = (stage, method) => ({stage, method, composer_kind: rich ? 'contenteditable' : 'textarea',
+    expected_len: T.length, expected_hash: fnv(nrm(T)), actual_len: val().length, actual_hash: fnv(nrm(val())),
+    send_button: sendState()});
+  const ok = (m) => m === 'exact' || m === 'compact' || (m === 'loose' && rich);
+  // stage 1: what is already in the box
+  let stage = 'fill';
+  if (val().trim()) {
+    if (ok(cmp(val(), T))) stage = 'reuse';                 // this transaction's full text, not submitted yet
+    else if (OWN.includes(fnv(loose(val())))) stage = 'replace_own';   // Relay's own earlier unsent text
+    else return Object.assign({ok: false, error: 'composer_has_other_text'}, diag('precheck', null));  // never touched
+  }
+  if (stage === 'replace_own') {
+    c.focus();
+    try { document.execCommand('selectAll', false, null); document.execCommand('delete', false, null); } catch (e) {}
+    if (val().trim() && c.value !== undefined) {
       const set = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(c), 'value').set;
-      set.call(c, arg); c.dispatchEvent(new Event('input', {bubbles: true}));
+      set.call(c, ''); c.dispatchEvent(new Event('input', {bubbles: true}));
+    }
+    if (val().trim()) return Object.assign({ok: false, error: 'composer_has_other_text'}, diag('clear_own', null));
+  }
+  // stage 2: fill (a rich editor gets a plain-text paste, so Markdown is not turned into lists)
+  let method = stage === 'reuse' ? 'reuse' : null;
+  if (!method) {
+    c.focus();
+    if (rich) {
+      try { const dt = new DataTransfer(); dt.setData('text/plain', T);
+        c.dispatchEvent(new ClipboardEvent('paste', {clipboardData: dt, bubbles: true, cancelable: true})); } catch (e) {}
+      if (val().trim()) method = 'paste';
+    }
+    if (!method) { try { if (document.execCommand('insertText', false, T) && val().trim()) method = 'insertText'; } catch (e) {} }
+    if (!method && c.value !== undefined) {
+      const set = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(c), 'value').set;
+      set.call(c, T); c.dispatchEvent(new Event('input', {bubbles: true})); method = 'value';
     }
   }
-  const normalize = s => s.replace(/\\s+/g, ' ').trim();
-  return {ok: normalize(val()) === normalize(arg), user_turns: turns(USER).length, origin: location.origin};""", arg)
+  // stage 3: verify the box holds exactly this text (same rule as everywhere else)
+  const m = cmp(val(), T);
+  if (!ok(m)) return Object.assign({ok: false, error: val().trim() ? 'composer_fill_mismatch' : 'composer_fill_empty',
+                                    match: m, own_hash: val().trim() ? fnv(loose(val())) : null}, diag(stage, method));
+  return Object.assign({ok: true, match: m, user_turns: turns(USER).length, origin: location.origin}, diag(stage, method));""", arg)
 
 
 FILE_TYPES = {   # what each site's own uploader accepts (best known; unverified sites use "default")

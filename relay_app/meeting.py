@@ -884,7 +884,7 @@ class Meetings:
                 if fs.get(f) == "attached":
                     fs[f] = "sent"
             st.update(state="generating", since=_now(), inflight=None, retries=0, issue=None, detail=None,
-                      sent_nonce=inf["nonce"], busy_retries=0)
+                      sent_nonce=inf["nonce"], busy_retries=0, fail_reason=None)
         elif outcome == "uncertain":
             for no in inf["items"]:
                 x["items"][str(no)]["to"][aid] = "uncertain"
@@ -1151,10 +1151,21 @@ class Meetings:
             self._mutate(mid, wait)
         elif err.startswith("agent_unavailable"):
             self._mutate(mid, lambda x: self._settle(x, aid, "requeue", issue="unavailable", detail=err))
+        elif err == "composer_has_other_text":                # the user's own draft: never touched, say so
+            self._mutate(mid, lambda x: self._settle(x, aid, "requeue", issue="composer_has_other_text", detail=err))
         else:                                                # definitely not sent: a few spaced retries
+            fill = (getattr(self.browser, "last_fill", None) or {}).get(aid) or {}
+            why = fill.get("error") if fill.get("nonce") == inf["nonce"] else None
+
             def fn(x):
                 st = self._agent(x, aid)
                 n = st.get("retries", 0)
+                same = why and st.get("fail_reason") == why
+                st["fail_reason"] = why
+                if same:                                     # the same cause twice in a row: stop and say why
+                    self._settle(x, aid, "requeue", issue="fill_failed", detail=why)
+                    st["retries"] = 0
+                    return
                 if n < 3:
                     self._settle(x, aid, "requeue", retry_in=2 * 2 ** n)
                     st["retries"] = n + 1
