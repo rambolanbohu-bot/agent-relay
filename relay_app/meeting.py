@@ -144,6 +144,7 @@ class Meetings:
     auto_verify_s, verify_every_s = 300, 3
     not_sent_hold_s, not_sent_checks = 60, 5
     busy_retry_max = 40
+    submitted_no_turn_s = 60
     def __init__(self, data_dir, registry, platforms, poll_s=1.0, reply_timeout_s=900):
         self.data_dir, self.registry, self.platforms = data_dir, registry, platforms
         self.poll_s, self.reply_timeout_s = poll_s, reply_timeout_s
@@ -1052,6 +1053,17 @@ class Meetings:
         def later(x):
             a = self._agent(x, aid)
             a.update(next_verify=_now() + self.verify_every_s, verify_reason=str(ev)[:80])
+            # the site emptied the box but our message never appeared and the page is idle: this is
+            # not proof of anything, so nothing is re-sent; the user is asked early with that
+            # specific state instead of a silent 5-minute wait
+            if str(ev).endswith("_composer_empty_idle"):
+                a.setdefault("empty_idle_since", _now())
+                if _now() - a["empty_idle_since"] >= self.submitted_no_turn_s:
+                    a.update(verify_until=None, detail="submitted_no_turn")
+                    self._event(x, "submitted_no_turn", show=True, agent=aid)
+                    return
+            else:
+                a.pop("empty_idle_since", None)
             if _now() > (a.get("verify_until") or 0):
                 a["verify_until"] = None                     # now the user decides
                 self._event(x, "uncertain", show=True, agent=aid)

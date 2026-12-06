@@ -368,7 +368,7 @@ class Delivery(unittest.TestCase):
         busy = dict(held, completion=_sig(stop_found=1, stop_active=1))
         self.assertIsNone(self.b(busy).verify_delivery("a1", "our text", before=3)[0])       # page not idle
         b = self.b({"user_turns": 3, "last_user": "older", "composer_empty": True, "composer_hash": fnv("")})
-        self.assertEqual(b.verify_delivery("a1", "our text", before=3), (None, "no_new_user_turn_composer_empty"))
+        self.assertEqual(b.verify_delivery("a1", "our text", before=3), (None, "no_new_user_turn_composer_empty_idle"))
 
     def test_D06_prefix_needs_position(self):
         from relay_app.browser import is_ours

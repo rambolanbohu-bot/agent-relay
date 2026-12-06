@@ -225,6 +225,19 @@ _COMMON = r"""
   };
   const sendSummary = (list) => list.slice(0, 8).map((x) => ({sel: x.sel, visible: x.visible, enabled: x.enabled,
                                                               testid: x.el.getAttribute('data-testid') || null}));
+  // a visible alert / toast on the page: only WHICH kind (UNAVAILABLE keys) or "other", never its text
+  const alertKey = () => {
+    const els = [...document.querySelectorAll('[role="alert"], [role="status"], [data-testid*="toast" i], [class*="toast" i]')]
+      .filter((e) => shown(e) && (e.innerText || '').trim());
+    if (!els.length) return null;
+    const s = els.map((e) => e.innerText).join(' ').slice(0, 4000);
+    for (const [k, re] of UNAV) if (new RegExp(re, 'i').test(s)) return k;
+    return 'other';
+  };
+  const voiceState = () => { const c = composer(), area = c && (c.closest('form') || c.closest('[class*="composer" i]'));
+    const v = area && [...area.querySelectorAll('button, [role="button"]')].find((e) =>
+      /voice|语音|speech|dictat|听写/i.test([e.getAttribute('aria-label'), e.getAttribute('data-testid')].join(' ')));
+    return !v ? 'missing' : !shown(v) ? 'hidden' : usable(v) ? 'enabled' : 'disabled'; };
   const editorText = (c) => { try { const d = c.pmViewDesc && c.pmViewDesc.node; return d ? d.textContent : null; }
                               catch (e) { return null; } };
   const sendState = () => { const l = sendCandidates();
@@ -492,8 +505,20 @@ def submit(cfg, arg=None):
   const best = list.find((x) => x.enabled);
   if (!best) return {clicked: false, reason: !list.length ? 'button_missing' : list.some((x) => x.visible) ? 'button_disabled' : 'button_hidden',
                      candidates: cands};
+  const form = best.el.closest('form'), ev = {};
+  const onClick = (e) => { ev.click = {trusted: e.isTrusted, e}; };
+  const onSubmit = (e) => { ev.submit = {e}; };
+  best.el.addEventListener('click', onClick, true);
+  if (form) form.addEventListener('submit', onSubmit, true);
+  const pre = {turns: turns(USER).length, composer_len: ((c && (c.value !== undefined ? c.value : text(c))) || '').length};
   best.el.click();
-  return {clicked: true, selector: best.sel, candidates: cands};""", arg)
+  best.el.removeEventListener('click', onClick, true);
+  if (form) form.removeEventListener('submit', onSubmit, true);
+  const events = {click_fired: !!ev.click, click_trusted: ev.click ? ev.click.trusted : null,
+                  click_default_prevented: ev.click ? ev.click.e.defaultPrevented : null,
+                  form_submit_fired: !!ev.submit, submit_default_prevented: ev.submit ? ev.submit.e.defaultPrevented : null,
+                  composer_len_right_after: ((c && (c.value !== undefined ? c.value : text(c))) || '').length};
+  return {clicked: true, selector: best.sel, candidates: cands, pre, events};""", arg)
 
 
 def upload_state(cfg, arg=None):
@@ -530,6 +555,8 @@ def state(cfg, arg=None):
           composer_empty: !c || !((c.value !== undefined ? c.value : text(c)) || '').trim(), origin: location.origin,
           composer_hash: c ? fnv(nrm((c.value !== undefined ? c.value : text(c)) || '')) : null,
           // content-free completion signals (diagnostics): counts, flags, length and a short hash only
+          signals: {send: sendState(), voice: voiceState(), alert: alertKey(), path_hash: fnv(location.pathname),
+                    composer_len: c ? ((c.value !== undefined ? c.value : text(c)) || '').length : null},
           completion: Object.assign(stop, {busy, composer_ready: composerReady, composer_reason: composerWhy,
                                            replies: replies.length,
                                            reply_len: replyText ? replyText.length : 0,

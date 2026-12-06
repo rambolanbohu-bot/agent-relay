@@ -38,6 +38,7 @@ V02 not sent only when the box still holds the text on an idle page over several
     time (one look is never enough): then emptied and sent again as a new delivery
 V03 undecided for the whole window: only then the user is asked
 V04 restart during a send: verified automatically from the chat
+V05 the site emptied the box but the message never appeared (idle): the user is asked after 60 s, not 5 min
 F01 the user's own draft in the message box: one attempt, then the user is told; never retried
 F02 the same fill failure twice in a row stops the retries (field: 9 failed pairs)
 F03 no usable send button twice: stops with its own message (never falls back to Enter)
@@ -798,6 +799,20 @@ class TestsVerify(Base):
         self.assertGreater(len(fb.checks), 3)
         self.assertEqual(len([1 for a, _ in fb.sends if a == "a-gpt"]), 1)              # never re-sent
         self.assertTrue(any(e["text"] == "uncertain" and e.get("show") for e in M.get(mid)["events"]))
+
+    def test_v05_box_emptied_but_message_missing(self):
+        fb = VerifyFake(self.reg, {"a-gpt": lambda t: (None, "no_new_user_turn_composer_empty_idle")})
+        fb.uncertain_once.add("a-gpt")
+        M = self.make(fb)
+        M.verify_every_s, M.submitted_no_turn_s = 0.05, 0.4
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        M.start(mid)
+        self.until(lambda: M.view(mid)["agents"]["a-gpt"]["state"] == "uncertain")
+        st = M.view(mid)["agents"]["a-gpt"]
+        self.assertEqual(st["detail"], "submitted_no_turn")                       # asked early, with the reason
+        self.assertEqual(len([1 for a, _ in fb.sends if a == "a-gpt"]), 1)        # never re-sent
+        M.resolve_uncertain(mid, "a-gpt", False)                                  # the user: it did not appear
+        self.until(lambda: len([1 for a, _ in fb.sends if a == "a-gpt"]) == 2)    # then sent again, once
 
     def test_v04_restart_during_send(self):
         fb = FakeBrowser(self.reg, stream={"a-gpt": 10 ** 6, "a-muse": 10 ** 6})

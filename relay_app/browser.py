@@ -491,21 +491,58 @@ class Browser:
             if out is not None:
                 return out                     # not submitted: definitely not sent
         self._forget_draft(agent_id, P_loose_hash(text))   # submitted: only background checks decide now
-        deadline = time.monotonic() + self.send_confirm_s
+        deadline, t0, timeline, refused = time.monotonic() + self.send_confirm_s, time.monotonic(), [], 0
         while time.monotonic() < deadline:
             try:                               # the page may be navigating (new chat -> conversation)
                 _, now = self.script(agent_id, P.state, expect=text)
-            except Refused:
+            except Refused as error:
+                refused += 1
+                self._sample(timeline, t0, {"page": "refused:" + str(error)[:40]})
                 time.sleep(0.5)
                 continue
+            self._sample(timeline, t0, self._signals(now, text))
             how = is_ours(now["last_user"], text, now["user_turns"], before + 1) if now["user_turns"] > before else None
             if how:
                 self.last_submit[agent_id]["after"] = now["user_turns"]
+                self.last_submit[agent_id].update(outcome="confirmed", timeline=timeline[-12:])
                 self._delivery(agent_id, cmd["nonce"], "confirmed", how)
                 return {"ok": True, "delivery": "message_sent", "message_id": "mcp-" + cmd["nonce"]}
             time.sleep(0.5)
-        self._delivery(agent_id, cmd["nonce"], "unconfirmed_after_%ds" % self.send_confirm_s, self._why_unconfirmed(agent_id, text, before))
+        outcome = self._classify(timeline, text, before, refused)
+        self.last_submit[agent_id].update(outcome=outcome, timeline=timeline[-12:])
+        self._delivery(agent_id, cmd["nonce"], "unconfirmed_after_%ds" % self.send_confirm_s,
+                       {"why": self._why_unconfirmed(agent_id, text, before), "outcome": outcome, "timeline": timeline[-12:]})
         return {"ok": True, "delivery": "uncertain", "error": "send_unconfirmed"}   # never resent automatically
+
+    @staticmethod
+    def _signals(st, text):
+        """Content-free state of the chat after a submit: counts, lengths, hashes, button states."""
+        comp, sig = st.get("completion") or {}, st.get("signals") or {}
+        last = st.get("last_user") or ""
+        return {"turns": st.get("user_turns"), "last_user_hash": fnv(norm2(last)) if last else None,
+                "composer_len": sig.get("composer_len"), "composer_holds_ours": st.get("composer_hash") == fnv(norm2(text)),
+                "stop": comp.get("stop_active"), "generating": bool(comp.get("stop_active") or comp.get("busy")),
+                "send": sig.get("send"), "voice": sig.get("voice"), "alert": sig.get("alert"), "path_hash": sig.get("path_hash")}
+
+    @staticmethod
+    def _sample(timeline, t0, sig):
+        if not timeline or {k: v for k, v in timeline[-1].items() if k != "ms"} != sig:
+            timeline.append(dict(sig, ms=int((time.monotonic() - t0) * 1000)))
+
+    @staticmethod
+    def _classify(timeline, text, before, refused):
+        """After the confirmation window: "not_submitted" (our text still in the box, no new user
+        message), "submitted_unconfirmed" (the box changed or emptied, no new message of ours),
+        "page_abnormal" (an alert appeared, the page path changed, or the page could not be read).
+        None of these is proof either way: the background check decides; nothing is re-sent here."""
+        if not timeline:
+            return "page_abnormal"
+        last = timeline[-1]
+        if refused or any(e.get("alert") for e in timeline) or len({e.get("path_hash") for e in timeline if "path_hash" in e}) > 1:
+            return "page_abnormal"
+        if last.get("composer_holds_ours") and (last.get("turns") or 0) <= before:
+            return "not_submitted"
+        return "submitted_unconfirmed"
 
     # -- Relay's own unsent drafts: persisted with their owner (meeting, transaction) ---------
     def load_drafts(self, path):
@@ -581,8 +618,9 @@ class Browser:
                 "polls": polls, "selector": sub.get("selector"), "candidates": sub.get("candidates"),
                 "reason": None if sub.get("clicked") else sub.get("reason")}
         if sub.get("clicked"):
-            self.last_submit[agent_id] = dict(info, method="click")
-            self._delivery(agent_id, cmd["nonce"], "submit:click", {k: info[k] for k in ("selector", "wait_ms", "polls")})
+            self.last_submit[agent_id] = dict(info, method="click", pre=sub.get("pre"), events=sub.get("events"))
+            self._delivery(agent_id, cmd["nonce"], "submit:click", dict({k: info[k] for k in ("selector", "wait_ms", "polls")},
+                                                                       events=sub.get("events")))
             return None
         reason = sub.get("reason") or "unknown"
         if cfg.get("submit_fallback") == "enter" and reason.startswith("button_"):
@@ -729,7 +767,9 @@ class Browser:
             return "not_sent_candidate", {"composer_holds_text": True, "turns": turns, "before": before,
                                           "page_idle": True}
         if before is not None and turns <= before:
-            return None, "no_new_user_turn" + ("" if not st.get("composer_empty") else "_composer_empty")
+            idle = not comp.get("stop_active") and not comp.get("busy")
+            return None, "no_new_user_turn" + ("" if not st.get("composer_empty") else "_composer_empty") + \
+                ("_idle" if idle and st.get("composer_empty") else "")
         return None, "newest_user_message_differs"
 
     def clear_composer(self, agent_id, text):

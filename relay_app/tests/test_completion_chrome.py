@@ -15,6 +15,8 @@ S02 a send button found by its label inside the form (no test id)    S03 no send
 K01 hidden fallback textarea + visible editor: only the visible editor is filled and sent
 K02 two visible editable boxes: ambiguous, nothing typed anywhere      K03 read-only inspection of the page structure
 K04 the filled box was replaced before the click: no click             K05 editor document differs from the DOM text: refused
+T01 the site empties the box but drops the message and shows an error: "page_abnormal", events recorded, no resend
+T02 the click has no effect: "not_submitted" (our text still in the box)  T03 a normal click: events + "confirmed"
 
 Skipped when Chrome or the MCP server is not available (RELAY_TEST_CHROME=<chrome binary>).
 """
@@ -103,6 +105,12 @@ PAGES = {
                "f.replaceChild(n,f.querySelector('textarea'));},50);});</script>" + POST % "ks"),
     "k_pm": ("", '<form><div contenteditable="true" id="pm2"></div><button data-testid="send-button">S</button></form>',
              "<script>document.getElementById('pm2').pmViewDesc={node:{textContent:'something else entirely'}};</script>"),
+    # post-submit forensics fixtures (T01-T02)
+    "t_drop": ("", '<form><textarea id="prompt-textarea"></textarea><button data-testid="send-button" id="td">S</button></form>',
+               "<script>const e=document.getElementById('prompt-textarea');document.getElementById('td').addEventListener('click',(ev)=>{"
+               "ev.preventDefault();e.value='';setTimeout(()=>{const a=document.createElement('div');a.setAttribute('role','alert');"
+               "a.textContent='Something went wrong';document.body.appendChild(a);},300);});</script>"),
+    "t_dead": ("", '<form><textarea id="prompt-textarea"></textarea><button type="button" data-testid="send-button" id="tx">S</button></form>', ""),
     "busy": (TURNS % '<article><div data-response-body class="result-streaming">partial</div></article>', FORM % "", ""),
 }
 
@@ -121,7 +129,7 @@ class Site(http.server.BaseHTTPRequestHandler):
         turns, form, extra = PAGES[name]
         if name == "f_reuse":
             form = form % MD
-        late = name.startswith(("f_", "s_", "k_"))              # fixture scripts run after the form exists
+        late = name.startswith(("f_", "s_", "k_", "t_"))              # fixture scripts run after the form exists
         body = "<!doctype html><html><body>%s<main>%s</main>%s</body></html>" % ("" if late else extra, turns,
                                                                                   form + (extra if late else ""))
         self.send_response(200)
@@ -173,7 +181,7 @@ class PageScript(unittest.TestCase):
                 res = cls.cl.request("tools/call", {"name": "evaluate_script",
                                                     "arguments": {"pageId": pid, "function": P.state(cls.cfg)}})
                 cls.results[name] = _json_of(_text(res))
-                if name.startswith(("s_", "k_")):
+                if name.startswith(("s_", "k_", "t_")):
                     cls.pages_by_name[name] = (pid, url)
                 if name.startswith("f_"):
                     from relay_app.browser import fnv, loose
@@ -251,12 +259,12 @@ class PageScript(unittest.TestCase):
         self.assertEqual((r["expected_len"] - r["actual_len"], r["expected_hash"] != r["actual_hash"]), (3, True))
         self.assertNotIn("先试点", json.dumps(r, ensure_ascii=False))          # diagnostics are content-free
 
-    def send(self, name, wait_s=15.0):
+    def send(self, name, wait_s=15.0, confirm_s=5):
         from relay_app.browser import Browser
         from relay_app.engine import file_log
         pid, url = self.pages_by_name[name]
         b = Browser(lambda: {"a1": {"url": url, "platform": "chatgpt"}}, P.load(), os.path.join(self.work, "none.jsonl"),
-                    file_log, send_confirm_s=5, stable_s=0)
+                    file_log, send_confirm_s=confirm_s, stable_s=0)
         b.client, b.submit_mode, b.submit_wait_s = self.cl, "click", wait_s
         b.write({"nonce": "n-" + name, "type": "send", "site": "a1", "text": "第一行\n第二行 hello", "session_id": "P"})
         env = b.wait("n-" + name, 30)["envelope"]
@@ -326,6 +334,27 @@ class PageScript(unittest.TestCase):
     def test_K05_editor_state(self):
         b, env = self.send("k_pm", wait_s=1)
         self.assertEqual((env["delivery"], b.last_fill["a1"]["error"]), ("not_sent", "editor_state_mismatch"))
+
+    def test_T01_dropped_by_the_site(self):
+        b, env = self.send("t_drop", confirm_s=3)
+        sub = b.last_submit["a1"]
+        self.assertEqual((env["delivery"], sub["method"], sub["outcome"]), ("uncertain", "click", "page_abnormal"))
+        self.assertEqual((sub["events"]["click_fired"], sub["events"]["click_default_prevented"],
+                          sub["events"]["composer_len_right_after"]), (True, True, 0))
+        self.assertTrue(any(e.get("alert") == "error" for e in sub["timeline"]))
+        self.assertEqual(sub["pre"]["turns"], 0)
+        self.assertNotIn("第一行", json.dumps(sub, ensure_ascii=False))
+
+    def test_T02_click_without_effect(self):
+        b, env = self.send("t_dead", confirm_s=2)
+        sub = b.last_submit["a1"]
+        self.assertEqual((env["delivery"], sub["outcome"]), ("uncertain", "not_submitted"))
+        self.assertTrue(sub["timeline"][-1]["composer_holds_ours"])
+
+    def test_T03_normal_click(self):
+        b, env = self.send("s_label")
+        sub = b.last_submit["a1"]
+        self.assertEqual((env["delivery"], sub["outcome"], sub["events"]["click_fired"]), ("message_sent", "confirmed", True))
 
     def test_P10_identity_fields(self):
         st = self.results["hidden"]

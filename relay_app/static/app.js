@@ -201,7 +201,7 @@ function drawAlerts() {
   if (V.blocked) out.push(`<div class="note warn">${t("a_blocked")} ${btn(t("recover"), 'data-x="recover"')}</div>`);
   for (const a of m.members) {
     const s = V.agents[a], who = esc(nm(a));
-    if (s.state === "uncertain") out.push(`<div class="note bad">${t("a_uncertain", {who})} ${btn(t("arrived"), `data-unc="${esc(a)}" data-arr="1"`)} ${btn(t("not_arrived"), `data-unc="${esc(a)}" data-arr=""`, "secondary")}</div>`);
+    if (s.state === "uncertain") out.push(`<div class="note bad">${t(s.detail === "submitted_no_turn" ? "a_submitted_no_turn" : "a_uncertain", {who})} ${btn(t("arrived"), `data-unc="${esc(a)}" data-arr="1"`)} ${btn(t("not_arrived"), `data-unc="${esc(a)}" data-arr=""`, "secondary")}</div>`);
     else if (s.state === "error" && s.issue === "session_unavailable") out.push(`<div class="note warn">${t("a_session", {who})} ${btn(t("retry"), `data-retry="${esc(a)}"`)} ${btn(t("rebuild"), `data-rebuild="${esc(a)}"`, "secondary")}</div>`);
     else if (s.state === "error" && s.issue === "session_choose") out.push(`<div class="note warn">${t("a_session_choose", {who})} ${(s.session.candidates || []).map((c) =>
       btn(t("bind_this", {p: c.path}), `data-bind="${esc(a)}" data-page="${c.page}"`)).join(" ")} ${btn(t("rebuild"), `data-rebuild="${esc(a)}"`, "secondary")}</div>`);
