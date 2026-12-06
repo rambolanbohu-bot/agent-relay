@@ -1,0 +1,275 @@
+test_E01_direct_adapter_calls_on_a_blocked_project (__main__.AdapterEntryTests.test_E01_direct_adapter_calls_on_a_blocked_project) ... FAIL
+test_E02_standalone_adapter_use_is_not_gated (__main__.AdapterEntryTests.test_E02_standalone_adapter_use_is_not_gated) ... ok
+test_L01_lock_order_and_no_nested_acquisition (__main__.LockOrderTests.test_L01_lock_order_and_no_nested_acquisition) ... ok
+test_each_removed_part_is_detected (__main__.MutationRecoveryGate.test_each_removed_part_is_detected) ... skipped 'controls run against the repository package only'
+test_G13_normal_three_rounds_no_spurious_pause (__main__.NormalRoundsTests.test_G13_normal_three_rounds_no_spurious_pause) ... ok
+test_candidate_7_bypasses_are_detected (__main__.PositiveControlCandidate7.test_candidate_7_bypasses_are_detected) ... skipped 'controls run against the repository package only'
+test_G01_send_same_site_after_crash (__main__.RecoveryGateTests.test_G01_send_same_site_after_crash) ... FAIL
+test_G02_send_other_site_after_crash (__main__.RecoveryGateTests.test_G02_send_other_site_after_crash) ... FAIL
+test_G03_read_other_site_after_crash (__main__.RecoveryGateTests.test_G03_read_other_site_after_crash) ... FAIL
+test_G04_resume_after_crash (__main__.RecoveryGateTests.test_G04_resume_after_crash) ... FAIL
+test_G05_send_after_refused_resume (__main__.RecoveryGateTests.test_G05_send_after_refused_resume) ... FAIL
+test_G06_gate_survives_repeated_restarts (__main__.RecoveryGateTests.test_G06_gate_survives_repeated_restarts) ... FAIL
+test_G07_older_consumption_not_hidden_by_newer_transaction (__main__.RecoveryGateTests.test_G07_older_consumption_not_hidden_by_newer_transaction) ... FAIL
+test_G08_multiple_unresolved_block_until_all_recovered (__main__.RecoveryGateTests.test_G08_multiple_unresolved_block_until_all_recovered) ... FAIL
+test_G09_unrelated_project_keeps_working (__main__.RecoveryGateTests.test_G09_unrelated_project_keeps_working) ... FAIL
+test_G10a_consumption_racing_the_next_send (__main__.RecoveryGateTests.test_G10a_consumption_racing_the_next_send) ... FAIL
+test_G10b_in_progress_reader_causes_no_spurious_pause (__main__.RecoveryGateTests.test_G10b_in_progress_reader_causes_no_spurious_pause) ... FAIL
+test_G11_incorrect_recovery_records_do_not_clear (__main__.RecoveryGateTests.test_G11_incorrect_recovery_records_do_not_clear) ... FAIL
+test_G12_correct_recovery_continues_exactly_once (__main__.RecoveryGateTests.test_G12_correct_recovery_continues_exactly_once) ... ok
+test_G14_corruption_or_failed_write_never_clears (__main__.RecoveryGateTests.test_G14_corruption_or_failed_write_never_clears) ... FAIL
+test_S01_confirmed_send_crash_before_message (__main__.RecoveryGateTests.test_S01_confirmed_send_crash_before_message) ... FAIL
+
+======================================================================
+FAIL: test_E01_direct_adapter_calls_on_a_blocked_project (__main__.AdapterEntryTests.test_E01_direct_adapter_calls_on_a_blocked_project)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/projects/sandbox/agent-relay/tests/test_recovery_gate.py", line 482, in test_E01_direct_adapter_calls_on_a_blocked_project
+    self.assertEqual((res.get("ok"), res.get("error"), res.get("delivery")),
+AssertionError: Tuples differ: (True, None, 'message_sent') != (False, 'manual_recovery_required', 'not_sent')
+
+First differing element 0:
+True
+False
+
+- (True, None, 'message_sent')
++ (False, 'manual_recovery_required', 'not_sent') : {'ok': True, 'message_id': 'm-3ecc31b12e1b1411', 'nonce': '3ecc31b12e1b1411', 'delivery': 'message_sent', 'detail': {'type': 'send_result', 'nonce': '3ecc31b12e1b1411', 'ok': True, 'delivery': 'message_sent', 'message_id': 'dom-3ecc31b12e1b1411', 'origin': 'https://chatgpt.com'}}
+
+======================================================================
+FAIL: test_G01_send_same_site_after_crash (__main__.RecoveryGateTests.test_G01_send_same_site_after_crash)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/projects/sandbox/agent-relay/tests/test_recovery_gate.py", line 231, in test_G01_send_same_site_after_crash
+    self.assert_refused(call(self.r.advance, PID, reply_file=self.reply_file(T2), site="chatgpt"), before)
+  File "/projects/sandbox/agent-relay/tests/test_recovery_gate.py", line 183, in assert_refused
+    self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), res)
+AssertionError: Tuples differ: (0, 'sent') != (1, 'manual_recovery_required')
+
+First differing element 0:
+0
+1
+
+- (0, 'sent')
++ (1, 'manual_recovery_required') : {'status': 'sent', 'project_id': 'P-ADV', 'message_id': 'm-8db58b13578fad8b', 'turn_number': 2, 'next': "poll for ChatGPT's reply with: advance --project-id P-ADV"}
+
+======================================================================
+FAIL: test_G02_send_other_site_after_crash (__main__.RecoveryGateTests.test_G02_send_other_site_after_crash)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/projects/sandbox/agent-relay/tests/test_recovery_gate.py", line 238, in test_G02_send_other_site_after_crash
+    self.assert_refused(call(self.r.advance, PID, reply_file=self.reply_file(T2), site="muse"), before)
+  File "/projects/sandbox/agent-relay/tests/test_recovery_gate.py", line 183, in assert_refused
+    self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), res)
+AssertionError: Tuples differ: (0, 'sent') != (1, 'manual_recovery_required')
+
+First differing element 0:
+0
+1
+
+- (0, 'sent')
++ (1, 'manual_recovery_required') : {'status': 'sent', 'project_id': 'P-ADV', 'message_id': 'm-b230e2f2677f42a2', 'turn_number': 2, 'next': "poll for ChatGPT's reply with: advance --project-id P-ADV"}
+
+======================================================================
+FAIL: test_G03_read_other_site_after_crash (__main__.RecoveryGateTests.test_G03_read_other_site_after_crash)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/projects/sandbox/agent-relay/tests/test_recovery_gate.py", line 245, in test_G03_read_other_site_after_crash
+    self.assert_refused(call(self.r.advance, PID, site="muse"), before)
+  File "/projects/sandbox/agent-relay/tests/test_recovery_gate.py", line 183, in assert_refused
+    self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), res)
+AssertionError: Tuples differ: (0, 'next_round_needed') != (1, 'manual_recovery_required')
+
+First differing element 0:
+0
+1
+
+- (0, 'next_round_needed')
++ (1, 'manual_recovery_required') : {'status': 'next_round_needed', 'project_id': 'P-ADV', 'turn_number': 3, 'sender': 'muse', 'origin': 'https://muse.ai', 'content': 'SYNTH-REPLY-2', 'instruction': "MODEL TASK (Muse session): read the reply above and generate the next round's reply text (Proposal / Objection / Evidence / Resolution). Then run: advance --project-id P-ADV --reply-file <reply.txt>. run.py does NOT generate reply text.", 'honesty': "NOT YET IMPLEMENTED: run.py advancing state does NOT prove it can auto-wake a Muse session and generate the next round. Each round's model step still needs a Muse session run (scheduled wake or a user-present session). GATE-AUTONOMY must NOT be marked PASS from stub tests."}
+
+======================================================================
+FAIL: test_G04_resume_after_crash (__main__.RecoveryGateTests.test_G04_resume_after_crash)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/projects/sandbox/agent-relay/tests/test_recovery_gate.py", line 251, in test_G04_resume_after_crash
+    self.assert_refused(call(self.r.resume, PID), before)
+  File "/projects/sandbox/agent-relay/tests/test_recovery_gate.py", line 183, in assert_refused
+    self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), res)
+AssertionError: Tuples differ: (0, 'resumed') != (1, 'manual_recovery_required')
+
+First differing element 0:
+0
+1
+
+- (0, 'resumed')
++ (1, 'manual_recovery_required') : {'status': 'resumed', 'project_id': 'P-ADV', 'turn_number': 1, 'next': 'advance --project-id P-ADV'}
+
+======================================================================
+FAIL: test_G05_send_after_refused_resume (__main__.RecoveryGateTests.test_G05_send_after_refused_resume)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/projects/sandbox/agent-relay/tests/test_recovery_gate.py", line 258, in test_G05_send_after_refused_resume
+    self.assert_refused(call(self.r.resume, PID), before)
+  File "/projects/sandbox/agent-relay/tests/test_recovery_gate.py", line 183, in assert_refused
+    self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), res)
+AssertionError: Tuples differ: (0, 'resumed') != (1, 'manual_recovery_required')
+
+First differing element 0:
+0
+1
+
+- (0, 'resumed')
++ (1, 'manual_recovery_required') : {'status': 'resumed', 'project_id': 'P-ADV', 'turn_number': 1, 'next': 'advance --project-id P-ADV'}
+
+======================================================================
+FAIL: test_G06_gate_survives_repeated_restarts (__main__.RecoveryGateTests.test_G06_gate_survives_repeated_restarts)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/projects/sandbox/agent-relay/tests/test_recovery_gate.py", line 273, in test_G06_gate_survives_repeated_restarts
+    self.assert_refused(result, before)
+  File "/projects/sandbox/agent-relay/tests/test_recovery_gate.py", line 183, in assert_refused
+    self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), res)
+AssertionError: Tuples differ: (0, 'resumed') != (1, 'manual_recovery_required')
+
+First differing element 0:
+0
+1
+
+- (0, 'resumed')
++ (1, 'manual_recovery_required') : {'status': 'resumed', 'project_id': 'P-ADV', 'turn_number': 1, 'next': 'advance --project-id P-ADV'}
+
+======================================================================
+FAIL: test_G07_older_consumption_not_hidden_by_newer_transaction (__main__.RecoveryGateTests.test_G07_older_consumption_not_hidden_by_newer_transaction)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/projects/sandbox/agent-relay/tests/test_recovery_gate.py", line 292, in test_G07_older_consumption_not_hidden_by_newer_transaction
+    self.assert_refused((code, res), before)
+  File "/projects/sandbox/agent-relay/tests/test_recovery_gate.py", line 183, in assert_refused
+    self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), res)
+AssertionError: Tuples differ: (0, 'next_round_needed') != (1, 'manual_recovery_required')
+
+First differing element 0:
+0
+1
+
+- (0, 'next_round_needed')
++ (1, 'manual_recovery_required') : {'status': 'next_round_needed', 'project_id': 'P-ADV', 'turn_number': 3, 'sender': 'chatgpt', 'origin': 'https://chatgpt.com', 'content': 'SYNTH-REPLY-2', 'instruction': "MODEL TASK (Muse session): read the reply above and generate the next round's reply text (Proposal / Objection / Evidence / Resolution). Then run: advance --project-id P-ADV --reply-file <reply.txt>. run.py does NOT generate reply text.", 'honesty': "NOT YET IMPLEMENTED: run.py advancing state does NOT prove it can auto-wake a Muse session and generate the next round. Each round's model step still needs a Muse session run (scheduled wake or a user-present session). GATE-AUTONOMY must NOT be marked PASS from stub tests."}
+
+======================================================================
+FAIL: test_G08_multiple_unresolved_block_until_all_recovered (__main__.RecoveryGateTests.test_G08_multiple_unresolved_block_until_all_recovered)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/projects/sandbox/agent-relay/tests/test_recovery_gate.py", line 304, in test_G08_multiple_unresolved_block_until_all_recovered
+    self.assert_refused((code, res), before)
+  File "/projects/sandbox/agent-relay/tests/test_recovery_gate.py", line 183, in assert_refused
+    self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), res)
+AssertionError: Tuples differ: (0, 'resumed') != (1, 'manual_recovery_required')
+
+First differing element 0:
+0
+1
+
+- (0, 'resumed')
++ (1, 'manual_recovery_required') : {'status': 'resumed', 'project_id': 'P-ADV', 'turn_number': 2, 'next': 'advance --project-id P-ADV'}
+
+======================================================================
+FAIL: test_G09_unrelated_project_keeps_working (__main__.RecoveryGateTests.test_G09_unrelated_project_keeps_working)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/projects/sandbox/agent-relay/tests/test_recovery_gate.py", line 329, in test_G09_unrelated_project_keeps_working
+    self.assert_refused(call(self.r.advance, PID, reply_file=self.reply_file(T2), site="chatgpt"), before)
+  File "/projects/sandbox/agent-relay/tests/test_recovery_gate.py", line 183, in assert_refused
+    self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), res)
+AssertionError: Tuples differ: (0, 'sent') != (1, 'manual_recovery_required')
+
+First differing element 0:
+0
+1
+
+- (0, 'sent')
++ (1, 'manual_recovery_required') : {'status': 'sent', 'project_id': 'P-ADV', 'message_id': 'm-f7fdef0a54ca65d2', 'turn_number': 2, 'next': "poll for ChatGPT's reply with: advance --project-id P-ADV"}
+
+======================================================================
+FAIL: test_G10a_consumption_racing_the_next_send (__main__.RecoveryGateTests.test_G10a_consumption_racing_the_next_send)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/projects/sandbox/agent-relay/tests/test_recovery_gate.py", line 340, in test_G10a_consumption_racing_the_next_send
+    self.assertEqual(res["sender"][:2], (1, "manual_recovery_required"), res)
+AssertionError: Tuples differ: (0, 'sent') != (1, 'manual_recovery_required')
+
+First differing element 0:
+0
+1
+
+- (0, 'sent')
++ (1, 'manual_recovery_required') : {'reader': (True, None), 'sender': (0, 'sent', 1)}
+
+======================================================================
+FAIL: test_G10b_in_progress_reader_causes_no_spurious_pause (__main__.RecoveryGateTests.test_G10b_in_progress_reader_causes_no_spurious_pause)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/projects/sandbox/agent-relay/tests/test_recovery_gate.py", line 354, in test_G10b_in_progress_reader_causes_no_spurious_pause
+    self.assertEqual(res["second"], (0, "waiting_for_reply"), res)
+AssertionError: Tuples differ: (1, 'manual_recovery_required') != (0, 'waiting_for_reply')
+
+First differing element 0:
+1
+0
+
+- (1, 'manual_recovery_required')
++ (0, 'waiting_for_reply') : {'second': (1, 'manual_recovery_required'), 'slow': (0, 'next_round_needed')}
+
+======================================================================
+FAIL: test_G11_incorrect_recovery_records_do_not_clear (__main__.RecoveryGateTests.test_G11_incorrect_recovery_records_do_not_clear)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/projects/sandbox/agent-relay/tests/test_recovery_gate.py", line 374, in test_G11_incorrect_recovery_records_do_not_clear
+    self.assert_refused(call(self.r.resume, PID), before)
+  File "/projects/sandbox/agent-relay/tests/test_recovery_gate.py", line 183, in assert_refused
+    self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), res)
+AssertionError: Tuples differ: (0, 'resumed') != (1, 'manual_recovery_required')
+
+First differing element 0:
+0
+1
+
+- (0, 'resumed')
++ (1, 'manual_recovery_required') : {'status': 'resumed', 'project_id': 'P-ADV', 'turn_number': 1, 'next': 'advance --project-id P-ADV'}
+
+======================================================================
+FAIL: test_G14_corruption_or_failed_write_never_clears (__main__.RecoveryGateTests.test_G14_corruption_or_failed_write_never_clears)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/projects/sandbox/agent-relay/tests/test_recovery_gate.py", line 414, in test_G14_corruption_or_failed_write_never_clears
+    self.assert_refused(call(self.r.resume, PID), before)
+  File "/projects/sandbox/agent-relay/tests/test_recovery_gate.py", line 183, in assert_refused
+    self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), res)
+AssertionError: Tuples differ: (0, 'resumed') != (1, 'manual_recovery_required')
+
+First differing element 0:
+0
+1
+
+- (0, 'resumed')
++ (1, 'manual_recovery_required') : {'status': 'resumed', 'project_id': 'P-ADV', 'turn_number': 1, 'next': 'advance --project-id P-ADV'}
+
+======================================================================
+FAIL: test_S01_confirmed_send_crash_before_message (__main__.RecoveryGateTests.test_S01_confirmed_send_crash_before_message)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/projects/sandbox/agent-relay/tests/test_recovery_gate.py", line 448, in test_S01_confirmed_send_crash_before_message
+    self.assert_refused((code, res), before)
+  File "/projects/sandbox/agent-relay/tests/test_recovery_gate.py", line 183, in assert_refused
+    self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), res)
+AssertionError: Tuples differ: (0, 'next_round_needed') != (1, 'manual_recovery_required')
+
+First differing element 0:
+0
+1
+
+- (0, 'next_round_needed')
++ (1, 'manual_recovery_required') : {'status': 'next_round_needed', 'project_id': 'P-ADV', 'turn_number': 1, 'sender': 'chatgpt', 'origin': 'https://chatgpt.com', 'content': 'SYNTH-REPLY-1', 'instruction': "MODEL TASK (Muse session): read the reply above and generate the next round's reply text (Proposal / Objection / Evidence / Resolution). Then run: advance --project-id P-ADV --reply-file <reply.txt>. run.py does NOT generate reply text.", 'honesty': "NOT YET IMPLEMENTED: run.py advancing state does NOT prove it can auto-wake a Muse session and generate the next round. Each round's model step still needs a Muse session run (scheduled wake or a user-present session). GATE-AUTONOMY must NOT be marked PASS from stub tests."}
+
+----------------------------------------------------------------------
+Ran 21 tests in 2.895s
+
+FAILED (failures=15, skipped=2)

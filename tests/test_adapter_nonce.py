@@ -114,7 +114,11 @@ class TestAdapterNonce(unittest.TestCase):
             except Exception:
                 return
             if msg is None:
-                return  # EOF / host exited
+                # None is an idle timeout OR EOF. An idle gap is scheduling delay on a busy
+                # runner: keep serving; stop only when the host exited (same fix as D19).
+                if self.proc.poll() is not None:
+                    return
+                continue
             if not isinstance(msg, dict):
                 continue
             nonce = msg.get("nonce")
@@ -144,8 +148,14 @@ class TestAdapterNonce(unittest.TestCase):
                         "content": REPLY_TEXT,
                         "content_sha256": _sha256(REPLY_TEXT),
                         "content_len": len(REPLY_TEXT),
-                        "streaming": False})
+                        "streaming": False,
+                        # candidate 4: the reply names the relay send it answers
+                        "reply_to_nonce": getattr(self, "last_send_nonce", None),
+                        # candidate 6: like the real background, page data carries
+                        # the command's session (the host refuses it otherwise)
+                        **({"session_id": msg["session_id"]} if msg.get("session_id") else {})})
                 elif mtype == "send":
+                    self.last_send_nonce = nonce
                     if self.send_mode == "uncertain":
                         write_msg(self.proc, {
                             "type": "send_result",
@@ -192,7 +202,9 @@ class TestAdapterNonce(unittest.TestCase):
         self.assertTrue(res["detail"].get("composer_found"))
 
     def test_read_latest_echoes_nonce(self):
-        res = self.adapter.read_latest("chatgpt")
+        # candidate 4: a reply is relayed only after (and linked to) a confirmed send
+        self.assertTrue(self.adapter.send("chatgpt", "RC15-TEST-relay", "P-1").get("ok"))
+        res = self.adapter.read_latest("chatgpt", "P-1")
         self.assertTrue(res.get("ok"), res)
         self.assertTrue(res.get("found"), res)
         self.assertEqual(res.get("content"), REPLY_TEXT)

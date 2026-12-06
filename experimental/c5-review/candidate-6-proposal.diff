@@ -1,0 +1,497 @@
+--- a/transport/extension/background.js
++++ b/transport/extension/background.js
+@@ -294,6 +294,11 @@
+ var pendingGrant = {};      // site key -> current request
+ var authEpoch = 0;          // bumped by stop and lifecycle resets
+ var siteEpoch = { chatgpt: 0, muse: 0 };  // bumped by a user revoke of the site
++// Review A: a request exists from the moment the popup asks, BEFORE the first
++// asynchronous call; its epochs are captured then and never re-read later.
++var grantSeq = 0;                          // order of user requests (newest wins)
++var earlyGrant = {};                       // seq -> request whose site is not known yet
++var siteLatestSeq = { chatgpt: 0, muse: 0 };
+ 
+ function randomHex(bytes) {
+   var a = new Uint8Array(bytes);
+@@ -481,6 +486,9 @@
+ chrome.tabs.onUpdated.addListener(function (tabId, info) {
+   if (!info || typeof info.url !== "string") return;
+   var url = info.url;
++  Object.keys(earlyGrant).forEach(function (k) {
++    if (earlyGrant[k] && earlyGrant[k].tabId === tabId) cancelEarly(earlyGrant[k], "chat_changed");
++  });
+   Object.keys(pendingGrant).forEach(function (k) {
+     var r = pendingGrant[k];
+     if (r && r.tabId === tabId) {
+@@ -558,6 +566,11 @@
+                    error: "authorization_revoked" });
+       return;
+     }
++    if (paused && msg.type === "read_latest") {
++      // Review E: paused while the page was answering: no page text is relayed.
++      sendToHost({ type: "read_result", nonce: msg.nonce || null, ok: false, found: false, error: "paused_by_user" });
++      return;
++    }
+     var out = Object.assign({}, resp);
+     // Only a read_latest result may carry chat text (the reply to our send).
+     if (msg.type !== "read_latest") delete out.content;
+@@ -623,6 +636,7 @@
+       finish("authorization_cancelled");
+       return;
+     }
++    if (paused && (msg.type === "send" || msg.type === "read_latest")) { finish("paused_by_user"); return; }
+     chrome.tabs.get(tab.id, function (current) {
+       if (settled) return;
+       if (validGrant(siteKey) !== g) { finish("authorization_cancelled"); return; }
+@@ -822,11 +836,14 @@
+ // --- popup requests (the only way a grant is made) -------------------------------
+ function handleUi(msg, reply) {
+   if (msg.type === "ui_status") { uiStatus(msg.tab_id, reply); return; }
+-  if (msg.type === "ui_grant") { uiGrant(msg.tab_id, reply); return; }
++  if (msg.type === "ui_grant") { uiGrant(msg.tab_id, reply, msg.expected_url); return; }
+   if (msg.type === "ui_revoke") {
+     var done = 0;
+     // Candidate 5: a revoke also cancels any grant still being made for this
+     // tab or site (waiting for identify, activate or commit).
++    Object.keys(earlyGrant).forEach(function (k) {
++      if (earlyGrant[k] && earlyGrant[k].tabId === msg.tab_id) { cancelEarly(earlyGrant[k], "revoked_by_user"); done++; }
++    });
+     Object.keys(pendingGrant).forEach(function (k) {
+       var r = pendingGrant[k];
+       if (r && (r.tabId === msg.tab_id || k === msg.site)) {
+@@ -845,6 +862,16 @@
+   if (msg.type === "ui_pause") {
+     paused = msg.paused === true;
+     saveGrants();
++    // Review E: tell the granted pages, so a send that is still before its
++    // click stops (not_sent) and a running read returns no text.
++    Object.keys(grants).forEach(function (k) {
++      var pg = grants[k];
++      try {
++        chrome.tabs.sendMessage(pg.tab_id, { type: "pause", grant_id: pg.grant_id, generation: pg.generation,
++                                             paused: paused }, { frameId: 0, documentId: pg.document_id },
++                                function () { void chrome.runtime.lastError; });
++      } catch (_) { /* tab gone */ }
++    });
+     log(paused ? "collaboration paused by the user" : "collaboration resumed by the user");
+     sendToHost({ type: "authorization_event", event: paused ? "paused" : "resumed", reason: "user" });
+     reply({ ok: true, paused: paused });
+@@ -918,10 +945,21 @@
+ }
+ 
+ function cancelAllRequests(reason) {
++  Object.keys(earlyGrant).forEach(function (k) { cancelEarly(earlyGrant[k], reason); });
+   Object.keys(pendingGrant).forEach(function (k) { cancelRequest(pendingGrant[k], reason); });
+ }
+ 
++function cancelEarly(e, reason) {
++  if (!e || e.done) return;
++  e.done = true;
++  delete earlyGrant[e.seq];
++  e.reply({ ok: false, error: "authorization_cancelled", reason: reason });
++}
++
+ function cancelRequestsOnTab(tabId, reason) {
++  Object.keys(earlyGrant).forEach(function (k) {
++    if (earlyGrant[k] && earlyGrant[k].tabId === tabId) cancelEarly(earlyGrant[k], reason);
++  });
+   Object.keys(pendingGrant).forEach(function (k) {
+     if (pendingGrant[k] && pendingGrant[k].tabId === tabId) cancelRequest(pendingGrant[k], reason);
+   });
+@@ -941,17 +979,39 @@
+   req.reply({ ok: false, error: error });
+ }
+ 
+-function uiGrant(tabId, reply) {
++function uiGrant(tabId, reply, expectedUrl) {
+   if (typeof tabId !== "number") { reply({ ok: false, error: "no_active_tab" }); return; }
++  var early = { seq: ++grantSeq, tabId: tabId, authEpoch: authEpoch,
++                siteEpochs: { chatgpt: siteEpoch.chatgpt, muse: siteEpoch.muse },
++                deadline: Date.now() + GRANT_REQUEST_TIMEOUT_MS, done: false, reply: reply };
++  earlyGrant[early.seq] = early;
+   chrome.tabs.get(tabId, function (tab) {
++    if (early.done) return;                       // cancelled (and answered) meanwhile
++    delete earlyGrant[early.seq];
++    early.done = true;
+     if (chrome.runtime.lastError || !tab) { reply({ ok: false, error: "no_active_tab" }); return; }
+     var siteKey = siteOfUrl(tab.url || "");
+     if (!siteKey) { reply({ ok: false, error: "unsupported_site" }); return; }
+     var id = chatIdentity(siteKey, tab.url);
+     if (!id.ok) { reply({ ok: false, error: id.reason }); return; }
++    // The chat the user saw when clicking must still be the one in the tab.
++    if (typeof expectedUrl === "string") {
++      var seen = chatIdentity(siteKey, expectedUrl);
++      if (!seen.ok || seen.key !== id.key) { reply({ ok: false, error: "chat_changed" }); return; }
++    }
++    if (early.authEpoch !== authEpoch || early.siteEpochs[siteKey] !== siteEpoch[siteKey] ||
++        Date.now() >= early.deadline) {
++      reply({ ok: false, error: "authorization_cancelled", reason: "no_longer_valid" });
++      return;
++    }
++    if (siteLatestSeq[siteKey] > early.seq) {     // a newer user request for this site exists
++      reply({ ok: false, error: "authorization_cancelled", reason: "superseded" });
++      return;
++    }
++    siteLatestSeq[siteKey] = early.seq;
+     if (pendingGrant[siteKey]) cancelRequest(pendingGrant[siteKey], "superseded");
+-    var req = { request_id: randomHex(16), site: siteKey, tabId: tabId, chat_key: id.key,
+-                authEpoch: authEpoch, siteEpoch: siteEpoch[siteKey], state: "pending",
++    var req = { request_id: randomHex(16), site: siteKey, tabId: tabId, chat_key: id.key, seq: early.seq,
++                authEpoch: early.authEpoch, siteEpoch: early.siteEpochs[siteKey], state: "pending",
+                 deadline: Date.now() + GRANT_REQUEST_TIMEOUT_MS, done: false, g: null,
+                 nonce: randomHex(16), reply: reply, timer: null };
+     pendingGrant[siteKey] = req;
+@@ -981,6 +1041,11 @@
+           if (!requestLive(req)) { cancelRequest(req, "no_longer_valid"); notifyDeactivate(g); return; }
+           if (chrome.runtime.lastError || !now2) { failRequest(req, "no_active_tab"); return; }
+           if (grantMatchesUrl(g, now2.url) !== "ok") { failRequest(req, "chat_changed"); return; }
++          if (grants[siteKey] && (grants[siteKey].request_seq || 0) > req.seq) {
++            failRequest(req, "authorization_cancelled");
++            return;
++          }
++          g.request_seq = req.seq;
+           if (grants[siteKey]) revoke(siteKey, "replaced_by_new_grant");
+           g.state = "committing";
+           grants[siteKey] = g;
+--- a/transport/extension/content.js
++++ b/transport/extension/content.js
+@@ -919,6 +919,7 @@
+       if (w.timer) clearTimeout(w.timer);
+       w.timer = setTimeout(function () {
+         if (watch !== w || !stillActive(a)) return;
++        if (a.paused) return;      // review E: nothing is read while paused; keep watching
+         if (isStreaming()) return; // still going; keep watching
+         var latest = transactionReply(a);
+         if (!latest) return;
+@@ -1066,9 +1067,9 @@
+       }
+       var txNonce = tx.nonce;
+       (function poll() {
+-        if (!stillActive(a)) {
++        if (!stillActive(a) || a.paused) {
+           resolve({ type: "read_result", origin: window.location.origin, nonce: nonce || null,
+-                    ok: false, found: false, error: "authorization_revoked" });
++                    ok: false, found: false, error: a.paused ? "paused_by_user" : "authorization_revoked" });
+           return;
+         }
+         var latest = transactionReply(a);
+@@ -1090,9 +1091,9 @@
+           return;
+         }
+         sha256Hex(latest.text).then(function (hash) {
+-          if (!stillActive(a)) {
++          if (!stillActive(a) || a.paused) {
+             resolve({ type: "read_result", origin: window.location.origin, nonce: nonce || null,
+-                      ok: false, found: false, error: "authorization_revoked" });
++                      ok: false, found: false, error: a.paused ? "paused_by_user" : "authorization_revoked" });
+             return;
+           }
+           resolve({
+@@ -1652,6 +1653,7 @@
+       var lastSampleAt = Date.now();
+       (function poll() {
+         if (a && !stillActive(a)) { resolve({ button: null, revoked: true, timeline: timeline }); return; }
++        if (a && a.paused) { resolve({ button: null, paused: true, timeline: timeline }); return; }
+         var btn = sendButton();
+         if (btn && composerHasText(comp, text) && !btn.disabled) {
+           timeline.push(buttonSample(comp, text, "button_found", t0));
+@@ -1703,6 +1705,7 @@
+     var timeline = [];
+     var t0 = Date.now();
+     if (!stillActive(a)) return fail("authorization_revoked");
++    if (a && a.paused) return fail("paused_by_user");
+     var comp = composer();
+     if (!comp) {
+       return fail("composer_or_send_button_missing");
+@@ -1768,6 +1771,7 @@
+     timeline.push(buttonSample(comp, text, "after_input", t0));
+     return waitForSendButton(comp, text, timeline, t0, a).then(function (res) {
+       if (res.revoked) return fail("authorization_revoked");
++      if (res.paused) return fail("paused_by_user");
+       var send = res.button;
+       if (!send) {
+         // No ENABLED button ever appeared after the input, and we
+@@ -1789,6 +1793,7 @@
+       }
+       // Last check before the one irreversible step.
+       if (!stillActive(a)) return fail("authorization_revoked");
++      if (a && a.paused) return fail("paused_by_user");
+       try {
+         send.click(); // DOM-level click only; does not activate the window.
+       } catch (e) {
+@@ -1951,6 +1956,15 @@
+       sendResponse({ type: "commit_result", ok: true, grant_id: c.grant_id });
+       return true;
+     }
++    if (msg.type === "pause") {
++      // Review E: the user paused. The activation stays (resume needs no new
++      // grant), but nothing is clicked, read or reported while it is paused.
++      if (activation && msg.grant_id === activation.grant_id && msg.generation === activation.generation) {
++        activation.paused = msg.paused === true;
++      }
++      sendResponse({ type: "pause_result", ok: true });
++      return true;
++    }
+     if (msg.type === "deactivate") {
+       if (typeof msg.grant_id === "string" && msg.grant_id) deadGrants[msg.grant_id] = true;
+       if (!activation || !msg.grant_id || msg.grant_id === activation.grant_id) deactivate();
+--- a/transport/extension/popup.js
++++ b/transport/extension/popup.js
+@@ -56,7 +56,7 @@
+   }
+ };
+ var lang = (chrome.i18n && chrome.i18n.getUILanguage && /^zh/i.test(chrome.i18n.getUILanguage())) ? "zh" : "en";
+-var current = { tabId: null, status: null, message: null };
++var current = { tabId: null, tabUrl: null, status: null, message: null };
+ 
+ function t(key, vars) {
+   var s = TEXT[lang][key] || key;
+@@ -112,6 +112,7 @@
+   chrome.windows.getLastFocused({ windowTypes: ["normal"] }, function (win) {
+     if (chrome.runtime.lastError || !win) { cb(null); return; }
+     chrome.tabs.query({ active: true, windowId: win.id }, function (tabs) {
++      current.tabUrl = tabs && tabs[0] ? tabs[0].url || null : null;   // review A: the chat the user sees
+       cb(tabs && tabs[0] ? tabs[0].id : null);
+     });
+   });
+@@ -128,7 +129,7 @@
+   $("grant").disabled = true;
+   current.message = t("pending");
+   render();
+-  ask({ type: "ui_grant", tab_id: current.tabId }, function (r) {
++  ask({ type: "ui_grant", tab_id: current.tabId, expected_url: current.tabUrl }, function (r) {
+     // Candidate 5: success is shown only for ok:true; a cancelled request says so.
+     current.message = r.ok === true ? t("granted") :
+       r.error === "authorization_cancelled" ? t("cancelled", { why: why(r.reason) }) :
+--- a/transport/native_host.py
++++ b/transport/native_host.py
+@@ -117,6 +117,10 @@
+                       "collect_dom": 120, "last_sent": 120, "ping": 120}
+ COMPLETION_TTL_SECONDS = 30 * 60
+ MAX_REQUESTS = 2000
++# Candidate 6 proposal (review B): one host per state directory. A second host
++# (another Chrome profile, or a reconnect while the old process is still exiting)
++# waits this long for the OS lock, then exits without dispatching anything.
++HOST_LOCK_WAIT_SECONDS = 10
+ 
+ 
+ def _utcnow():
+@@ -203,7 +207,21 @@
+         self._requests = {}
+         self._lock = threading.Lock()
+         self._offset, self._backlog_end = self._load_offset()
+-        self._journal_nonces, self._journal_ok = self._load_journal()
++        self._started_at = time.time()
++        (self._journal_nonces, self._journal_ok, self._journal_problems,
++         journal_max_line) = self._load_journal()
++        # Review C: when the dispatch history cannot be trusted (corrupt record,
++        # journal lost, offset behind a journalled dispatch), every line already
++        # in the inbox is backlog, and no send issued before this start may be
++        # dispatched: it is refused as dispatch_state_unknown (UNCERTAIN).
++        problems = list(self._journal_problems)
++        if journal_max_line is not None and journal_max_line >= self._offset:
++            problems.append("offset_behind_journal")
++        self._suspect = bool(problems)
++        if self._suspect:
++            self._backlog_end = max(self._backlog_end, len(self._complete_inbox_lines()))
++            self._append_outbox({"direction": "host_error", "error": "dispatch_state_suspect",
++                                 "reasons": sorted(set(problems))})
+ 
+     # -- durable dispatch state ------------------------------------------------
+ 
+@@ -239,22 +257,55 @@
+         return 0, lines
+ 
+     def _load_journal(self):
+-        """Send nonces ever dispatched (content-free journal). (set, readable)."""
+-        out = set()
++        """(send nonces ever dispatched, readable, problems, max journalled line).
++
++        The journal is created at every start, so a missing journal next to a
++        non-empty inbox means it was lost. A partial last line is a write that
++        never completed (journal before offset before forwarding, so that
++        command never left the host): it is cut off so the next record starts
++        on its own line. A corrupt complete line is NEVER skipped silently: the
++        history is then unknown."""
++        out, problems, max_line = set(), [], None
+         try:
+-            with open(self.journal, "r", encoding="utf-8") as f:
+-                for line in f:
+-                    try:
+-                        rec = json.loads(line)
+-                    except ValueError:
+-                        continue  # incomplete/corrupt line: skipped, never trusted
+-                    if isinstance(rec, dict) and isinstance(rec.get("nonce"), str):
+-                        out.add(rec["nonce"])
++            with open(self.journal, "rb") as f:
++                raw = f.read()
+         except FileNotFoundError:
+-            return out, True
++            if self._complete_inbox_lines():
++                problems.append("journal_missing")
++            raw = None
+         except OSError:
+-            return out, False
+-        return out, True
++            return out, False, ["journal_unreadable"], None
++        if raw is not None and raw and not raw.endswith(b"\n"):
++            keep = raw.rfind(b"\n") + 1
++            with open(self.journal, "r+b") as f:
++                f.truncate(keep)
++                f.flush()
++                os.fsync(f.fileno())
++            raw = raw[:keep]
++        if raw is None:
++            try:
++                with open(self.journal, "a", encoding="utf-8") as f:
++                    f.write(json.dumps({"ts": _utcnow(), "event": "journal_created",
++                                        "host_generation": self.generation}) + "\n")
++                    f.flush()
++                    os.fsync(f.fileno())
++            except OSError:
++                return out, False, ["journal_unwritable"], None
++            return out, True, problems, None
++        for line in raw.split(b"\n")[:-1]:
++            try:
++                rec = json.loads(line.decode("utf-8"))
++            except (ValueError, UnicodeDecodeError):
++                problems.append("journal_corrupt_record")
++                continue
++            if not isinstance(rec, dict):
++                problems.append("journal_corrupt_record")
++                continue
++            if isinstance(rec.get("nonce"), str):
++                out.add(rec["nonce"])
++            if isinstance(rec.get("line"), int):
++                max_line = rec["line"] if max_line is None else max(max_line, rec["line"])
++        return out, True, problems, max_line
+ 
+     def _write_offset(self, value):
+         tmp = self.offset_file + ".tmp"
+@@ -265,9 +316,9 @@
+         os.replace(tmp, self.offset_file)
+         _fsync_dir(self.state_dir)
+ 
+-    def _journal_dispatch(self, nonce, ctype):
++    def _journal_dispatch(self, nonce, ctype, index):
+         rec = {"ts": _utcnow(), "event": "dispatch_intent", "nonce": nonce,
+-               "type": ctype, "host_generation": self.generation}
++               "type": ctype, "line": index, "host_generation": self.generation}
+         with open(self.journal, "a", encoding="utf-8") as f:
+             f.write(json.dumps(rec) + "\n")
+             f.flush()
+@@ -339,7 +390,12 @@
+             if age > ttl:
+                 return False, "request_expired"
+             sid = msg.get("session_id")
+-            if req["session_id"] and sid is not None and sid != req["session_id"]:
++            carries_page_data = "content" in msg or msg.get("found") is True or \
++                slot == "completion"
++            # Review D: page data must carry exactly the command's session; a
++            # missing session_id is a mismatch. Content-free errors may omit it.
++            if req["session_id"] and (sid != req["session_id"] if carries_page_data
++                                      else (sid is not None and sid != req["session_id"])):
+                 return False, "session_mismatch"
+             if slot in req["cancelled"]:
+                 carries_page_data = "content" in msg or msg.get("found") is True or \
+@@ -482,12 +538,17 @@
+         nonce = cmd.get("nonce")
+         if ctype not in PAGE_COMMANDS and ctype != "ping":
+             return None
++        if not isinstance(nonce, str) or not nonce:
++            return "missing_nonce", False
++        if ctype == "send" and nonce in self._journal_nonces:
++            # Review C: history first. A send already dispatched (by any process)
++            # is refused WITHOUT a nonce field, so no later "definitely not sent"
++            # record (command_expired) can be mistaken for its outcome.
++            return "duplicate_send_nonce", False
+         if in_backlog and ctype == "send":
+             # The offset was lost: this send may have been dispatched by an
+             # earlier process. It is never dispatched again; UNCERTAIN.
+             return "dispatch_state_unknown", True
+-        if not isinstance(nonce, str) or not nonce:
+-            return "missing_nonce", False
+         issued = cmd.get("issued_at")
+         if ctype != "ping" or issued is not None:
+             if not isinstance(issued, (int, float)) or isinstance(issued, bool):
+@@ -502,10 +563,8 @@
+         if ctype == "send":
+             if not self._journal_ok:
+                 return "dispatch_state_unknown", True
+-            if nonce in self._journal_nonces:
+-                # Duplicate of a send already dispatched (by any process).
+-                # No nonce field: it must not be mistaken for that send's result.
+-                return "duplicate_send_nonce", False
++            if self._suspect and issued < self._started_at:
++                return "dispatch_state_unknown", True
+         with self._lock:
+             if nonce in self._requests:
+                 return "duplicate_nonce", False
+@@ -542,7 +601,7 @@
+         # never dispatch it twice.
+         if ctype == "send":
+             try:
+-                self._journal_dispatch(nonce, ctype)
++                self._journal_dispatch(nonce, ctype, index)
+             except OSError:
+                 self._offset = index + 1
+                 self._write_offset(self._offset)
+@@ -587,8 +646,24 @@
+                         help="directory holding inbox.jsonl / outbox.jsonl")
+     args = parser.parse_args(argv)
+     os.makedirs(args.state_dir, exist_ok=True)
+-    host = NativeHost(args.state_dir)
+-    return host.run()
++    # Review B: the OS lock is held for the life of the process and released by
++    # the OS when it exits or dies; state is loaded only after it is held.
++    lock = FileLock(os.path.join(args.state_dir, "host.lock"), timeout=HOST_LOCK_WAIT_SECONDS)
++    try:
++        lock.__enter__()
++    except TimeoutError:
++        with FileLock(os.path.join(args.state_dir, "outbox.jsonl.lock"), timeout=10):
++            with open(os.path.join(args.state_dir, "outbox.jsonl"), "a", encoding="utf-8") as f:
++                f.write(json.dumps({"direction": "host_error", "error": "host_busy",
++                                    "ts": _utcnow()}) + "\n")
++                f.flush()
++                os.fsync(f.fileno())
++        return 3
++    try:
++        host = NativeHost(args.state_dir)
++        return host.run()
++    finally:
++        lock.__exit__(None, None, None)
+ 
+ 
+ if __name__ == "__main__":
+--- a/transport/adapter.py
++++ b/transport/adapter.py
+@@ -364,7 +364,10 @@
+         # extension names the send it answers; anything else is refused here
+         # and its content is not recorded.
+         reply_to = env.get("reply_to_nonce")
+-        if not reply_to or reply_to not in self._confirmed_send_nonces(project_id):
++        # Review D5: only the reply to the LATEST relay send of this project, and
++        # only if that send is confirmed; a reply to a superseded send is stale.
++        if not reply_to or reply_to not in self._confirmed_send_nonces(project_id) or \
++                reply_to != self._latest_send_nonce(project_id):
+             self._record_op(project_id, "read_latest", nonce,
+                             "refused_unlinked_reply",
+                             detail="reply_not_linked_to_transaction")
+@@ -391,6 +394,18 @@
+                 "strategy": env.get("strategy"),
+                 "nonce": nonce}
+ 
++    def _latest_send_nonce(self, project_id=""):
++        """Nonce of the most recent send_intent of this project (confirmed or not)."""
++        latest = None
++        try:
++            records = file_log.read_records(self.log_path)
++        except Exception:
++            return None
++        for rec in records:
++            if rec.get("kind") == "send_intent" and (not project_id or (rec.get("project_id") or "") == project_id):
++                latest = rec.get("nonce")
++        return latest
++
+     def _confirmed_send_nonces(self, project_id=""):
+         """Nonces of sends recorded as delivered (send_success or a reconciled
+         'sent') in the ledger, for this project when one is given."""

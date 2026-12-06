@@ -58,16 +58,16 @@ def _sha256_file(path):
 def _instrument_readonly_roundtrip(content):
     """Trace only diagnostic commands; never include message data or tab IDs."""
     hooks = {
-        "function sendToTab(tabId, msg, rebound) {":
+        "function sendToTab(tabId, msg, g, siteKey) {":
             '  e2eTrace("tab_dispatch", msg);',
-        "chrome.tabs.sendMessage(tabId, msg, function (resp) {":
-            '''      e2eTrace(chrome.runtime.lastError ? "tab_callback_error" :
-        resp && resp.nonce === msg.nonce && resp.origin === "https://chatgpt.com" &&
-        resp.type === (msg.type === "ping" ? "pong" : "collect_dom_result")
-        ? "content_receipt" : "tab_callback_unverified", msg);''',
+        "  tabMessage(g, msg, function (resp, err) {":
+            '''    e2eTrace(err ? "tab_callback_error" :
+      resp && resp.nonce === msg.nonce && resp.origin === "https://chatgpt.com" &&
+      resp.type === (msg.type === "ping" ? "pong" : "collect_dom_result")
+      ? "content_receipt" : "tab_callback_unverified", msg);''',
         "    port.postMessage(obj);":
             '''    e2eTrace("return_post_accepted", obj);''',
-        '  var site = msg.site === "muse" ? "muse.ai" : "chatgpt.com";':
+        "  afterGrantsReady(function () { routeHostCommand(msg); });":
             None,
     }
     for anchor, statement in hooks.items():
@@ -168,7 +168,10 @@ def make_test_extension(source_dir, dest_dir,
                 f"期望正好 1 次（{old_decl!r}）")
         content = content.replace(old_decl, new_decl)
         if run_id is not None:
-            anchor = '  log("native host connected");'
+            # The beacon goes out as soon as the port is open (the host only
+            # speaks after it has seen the beacon, so it cannot wait for the
+            # 'connected (confirmed)' line).
+            anchor = '  log("native host port opened; waiting for the host to speak");'
             if content.count(anchor) != 1:
                 raise TestExtensionError("Cannot instrument the test host connection")
             beacon = (

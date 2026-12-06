@@ -1,0 +1,231 @@
+name: ci
+
+# Three kinds of tests, kept apart:
+#   core          shipped code; runs on Linux and Windows
+#   experimental  RC15 DevTools diagnostics under experimental/ (simulated)
+#   dist          builds a clean release directory from the Git tree and runs the
+#                 core suite INSIDE it (a source checkout is not a release)
+#   controlled-browser  W9 option A against the runner's real Chrome + pinned MCP
+#                 (fixture pages, no accounts), and the candidate-4 authorization
+#                 tests with synthetic chat pages
+# User-machine tests (logged-in sites, real relay, live Kiro) are NOT run here.
+# See experimental/windows-handoff/CODEX-HANDOFF-2.md. A green run is never Windows
+# acceptance of the browser extension or Native Host.
+
+on:
+  push:
+    branches: ["main", "dev/**", "kiro/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    name: core (${{ matrix.os }}, batch ${{ matrix.batch }})
+    runs-on: ${{ matrix.os }}
+    # candidates 5/6: batch 4 holds the positive controls and mutations (real host processes)
+    timeout-minutes: 60
+    env:
+      AGENT_RELAY_TEST_LIVE: "1"
+      # candidate 7: 900 s -> 1500 s (the value the single-process and release-directory
+      # jobs use). Windows batch 4 now runs about 15 min while making progress throughout
+      # (run 47360449650: test_authorization_controls alone 10 min); the 900 s watchdog
+      # stopped it mid-test in runs 47352018338 and 47360449650, not a hang.
+      AGENT_RELAY_TEST_HANG_SECONDS: "1500"
+      PYTHONUNBUFFERED: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        batch: ["1", "2", "3", "4"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: core tests
+        run: python tests/run_tests.py --batch ${{ matrix.batch }}
+
+  core-single-process:
+    # Codex's Windows W1 condition: the whole core suite in ONE process (as W1 and
+    # the clean-release run do) with Git command-line config whose value is empty.
+    # Per-batch jobs cannot see one test damaging the environment of later ones.
+    name: core single process, empty-valued Git config (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    env:
+      AGENT_RELAY_TEST_LIVE: "1"
+      AGENT_RELAY_TEST_HANG_SECONDS: "1500"
+      PYTHONUNBUFFERED: "1"
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: "rc15.empty"
+      GIT_CONFIG_VALUE_0: ""
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: whole core suite in one process
+        run: python tests/run_tests.py --suite core
+
+  experimental:
+    name: experimental (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # candidate integrity tests compare HEAD with the build commit
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: experimental tests (simulated; real-Chrome suite is skipped)
+        run: python experimental/run_rc15_tests.py
+
+  dist:
+    name: clean release directory (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    env:
+      AGENT_RELAY_TEST_LIVE: "1"
+      AGENT_RELAY_TEST_HANG_SECONDS: "1500"
+      PYTHONUNBUFFERED: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: build release directory from the Git tree and run core tests inside it
+        run: python tests/build_dist.py --out build/dist --verify
+
+  controlled-browser:
+    # W9 option A on REAL Chrome (runner's installed stable) + the pinned chrome-devtools-mcp:
+    # the relay browser's lifetime is independent of MCP; identity checks refuse everything
+    # else. Fixture pages only, no accounts. Still NOT Windows user-machine acceptance.
+    name: controlled browser, real Chrome (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            chrome: 'C:\Program Files\Google\Chrome\Application\chrome.exe'
+            sandbox: ""
+          - os: ubuntu-latest
+            chrome: /opt/google/chrome/chrome      # the binary; /usr/bin/google-chrome is a wrapper script
+            sandbox: "--no-sandbox"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: install the pinned chrome-devtools-mcp and check its integrity
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir mcp && cd mcp
+          npm init -y > /dev/null
+          npm install chrome-devtools-mcp@1.15.0 --save-exact --no-audit --no-fund
+          node -e "
+            const lock = require('./package-lock.json');
+            const got = lock.packages['node_modules/chrome-devtools-mcp'].integrity;
+            const want = 'sha512-aTzn91oqq4e/uHE8NJvXF21yGS4svisILdBisKJ1jx1BZEuxRbuZTokCAYe2cD7KimB3MY/PTJH4gkIPMu67Pw==';
+            if (got !== want) { console.error('integrity mismatch: ' + got); process.exit(1); }
+            const p = require('./node_modules/chrome-devtools-mcp/package.json');
+            const bin = typeof p.bin === 'string' ? p.bin : Object.values(p.bin)[0];
+            const entry = require('path').resolve('node_modules/chrome-devtools-mcp', bin);
+            require('fs').appendFileSync(process.env.GITHUB_ENV, 'RC15_REAL_ENTRY=' + entry + '\n');
+            require('fs').appendFileSync(process.env.GITHUB_ENV, 'RC15_REAL_NODE=' + process.execPath + '\n');
+          "
+      - name: Chrome version
+        run: |
+          echo "RC15_REAL_CHROME=${{ matrix.chrome }}" >> "$GITHUB_ENV"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            powershell -NoProfile -Command "(Get-Item '${{ matrix.chrome }}').VersionInfo.ProductVersion"
+          else
+            "${{ matrix.chrome }}" --version
+          fi
+      - name: real-browser lifecycle and refusal tests
+        working-directory: experimental/rc15-devtools
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          RC15_REAL_REQUIRED: "1"
+        run: python -m unittest -v test_devtools_browser test_real_browser_lifecycle
+      - name: candidate 4-6 user authorization, grant lifecycle, live chat identity, pause epochs, real Chrome, synthetic pages
+        # Synthetic chatgpt.com / muse.ai pages via request interception; no network, no account.
+        # Linux also runs the real native_host.py + adapter.py end to end (candidate 5: host killed
+        # mid-send and restarted, real service-worker stop, extension reload). Includes the candidate-3
+        # and candidate-4 positive controls (the old defects must show up in the same browser).
+        working-directory: tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          RC15_REAL_REQUIRED: "1"
+          AUTH_SCREENSHOT: ${{ runner.temp }}/popup-${{ matrix.os }}.png
+        run: python -m unittest -v test_authorization_real
+      - name: popup screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: popup-${{ matrix.os }}
+          path: ${{ runner.temp }}/popup-${{ matrix.os }}.png
+          if-no-files-found: ignore
+      - name: full W9 procedure through the harness (labelled simulated)
+        working-directory: experimental/windows-handoff
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python w9_cloud_rehearsal.py ${{ matrix.sandbox }}
+
+  repeat-candidate-3-fixes:
+    # Candidate 3 fixes W13 (WinError 10054 traceback) and the D19 timing flakes in TEST code. Prove
+    # it by repetition under load, with nothing filtered: any failure or any traceback text fails.
+    # The positive control runs candidate 2's ORIGINAL test and must still show the reset, so a
+    # clean result cannot come from a detector that sees nothing on this runner.
+    name: repeat W13/D19 tests under load (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: positive control - candidate 2 test_console_encoding still shows the reset
+        run: python experimental/repeat_tests.py --rounds 40 --parallel 3 --from-zip candidate/rc15/rc15-candidate-2-b032ad3.zip --expect-bad test_console_encoding
+      - name: working tree - 30 rounds, 3 in parallel
+        run: python experimental/repeat_tests.py --rounds 30 --parallel 3 test_console_encoding test_health_read_only test_executor_supervision test_executor_security test_adapter_nonce
+      - name: candidate 3 ZIP (what Codex runs) - 15 rounds, 3 in parallel
+        run: python experimental/repeat_tests.py --rounds 15 --parallel 3 --from-zip candidate/rc15/rc15-candidate-3-2ae459d.zip test_console_encoding test_health_read_only test_executor_supervision

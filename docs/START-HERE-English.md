@@ -1,5 +1,8 @@
 # Agent Relay RC14 v6 — Windows Quick Start
 
+> **From RC15 Candidate 4 (extension 1.0.4; Candidate 5 is 1.0.5, Candidate 6 is 1.0.6, Candidate 7 is 1.0.7, Candidate 8 is 1.0.8):** authorize the ChatGPT chat and the Muse chat that take part in the extension popup first; without that every read and send is refused (`not_authorized`). Full steps: [USER-GUIDE-en.md](USER-GUIDE-en.md); design: [AUTHORIZATION-MODEL.md](AUTHORIZATION-MODEL.md). The rest of this page describes RC14 v6.
+
+
 **Public pre-release.** This tool is a Chrome extension + Windows Native Messaging Host + Python coordinator for exchanging and validating real messages between Muse and ChatGPT.
 
 ### Requirements and installation
@@ -26,7 +29,7 @@ py -3 "$root\transport\adapter.py" --skill-root "$root" health --site chatgpt
 py -3 "$root\transport\adapter.py" --skill-root "$root" health --site muse
 ```
 
-Both should report `ok=true` and `document_readiness_verified=true`. Wait while `streaming=true`. If `ambiguous_site_tabs_explicit_binding_required` appears, close extra matching tabs or have a local operator explicitly bind the correct tab. Production Host: `com.agentrelay.host`, not the isolated `.e2e11` Host.
+Both should report `ok=true` and `document_readiness_verified=true`. Wait while `streaming=true`. If `not_authorized` appears (Candidate 4 and later), authorize the chat from the extension popup ("Authorize this chat"); several tabs of the same site are no longer an error, only the authorized chat is used. Production Host: `com.agentrelay.host`, not the isolated `.e2e11` Host.
 
 ### Discussion workflow
 

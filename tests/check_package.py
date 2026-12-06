@@ -131,9 +131,102 @@ REQUIRED_FILES = (
     # collect_dom / diagnostics passthrough.
     "tests/test_e2e_runner.py",
     "tests/test_adapter_collect_dom.py",
+    # RC15: executor stack (disabled by default), harness wrappers, and the
+    # release tooling that builds this very package from a Git tree.
+    "orchestrator/executor_dispatch.py",
+    "executors/executor_base.py",
+    "executors/kiro_github.py",
+    "executors/approval_bridge.py",
+    "executors/registry.py",
+    "executors/policy.py",
+    "executors/usage.py",
+    "executors/audit.py",
+    "executors/supervision.py",
+    "tests/test_executor_supervision.py",
+    "tests/test_executor_security.py",
+    "docs/RC15-CANDIDATE-GUIDE-zh.md",
+    "docs/RC15-COMPONENTS.md",
+    "docs/RC15-USER-GUIDE-DRAFT.md",
+    "tests/test_console_encoding.py",
+    "tests/test_hang_watchdog.py",
+    "tests/pkgcopy.py",
+    "tests/build_dist.py",
+    "tests/test_build_dist.py",
+    "tests/test_executors.py",
+    "tests/test_executor_dispatch.py",
+    "tests/test_executor_registry.py",
+    "tests/test_rc14_harnesses.py",
+    "tests/rc14v6_b4_harness.js",
+    "tests/rc14v6_stop_harness.js",
+    "tests/fake_gh.py",
     MANIFEST_REL,
     "tests/release_gate.py",
 )
+
+# RC15 candidate 2: files the candidate-2 fixes added. Candidate 1 was built
+# without them, so its committed ZIP is checked against REQUIRED_FILES_CANDIDATE_1.
+CANDIDATE_2_ADDED_FILES = (
+    "executors/protection.py",                  # P0-B: effective branch protection
+    "tests/test_executor_recovery.py",          # P0-B: state A/B/C + operator release
+    "tests/test_branch_protection.py",          # P0-B: 12th PoC check, live re-check
+    "tests/test_background_reconnect.py",       # P0-A: bounded, confirmed reconnects
+    "tests/background_reconnect_harness.js",
+    "tests/test_background_reconnect_real.py",  # P0-A: real-Chrome (opt-in)
+    "tests/background_reconnect_real.mjs",
+    "tests/test_health_read_only.py",           # W4b communication step is read-only
+    "tests/test_env_isolation.py",              # W1: tests keep the environment intact
+    "docs/KIRO-WEB-INTEGRATION-SPEC.md",
+)
+REQUIRED_FILES_CANDIDATE_1 = REQUIRED_FILES
+REQUIRED_FILES = REQUIRED_FILES + CANDIDATE_2_ADDED_FILES
+# Candidates 2 and 3 were built with exactly this list.
+REQUIRED_FILES_CANDIDATE_2 = REQUIRED_FILES
+# RC15 candidate 4: user authorization (popup) and its tests and guides.
+CANDIDATE_4_ADDED_FILES = (
+    "transport/extension/popup.html",           # the only place a chat is authorized
+    "transport/extension/popup.js",
+    "tests/test_authorization_controls.py",     # positive control + mutation tests
+    "tests/test_authorization_real.py",         # real Chrome, synthetic pages (opt-in)
+    "tests/authorization_real.mjs",
+    "docs/AUTHORIZATION-MODEL.md",
+    "docs/USER-GUIDE-zh.md",
+    "docs/USER-GUIDE-en.md",
+)
+REQUIRED_FILES = REQUIRED_FILES + CANDIDATE_4_ADDED_FILES
+# Candidate 4 was built with exactly this list.
+REQUIRED_FILES_CANDIDATE_4 = REQUIRED_FILES
+# RC15 candidate 5: grant lifecycle, live chat identity, transaction replay.
+CANDIDATE_5_ADDED_FILES = (
+    "tests/test_host_replay.py",                # C01..C15: real host processes, crash/restart
+    "tests/test_live_identity.py",              # B00..B12, AP1..AP4 for ChatGPT and Muse
+)
+REQUIRED_FILES = REQUIRED_FILES + CANDIDATE_5_ADDED_FILES
+# Candidate 5 was built with exactly this list.
+REQUIRED_FILES_CANDIDATE_5 = REQUIRED_FILES
+# RC15 candidate 6: first-async grant boundary, host exclusivity, dispatch-history
+# quarantine, current-transaction binding, pause epochs.
+CANDIDATE_6_ADDED_FILES = (
+    "tests/grant_pause_harness.js",             # A19, E (background, both sites)
+    "tests/pause_content_harness.js",           # P1..P8 (content, both sites)
+    "tests/test_grant_pause.py",
+    "tests/test_host_integrity.py",             # B, C, D, E5 with real host processes
+)
+REQUIRED_FILES = REQUIRED_FILES + CANDIDATE_6_ADDED_FILES
+# Candidate 6 was built with exactly this list.
+REQUIRED_FILES_CANDIDATE_6 = REQUIRED_FILES
+# RC15 candidate 7: a final reply is consumed once, also under concurrency.
+CANDIDATE_7_ADDED_FILES = (
+    "tests/test_consumption_race.py",           # K01..K11 with spawned processes, C6 control, mutations
+    "tests/test_advance_native.py",             # A01..A04 run.py advance (native host), C6 control, mutations
+)
+REQUIRED_FILES = REQUIRED_FILES + CANDIDATE_7_ADDED_FILES
+# Candidate 7 was built with exactly this list.
+REQUIRED_FILES_CANDIDATE_7 = REQUIRED_FILES
+# RC15 candidate 8: the project-wide recovery gate.
+CANDIDATE_8_ADDED_FILES = (
+    "tests/test_recovery_gate.py",              # G01..G14, S01, L01, C7 control, mutations
+)
+REQUIRED_FILES = REQUIRED_FILES + CANDIDATE_8_ADDED_FILES
 
 # Manifest exclusion list (also recorded inside MANIFEST.json).
 MANIFEST_EXCLUDED_NOTE = (
@@ -142,6 +235,27 @@ MANIFEST_EXCLUDED_NOTE = (
     "tests/test-output-*.txt (volatile run outputs: unittest prints "
     "elapsed seconds, so their bytes change on every run)",
 )
+
+
+# RC15: a release must not carry source-control, CI or development-only
+# content. These are ERRORS when present (not extra manifest exclusions):
+# hiding them would mean shipping a package that differs from its manifest.
+FORBIDDEN_COMPONENTS = frozenset((
+    ".git", ".github", ".kiro", "experimental", "cws-review", "distribution",
+    "node_modules", ".venv", "state"))
+FORBIDDEN_FILES = frozenset((".gitattributes", ".gitignore", ".gitmodules"))
+
+
+def hygiene_errors(rels, source):
+    """Errors for source-control / dev-only entries among relative paths."""
+    errors = []
+    for rel in sorted(rels):
+        parts = rel.replace("\\", "/").split("/")
+        if FORBIDDEN_COMPONENTS & set(parts[:-1]) or parts[-1] in FORBIDDEN_FILES \
+                or parts[0] in FORBIDDEN_COMPONENTS:
+            errors.append(f"{source}: source-control or development-only entry "
+                          f"must not be in a release: {rel}")
+    return errors
 
 
 def _manifest_included(rel):
@@ -336,10 +450,16 @@ def check_dir(pkg_dir):
                 f"{EXE_REL} is {actual}, "
                 f"{HASH_REL} says {expected}")
     errors.extend(check_manifest_dir(pkg_dir))
+    rels = []
+    for dirpath, dirs, names in os.walk(pkg_dir):
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        for name in names + [d for d in dirs]:
+            rels.append(os.path.relpath(os.path.join(dirpath, name), pkg_dir).replace(os.sep, "/"))
+    errors.extend(hygiene_errors(rels, "directory"))
     return errors
 
 
-def check_zip(zip_path, expected_manifest=None):
+def check_zip(zip_path, expected_manifest=None, required=None):
     """Check the ZIP file. `expected_manifest` (bytes, optional) is
     the MANIFEST.json from the package directory — when given, the
     manifest inside the ZIP must be byte-identical to it, so the
@@ -352,7 +472,7 @@ def check_zip(zip_path, expected_manifest=None):
         return [f"cannot open ZIP {zip_path}: {exc}"]
     with zf:
         names = set(zf.namelist())
-        for rel in REQUIRED_FILES:
+        for rel in (REQUIRED_FILES if required is None else required):
             if rel not in names:
                 errors.append(f"missing required file in ZIP: {rel}")
         if HASH_REL in names and EXE_REL in names:
@@ -370,6 +490,7 @@ def check_zip(zip_path, expected_manifest=None):
                     f"{EXE_REL} is {actual}, "
                     f"{HASH_REL} says {expected}")
         errors.extend(check_manifest_zip(zf))
+        errors.extend(hygiene_errors([n for n in names if not n.endswith("/")], "ZIP"))
         if expected_manifest is not None and MANIFEST_REL in names:
             actual_manifest = zf.read(MANIFEST_REL)
             if actual_manifest != expected_manifest:

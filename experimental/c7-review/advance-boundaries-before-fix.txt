@@ -1,0 +1,63 @@
+test_A01_three_rounds_through_advance (__main__.AdvanceNativeTests.test_A01_three_rounds_through_advance) ... ERROR
+test_A02_streaming_reply_does_not_advance (__main__.AdvanceNativeTests.test_A02_streaming_reply_does_not_advance) ... FAIL
+test_A03_identical_reply_text_in_two_transactions (__main__.AdvanceNativeTests.test_A03_identical_reply_text_in_two_transactions) ... FAIL
+test_A04_crash_after_consumption_stops_for_manual_recovery (__main__.AdvanceNativeTests.test_A04_crash_after_consumption_stops_for_manual_recovery) ... FAIL
+
+======================================================================
+ERROR: test_A01_three_rounds_through_advance (__main__.AdvanceNativeTests.test_A01_three_rounds_through_advance)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/projects/sandbox/agent-relay/tests/test_advance_native.py", line 225, in test_A01_three_rounds_through_advance
+    self.assertEqual((got["read_nonce"], got["reply_to_nonce"], got["sender"], got["origin"], got["content"]),
+                                         ~~~^^^^^^^^^^^^^^^^^^
+KeyError: 'reply_to_nonce'
+
+======================================================================
+FAIL: test_A02_streaming_reply_does_not_advance (__main__.AdvanceNativeTests.test_A02_streaming_reply_does_not_advance)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/projects/sandbox/agent-relay/tests/test_advance_native.py", line 238, in test_A02_streaming_reply_does_not_advance
+    self.assertEqual((code, res.get("status")), (0, "waiting_for_reply"), res)
+AssertionError: Tuples differ: (0, 'next_round_needed') != (0, 'waiting_for_reply')
+
+First differing element 1:
+'next_round_needed'
+'waiting_for_reply'
+
+- (0, 'next_round_needed')
++ (0, 'waiting_for_reply') : {'status': 'next_round_needed', 'project_id': 'P-ADV', 'turn_number': 2, 'sender': 'chatgpt', 'origin': 'https://chatgpt.com', 'content': 'SYNTH-PART', 'instruction': "MODEL TASK (Muse session): read the reply above and generate the next round's reply text (Proposal / Objection / Evidence / Resolution). Then run: advance --project-id P-ADV --reply-file <reply.txt>. run.py does NOT generate reply text.", 'honesty': "NOT YET IMPLEMENTED: run.py advancing state does NOT prove it can auto-wake a Muse session and generate the next round. Each round's model step still needs a Muse session run (scheduled wake or a user-present session). GATE-AUTONOMY must NOT be marked PASS from stub tests."}
+
+======================================================================
+FAIL: test_A03_identical_reply_text_in_two_transactions (__main__.AdvanceNativeTests.test_A03_identical_reply_text_in_two_transactions)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/projects/sandbox/agent-relay/tests/test_advance_native.py", line 257, in test_A03_identical_reply_text_in_two_transactions
+    self.assertEqual((code, res.get("status"), res.get("turn_number")), (0, "next_round_needed", 4), res)
+AssertionError: Tuples differ: (0, 'waiting_for_reply', None) != (0, 'next_round_needed', 4)
+
+First differing element 1:
+'waiting_for_reply'
+'next_round_needed'
+
+- (0, 'waiting_for_reply', None)
++ (0, 'next_round_needed', 4) : {'status': 'waiting_for_reply', 'project_id': 'P-ADV', 'detail': 'latest reply already recorded'}
+
+======================================================================
+FAIL: test_A04_crash_after_consumption_stops_for_manual_recovery (__main__.AdvanceNativeTests.test_A04_crash_after_consumption_stops_for_manual_recovery)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/projects/sandbox/agent-relay/tests/test_advance_native.py", line 281, in test_A04_crash_after_consumption_stops_for_manual_recovery
+    self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), res)
+AssertionError: Tuples differ: (0, 'waiting_for_reply') != (1, 'manual_recovery_required')
+
+First differing element 0:
+0
+1
+
+- (0, 'waiting_for_reply')
++ (1, 'manual_recovery_required') : {'status': 'waiting_for_reply', 'project_id': 'P-ADV', 'instruction': 'No new reply yet. Run advance again later (poll).'}
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.184s
+
+FAILED (failures=3, errors=1)

@@ -1,0 +1,7 @@
+test_V09_send_without_content_hash_cannot_be_closed (__main__.RecoveryReferenceTests.test_V09_send_without_content_hash_cannot_be_closed) ... ok
+test_V10_conflicting_send_nonce_and_message_id (__main__.RecoveryReferenceTests.test_V10_conflicting_send_nonce_and_message_id) ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.101s
+
+OK

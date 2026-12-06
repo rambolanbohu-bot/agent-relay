@@ -1,5 +1,8 @@
 # Agent Relay RC14 v6 — Windows 中文使用说明
 
+> **RC15 Candidate 4 起(扩展 1.0.4;Candidate 5 为 1.0.5,Candidate 6 为 1.0.6,Candidate 7 为 1.0.7,Candidate 8 为 1.0.8):** 使用前必须在扩展弹窗里授权参加协作的 ChatGPT 聊天和 Muse 聊天;未授权时所有读取和发送都会被拒绝(`not_authorized`)。完整步骤见 [USER-GUIDE-zh.md](USER-GUIDE-zh.md),设计见 [AUTHORIZATION-MODEL.md](AUTHORIZATION-MODEL.md)。下文其余内容是 RC14 v6 的说明。
+
+
 > **版本定位：公开测试版（Pre-release）**。本指南介绍真实支持的操作，不将自然语言指令描述成自动触发器。
 
 ## 1. 它是什么？
@@ -55,7 +58,7 @@ py -3 "$root\transport\adapter.py" --skill-root "$root" health --site muse
 
 两端都应显示 `ok=true` 和 `document_readiness_verified=true`；`streaming=true` 说明 AI 还在生成，必须等完成。常见错误：
 
-- `ambiguous_site_tabs_explicit_binding_required`：多个相同站点标签页。关闭多余标签页，或由有电脑工具权限的操作者明确指定绑定，然后重查。
+- `not_authorized`(Candidate 4 起):还没有在扩展弹窗里授权这个聊天,或授权已结束(切换聊天、刷新、关闭标签页、重启浏览器)。在目标聊天页面点扩展图标 →"授权当前聊天"。多个同站标签页不再是错误:只有授权的那个会被使用。
 - `native_host_not_connected`：检查扩展启用状态、网页刷新和 Native Host 安装。
 - ChatGPT 成功但 Muse 失败：只代表一端已连接，不是双 AI 接力成功。
 

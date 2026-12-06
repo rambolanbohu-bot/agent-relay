@@ -85,6 +85,11 @@ SITE_ORIGINS = {
 # Errors that prove the message was definitely NOT sent.
 DEFINITELY_NOT_SENT = {
     "composer_or_send_button_missing",
+    # Agent Relay V2: the message box holds someone else's text; nothing was typed or submitted
+    "composer_has_other_text",
+    # Agent Relay V2: an internal error before anything was submitted
+    "relay_internal_error_before_submit",
+    "unsupported_chat_page",
     "send_button_disabled_streaming",
     "composer_input_not_accepted",
     # HOTFIX 4 (P2-A): no send button ever appeared after the input,
@@ -102,9 +107,35 @@ DEFINITELY_NOT_SENT = {
     "no_tab_for_site:chatgpt.com",
     "no_tab_for_site:muse.ai",
     "content_script_unreachable",
+    # RC15 candidate 4: refused by the extension BEFORE any page was
+    # touched (no user authorization for this chat, paused by the user,
+    # wrong session, revoked before the click). Never clicked.
+    "not_authorized",
+    "paused_by_user",
+    "unknown_site",
+    "unknown_command",
+    "session_mismatch",
+    "authorized_tab_missing",
+    "authorization_revoked",
+    # RC15 candidate 5: refused by the native host BEFORE dispatch (the
+    # offset is written before any command leaves the host, so a command
+    # past the durable offset was never forwarded). "dispatch_state_unknown"
+    # is deliberately NOT here: it means the host cannot prove the send was
+    # not dispatched by an earlier process, so the send stays UNCERTAIN.
+    "command_expired",
+    "missing_issued_at",
+    # Candidate 5 (P0-A): the grant was cancelled/stopped/revoked or the chat
+    # changed before the page was given the command.
+    "authorization_cancelled",
+    "chat_identity_changed",
 }
+# Same, as prefixes (the reason follows the colon).
+NOT_SENT_PREFIXES = ("no_tab_for_site", "authorization_invalid:",
+                     # Agent Relay console: the chat shows a quota/error banner, nothing was typed
+                     "agent_unavailable:")
 
 DEFAULT_SEND_TIMEOUT = 60
+TX_LOCK_TIMEOUT = 10
 DEFAULT_READ_TIMEOUT = 15
 
 
@@ -151,10 +182,22 @@ class Adapter:
         except OSError:
             return None
 
+    @staticmethod
+    def _session(cmd, project_id):
+        """Attach the collaboration session. The extension binds an already
+        USER-authorized chat to it on first use and refuses any other session
+        afterwards; it never creates or moves an authorization."""
+        if project_id:
+            cmd = dict(cmd, session_id=project_id)
+        return cmd
+
     def _write_command(self, cmd):
         os.makedirs(self.nh_dir, exist_ok=True)
         secret = self._read_secret()
         cmd = dict(cmd)
+        # RC15 candidate 5: the host refuses a command older than its TTL, so
+        # a backlog (crashed or stopped host) is never replayed later.
+        cmd.setdefault("issued_at", time.time())
         if secret:
             cmd["auth"] = secret
         with FileLock(self.inbox + ".lock", timeout=10):
@@ -274,8 +317,8 @@ class Adapter:
                     "handoff": {"action": "health_check",
                                 "site": site,
                                 "check": "composer_and_send_button_present"}}
-        self._write_command({"id": "cmd-" + nonce, "type": "health",
-                             "site": site, "nonce": nonce})
+        self._write_command(self._session({"id": "cmd-" + nonce, "type": "health",
+                                           "site": site, "nonce": nonce}, project_id))
         rec = self._wait_outbox(nonce, DEFAULT_READ_TIMEOUT)
         if rec is None:
             self._record_op(project_id, "health", nonce, "timeout")
@@ -297,6 +340,12 @@ class Adapter:
         returned as usable.
         """
         nonce = secrets.token_hex(8)
+        # RC15 candidate 8: a collaboration project with an unresolved consumption or
+        # an unrecorded confirmed send reads nothing (no command is dispatched).
+        if project_id:
+            blockers = self._recovery_blockers(project_id)  # gate: read (early)
+            if blockers:
+                return {"ok": False, "error": "manual_recovery_required", "recovery": blockers, "nonce": nonce}
         if self.mode == "browser_task" or not self.native_host_connected():
             return {"ok": False, "mode": self.mode,
                     "error": "native_host_not_connected",
@@ -305,32 +354,85 @@ class Adapter:
                                 "instruction": "read the latest assistant "
                                 "reply in full from the tab; do not scroll "
                                 "or activate it"}}
-        self._write_command({"id": "cmd-" + nonce, "type": "read_latest",
-                             "site": site, "nonce": nonce})
+        self._write_command(self._session({"id": "cmd-" + nonce, "type": "read_latest",
+                                           "site": site, "nonce": nonce}, project_id))
         rec = self._wait_outbox(nonce, DEFAULT_READ_TIMEOUT)
         if rec is None:
             self._record_op(project_id, "read_latest", nonce, "timeout")
             return {"ok": False, "error": "timeout", "nonce": nonce}
         env = rec.get("envelope") or {}
+        if rec.get("direction") == "host_error" or (env.get("error") and not env.get("found")):
+            # Refused (e.g. not_authorized, paused_by_user, authorization_revoked):
+            # an error, not "no reply yet".
+            err = env.get("error") or rec.get("error") or "read_failed"
+            self._record_op(project_id, "read_latest", nonce, "failed", detail=err)
+            return {"ok": False, "error": err, "nonce": nonce}
         if not env.get("found"):
             self._record_op(project_id, "read_latest", nonce, "not_found")
             # HOTFIX 6: attach the de-sensitized diagnostic
             # inventory so ATTEMPT-10 can capture the real structure.
             return {"ok": True, "found": False, "nonce": nonce,
                     "diagnostics": env.get("diagnostics")}
-        content = env.get("content") or ""
-        claimed = env.get("content_sha256")
-        actual = _sha256(content)
-        if claimed and claimed != actual:
-            self._record_op(project_id, "read_latest", nonce, "corrupt",
-                            origin=env.get("origin"))
-            return {"ok": False, "error": "hash_mismatch", "nonce": nonce}
-        # Provenance is bound to the page origin, not just the sender field.
-        origin = env.get("origin") or SITE_ORIGINS.get(site, "")
-        sender = "chatgpt" if "chatgpt.com" in origin else \
-            "muse" if "muse.ai" in origin else env.get("sender", "unknown")
-        self._record_op(project_id, "read_latest", nonce, "ok",
-                        content=content, origin=origin)
+        # RC15 candidate 4: only the reply to a send Agent Relay itself made
+        # (and confirmed) in this project may advance the discussion. The
+        # extension names the send it answers; anything else is refused here
+        # and its content is not recorded.
+        reply_to = env.get("reply_to_nonce")
+        # RC15 candidate 6 (D): the reply must belong to the CURRENT send
+        # transaction of this project on THIS site (its latest send there), that
+        # send must be confirmed, the page origin must be this site, and the
+        # final reply of a transaction is consumed only once. A reply to an
+        # earlier transaction never becomes a new round.
+        # RC15 candidate 7: the consumption check and the consumption record are
+        # ONE step under the transaction lock (cross-process, separate from the
+        # ledger's own write lock). The same lock is held while a new send_intent
+        # is written (send()), so a reply can never be consumed for a transaction
+        # that stopped being the latest between the check and the record, and two
+        # readers can never both take the same final reply. The record is written
+        # durably BEFORE the content is returned; a lock timeout or a failed write
+        # returns no content.
+        try:
+            lock = self._tx_lock()
+            lock.__enter__()
+        except TimeoutError:
+            return {"ok": False, "error": "transaction_lock_timeout", "nonce": nonce}
+        try:
+            # RC15 candidate 8: the gate again, inside the transaction lock (atomic with
+            # the consumption record): nothing is consumed while the project is blocked.
+            blockers = self._recovery_blockers(project_id)  # gate: read (atomic)
+            if blockers:
+                return {"ok": False, "error": "manual_recovery_required", "recovery": blockers, "nonce": nonce}
+            refusal = self._reply_refusal(project_id, site, reply_to, env)
+            if refusal == "reply_already_consumed":
+                self._record_op(project_id, "read_latest", nonce, "not_found", detail=refusal)
+                return {"ok": True, "found": False, "reason": refusal, "nonce": nonce}
+            if refusal:
+                self._record_op(project_id, "read_latest", nonce,
+                                "refused_unlinked_reply", detail=refusal)
+                return {"ok": False, "error": refusal, "nonce": nonce}
+            content = env.get("content") or ""
+            claimed = env.get("content_sha256")
+            actual = _sha256(content)
+            if claimed and claimed != actual:
+                self._record_op(project_id, "read_latest", nonce, "corrupt",
+                                origin=env.get("origin"))
+                return {"ok": False, "error": "hash_mismatch", "nonce": nonce}
+            # Provenance is bound to the page origin, not just the sender field.
+            origin = env.get("origin") or SITE_ORIGINS.get(site, "")
+            sender = "chatgpt" if "chatgpt.com" in origin else \
+                "muse" if "muse.ai" in origin else env.get("sender", "unknown")
+            # A final (not streaming) reply consumes its transaction.
+            record = {"kind": "adapter_op", "project_id": project_id or "", "op": "read_latest",
+                      "nonce": nonce, "status": "ok", "mode": self.mode, "origin": origin,
+                      "content": content}
+            if not env.get("streaming"):
+                record["detail"] = "final:" + reply_to
+            try:
+                file_log.append_record(self.log_path, record)
+            except Exception:
+                return {"ok": False, "error": "consumption_record_failed", "nonce": nonce}
+        finally:
+            lock.__exit__(None, None, None)
         return {"ok": True, "found": True, "sender": sender,
                 "origin": origin, "content": content,
                 "content_sha256": actual,
@@ -338,6 +440,69 @@ class Adapter:
                 "streaming": bool(env.get("streaming")),
                 "strategy": env.get("strategy"),
                 "nonce": nonce}
+
+    def _recovery_blockers(self, project_id):
+        """RC15 candidate 8: the project-wide recovery gate (file_log.recovery_blockers)
+        for a collaboration project; standalone use (no project id, or no project
+        record) is never blocked. An unreadable ledger is left to the existing
+        integrity handling (read: ledger_integrity_unknown, no content; send: the
+        send_intent cannot be written, nothing is dispatched)."""
+        blockers = file_log.project_recovery_blockers(self.log_path, project_id) if project_id else []
+        return [b for b in blockers if b.get("kind") != "ledger_integrity_unknown"]
+
+    def _tx_lock(self):
+        """The ledger's transaction lock: held while a final reply is consumed and
+        while a new send_intent is written. Test hook: TX_LOCK_TIMEOUT."""
+        return FileLock(self.log_path + ".tx.lock", timeout=TX_LOCK_TIMEOUT)
+
+    def _reply_refusal(self, project_id, site, reply_to, env):
+        """None if this reply answers the current, confirmed transaction of the
+        project on this site and was not consumed yet; else the reason."""
+        if not reply_to:
+            return "reply_not_linked_to_transaction"
+        origin = env.get("origin")
+        if origin and SITE_ORIGINS.get(site) and origin != SITE_ORIGINS[site]:
+            return "reply_site_mismatch"
+        try:
+            records = file_log.read_records(self.log_path)
+        except Exception:
+            # RC15 candidate 7: an unreadable ledger (e.g. a torn record left by a
+            # crash during a write) cannot prove the reply was not consumed: no content.
+            return "ledger_integrity_unknown"
+        latest, consumed = None, False
+        for rec in records:
+            if (rec.get("project_id") or "") != (project_id or "") and project_id:
+                continue
+            if rec.get("kind") == "send_intent" and rec.get("site") == site:
+                latest = rec.get("nonce")
+            elif rec.get("kind") == "adapter_op" and rec.get("op") == "read_latest" and \
+                    rec.get("status") == "ok" and rec.get("detail") == "final:" + reply_to:
+                consumed = True
+        if latest is None or reply_to != latest:
+            return "reply_not_current_transaction" if reply_to in self._confirmed_send_nonces(project_id) \
+                else "reply_not_linked_to_transaction"
+        if reply_to not in self._confirmed_send_nonces(project_id):
+            return "reply_not_linked_to_transaction"
+        if consumed:
+            return "reply_already_consumed"
+        return None
+
+    def _confirmed_send_nonces(self, project_id=""):
+        """Nonces of sends recorded as delivered (send_success or a reconciled
+        'sent') in the ledger, for this project when one is given."""
+        intents, sent = {}, set()
+        try:
+            records = file_log.read_records(self.log_path)
+        except Exception:
+            return set()
+        for rec in records:
+            kind = rec.get("kind")
+            if kind == "send_intent":
+                intents[rec.get("message_id")] = (rec.get("nonce"), rec.get("project_id") or "")
+            elif kind == "send_success" or (kind == "send_reconciled" and rec.get("status") == "sent"):
+                sent.add(rec.get("message_id"))
+        return {nonce for mid, (nonce, pid) in intents.items()
+                if mid in sent and nonce and (not project_id or pid == project_id)}
 
     def collect_dom(self, site, user_marker, assistant_marker,
                     project_id=""):
@@ -368,10 +533,10 @@ class Adapter:
                                 "de-sensitized DOM collector in the tab "
                                 "for the two test markers; return the "
                                 "JSON, do not scroll or activate it"}}
-        self._write_command({"id": "cmd-" + nonce, "type": "collect_dom",
+        self._write_command(self._session({"id": "cmd-" + nonce, "type": "collect_dom",
                              "site": site, "nonce": nonce,
                              "user_marker": user_marker,
-                             "assistant_marker": assistant_marker})
+                             "assistant_marker": assistant_marker}, project_id))
         rec = self._wait_outbox(nonce, DEFAULT_READ_TIMEOUT)
         if rec is None:
             self._record_op(project_id, "collect_dom", nonce, "timeout")
@@ -408,6 +573,13 @@ class Adapter:
         """
         if not text or not text.strip():
             return {"ok": False, "error": "empty_text"}
+        # RC15 candidate 8: a blocked collaboration project sends nothing: no preflight,
+        # no send_intent, no command. Checked again under the transaction lock below.
+        if project_id:
+            blockers = self._recovery_blockers(project_id)  # gate: send (early)
+            if blockers:
+                return {"ok": False, "error": "manual_recovery_required", "delivery": "not_sent",
+                        "recovery": blockers}
         # Fail closed before creating a send intent if Muse's content script
         # cannot answer a read-only probe (e.g., after extension reload).
         # This is only a pre-dispatch gate; post-dispatch uncertainty remains
@@ -427,8 +599,22 @@ class Adapter:
         nonce = nonce or secrets.token_hex(8)
         message_id = "m-" + nonce
         content_hash = _sha256(text)
-        file_log.send_intent(self.log_path, project_id, message_id, nonce,
-                             content_hash, len(text))
+        # RC15 candidate 7: a new transaction begins under the transaction lock
+        # (see read_latest). Timeout -> nothing recorded, nothing dispatched.
+        # RC15 candidate 8: the recovery gate is checked inside the same lock, so a reply
+        # consumed concurrently (before this send_intent) always blocks this send.
+        try:
+            with self._tx_lock():
+                blockers = self._recovery_blockers(project_id)  # gate: send (atomic)
+                if not blockers:
+                    file_log.send_intent(self.log_path, project_id, message_id, nonce,
+                                         content_hash, len(text), extra={"site": site})
+        except TimeoutError:
+            return {"ok": False, "error": "transaction_lock_timeout", "delivery": "not_sent",
+                    "message_id": message_id, "nonce": nonce}
+        if blockers:
+            return {"ok": False, "error": "manual_recovery_required", "delivery": "not_sent",
+                    "recovery": blockers}
         if self.mode == "browser_task" or not self.native_host_connected():
             self._record_op(project_id, "send", nonce, "handoff",
                             detail="native_host_not_connected")
@@ -440,8 +626,9 @@ class Adapter:
                                 "text via DOM and click send; do not "
                                 "activate the tab"},
                     "message_id": message_id, "nonce": nonce}
-        self._write_command({"id": "cmd-" + nonce, "type": "send",
-                             "site": site, "text": text, "nonce": nonce})
+        self._write_command(self._session({"id": "cmd-" + nonce, "type": "send",
+                                           "site": site, "text": text, "nonce": nonce},
+                                          project_id))
         rec = self._wait_outbox(nonce, timeout)
         if rec is None:
             # HOTFIX 5 (P2, ATTEMPT-08): before declaring a timeout,
@@ -488,7 +675,7 @@ class Adapter:
         env = rec.get("envelope") or {}
         if rec.get("direction") == "host_error" or not env.get("ok", True):
             err = env.get("error") or rec.get("error") or "send_failed"
-            if err in DEFINITELY_NOT_SENT or err.startswith("no_tab_for_site"):
+            if err in DEFINITELY_NOT_SENT or err.startswith(NOT_SENT_PREFIXES):
                 file_log.send_confirm(self.log_path, message_id, "failed")
                 self._record_op(project_id, "send", nonce,
                                 "failed_late" if late else "failed",

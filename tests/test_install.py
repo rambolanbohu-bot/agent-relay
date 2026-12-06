@@ -30,6 +30,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PKG = os.path.dirname(HERE)
 
 sys.path.insert(0, PKG)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pkgcopy  # noqa: E402
 sys.path.insert(0, os.path.join(PKG, "approvals"))
 from install import (FakeRegistry, InstallError, Installer,  # noqa: E402
                      REG_KEY)
@@ -40,7 +42,7 @@ class TestInstall(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.source = os.path.join(self.tmp.name, "agent-relay-skill")
-        shutil.copytree(PKG, self.source)
+        pkgcopy.copy_package(PKG, self.source)
         self.dest = os.path.join(self.tmp.name, "installed",
                                  "agent-relay-skill")
         self.registry = FakeRegistry()
@@ -152,7 +154,7 @@ class TestInstallTestHostName(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.source = os.path.join(self.tmp.name, "agent-relay-skill")
-        shutil.copytree(PKG, self.source)
+        pkgcopy.copy_package(PKG, self.source)
         self.dest = os.path.join(self.tmp.name, "installed",
                                  "agent-relay-skill")
         self.registry = FakeRegistry()
@@ -216,7 +218,7 @@ class TestUninstall(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.source = os.path.join(self.tmp.name, "agent-relay-skill")
-        shutil.copytree(PKG, self.source)
+        pkgcopy.copy_package(PKG, self.source)
         self.dest = os.path.join(self.tmp.name, "installed",
                                  "agent-relay-skill")
         self.registry = FakeRegistry()

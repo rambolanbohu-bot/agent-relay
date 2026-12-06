@@ -1,4 +1,10 @@
-# Agent Relay Browser Adapter — Chrome 扩展（v1.0.0-rc4）
+# Agent Relay Browser Adapter — Chrome 扩展（RC15 Candidate 8，扩展版本 1.0.8）
+
+> **用户授权(Candidate 4)**:只有用户在扩展弹窗(`popup.html`)里点"授权当前聊天"的那个聊天才会被读取或发送;唯一标签页、Host 给的 `tab_id`、内容脚本主动发来的消息都不再是授权。内容脚本在未授权页面完全休眠。设计见 `docs/AUTHORIZATION-MODEL.md`,用户步骤见 `docs/USER-GUIDE-zh.md` / `USER-GUIDE-en.md`。
+>
+> **Candidate 5**:授权是一个带期限的请求,停止/撤销/切换聊天会取消它,迟到的页面回执不能再变成授权(`activate` 只让页面待命,后台核对后再 `commit`);内容脚本在每一步核对页面当前地址仍是授权的聊天;ChatGPT 新聊天页 `/` 不能授权;Muse 需要 ID 样的路径段。权限不变。
+>
+> **Candidate 6**:授权请求在第一次异步调用之前就登记,必须带弹窗显示的目标聊天(`expected_url`),所有阶段共用一个期限;暂停/继续以"暂停纪元"区分,暂停前开始的读取、发送在继续后也不会复活;一个 Agent Relay 安装同一时间只接受一个 Chrome 配置的连接。权限不变。
 
 这是 skill 里的**一个通信环节**，不是 skill 本身。它让 Muse 通过用户自己
 Chrome 里已登录的 ChatGPT / Muse 标签页收发消息：读用页面读取，写用
@@ -6,8 +12,9 @@ DOM 级填写输入框 + 点击发送。
 
 ## 最小权限（条件 1：least privilege）
 
-- 权限只有 `nativeMessaging` 和 `tabs` 两个（`tabs` 是因为
-  background.js 要调 `chrome.tabs.query()`；见 `manifest.json`）。
+- 权限只有 `nativeMessaging`、`tabs`、`storage` 三个（`tabs` 让后台读到标签页 URL，用于聊天身份与导航失效；Candidate 4 没有新增权限；`storage` 是 RC15 候选 2 加的，只用
+  `chrome.storage.session` 保存 native host 重连次数和熔断状态，浏览器重启即清空，
+  安装时没有权限提示；见 `manifest.json`）。
 - 站点范围只有 `https://chatgpt.com/*` 和 `https://muse.ai/*`，
   **绝不是 `<all_urls>`**。
 - **没有**文件访问、**没有**系统命令执行、**没有**释放审批的权限。
@@ -32,7 +39,7 @@ ID；如果将来要打包成 .crx，需要重新生成一对 key，ID 也会变
 | `manifest.json` | Manifest V3：最小权限、两个站点、固定 key、service worker + content script |
 | `EXTENSION_ID.txt` | 固定扩展 ID（从 key 推导，安装器用它生成 host 清单） |
 | `content.js` | 在 chatgpt.com / muse.ai 标签页里运行：读最新回复、DOM 级发送、MutationObserver 检测回复写完（3 秒无变化 + 停止按钮消失） |
-| `background.js` | Service worker：在 content script 和 native host 之间转发消息；断线后有限重连（最多 5 次，退避 1/2/4/8/16 秒），不无限重启 |
+| `background.js` | Service worker：在 content script 和 native host 之间转发消息；断线后有限重连（最多 5 次，退避 1/2/4/8/16 秒）后熔断。只有收到 host 发来的合法消息才算真正连上并恢复重连次数；次数和熔断状态存在 `chrome.storage.session`，Service Worker 重启不会清零；只有重新加载扩展或重启浏览器才解除熔断。重连从不重发任何消息 |
 | `com.agentrelay.host.json` | Native Messaging host 清单模板（见下；安装器会生成真实文件） |
 
 ## 安装（Windows，Chrome）

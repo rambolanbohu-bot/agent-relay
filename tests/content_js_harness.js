@@ -387,6 +387,8 @@ const documentStub = {
     if (sel === "button[aria-label='Send prompt']") return sendButtonPresent ? sendButton : null;
     if (sel === "form button[type='submit']") return sendButtonPresent ? sendButton : null;
     if (sel === "button[data-testid='stop-button']") return stopButtonPresent ? stopButton : null;
+    // muse.ai (identity mode, HARNESS_SITE=muse): Muse's send button selector.
+    if (SITE_KEY === "muse" && sel === "button[aria-label='Send']") return sendButtonPresent ? sendButton : null;
     if (sel === "main") return container;
     if (sel === "[contenteditable='true']") return null;
     return null;
@@ -468,14 +470,31 @@ MutationObserverStub.fireAll = function () {
 
 const sentMessages = []; // chrome.runtime.sendMessage records
 
+// RC15 candidate 5: HARNESS_SITE=muse runs the page as muse.ai; the live
+// location (pathname) is what content.js checks the chat identity against.
+const SITE_KEY = process.env.HARNESS_SITE === "muse" ? "muse" : "chatgpt";
+const PATHS = SITE_KEY === "muse" ? { a: "/chat/m-harness01", b: "/chat/m-harness02" }
+                                  : { a: "/c/harness-0001", b: "/c/harness-0002" };
+const CHAT_KEY = SITE_KEY === "muse" ? "muse:" + PATHS.a : "chatgpt:harness-0001";
 const windowStub = {
-  location: { hostname: "chatgpt.com", origin: "https://chatgpt.com" },
+  location: SITE_KEY === "muse" ? { hostname: "muse.ai", origin: "https://muse.ai", pathname: PATHS.a }
+                                : { hostname: "chatgpt.com", origin: "https://chatgpt.com", pathname: PATHS.a },
   HTMLTextAreaElement: { prototype: textareaProto },
   HTMLInputElement: { prototype: {} },
   MutationObserver: MutationObserverStub,
   // crypto intentionally undefined: sha256Hex resolves null (hash
   // unavailable) — the coordinator re-hashes on receipt.
 };
+// Identity mode (candidate 5): a controllable digest, so a chat switch can
+// happen WHILE a hash is pending (globalThis.__digestGate = [] holds it).
+if (process.env.HARNESS_ONLY === "identity") {
+  windowStub.crypto = { subtle: { digest(alg, data) {
+    return new Promise((resolve) => {
+      const done = () => resolve(new Uint8Array(32).buffer);
+      if (Array.isArray(globalThis.__digestGate)) globalThis.__digestGate.push(done); else done();
+    });
+  } } };
+}
 
 let onMessageListener = null;
 const chromeStub = {
@@ -484,6 +503,8 @@ const chromeStub = {
       addListener(fn) { onMessageListener = fn; },
     },
     sendMessage(msg) { sentMessages.push(msg); },
+    // candidate 4: the content script only obeys its own extension's background
+    id: "harness-ext",
   },
 };
 
@@ -501,11 +522,12 @@ globalThis.Event = EventStub;
 // so it must exist as a global, not only on window.
 globalThis.MutationObserver = MutationObserverStub;
 
-const contentPath = path.join(__dirname, "..", "transport", "extension",
+// CONTENT_SOURCE: test another content.js (positive control / mutation tests).
+const contentPath = process.env.CONTENT_SOURCE || path.join(__dirname, "..", "transport", "extension",
                               "content.js");
 const src = fs.readFileSync(contentPath, "utf-8");
 vm.runInThisContext(src.replace(/\}\)\(\);\s*$/,
-  "globalThis.confirmObservedBubble = confirmObservedBubble; globalThis.confirmMarkerCorroboratedBubble = confirmMarkerCorroboratedBubble; globalThis.resetRC14Anchor = function () { lastConfirmedUserTurn = null; }; })();"),
+  "globalThis.__harnessTx = function () { tx = { a: activation, nonce: \"harness-tx\", preEls: [], clicked: true }; }; globalThis.__harnessStartWatch = function (n) { tx = { a: activation, nonce: n, preEls: [], clicked: true }; startCompletionWatch(activation, n); }; globalThis.confirmObservedBubble = confirmObservedBubble; globalThis.confirmMarkerCorroboratedBubble = confirmMarkerCorroboratedBubble; globalThis.resetRC14Anchor = function () { lastConfirmedUserTurn = null; }; globalThis.__harnessAnchor = function (el) { lastConfirmedUserTurn = el; }; })();"),
   { filename: "content.js" });
 
 if (typeof onMessageListener !== "function") {
@@ -522,7 +544,22 @@ function dispatch(msg) {
   let response;
   let responded = false;
   const sendResponse = (resp) => { response = resp; responded = true; };
-  const ret = onMessageListener(msg, {}, sendResponse);
+  // candidate 4: every page command carries the grant the background added.
+  // candidate 5: "activate" carries the chat identity and expiry and only
+  // arms the page; the harness commits right after it (as the background
+  // does after re-verifying the tab) unless no_commit is set.
+  // A bare {type:"deactivate"} stays bare (ends whatever is active) so the
+  // harness can re-activate "g-harness" afterwards; content.js remembers a
+  // NAMED deactivated grant id as dead (candidate 5), exactly as it should.
+  if (msg.type !== "deactivate") msg = Object.assign({ grant_id: "g-harness", generation: 1 }, msg);
+  if (msg.type === "activate") {
+    msg = Object.assign({ chat_key: CHAT_KEY, expires_at: Date.now() + 3600 * 1000 }, msg);
+  }
+  const ret = onMessageListener(msg, { id: "harness-ext" }, sendResponse);
+  if (msg.type === "activate" && !msg.no_commit && response && response.ok) {
+    onMessageListener({ type: "commit", grant_id: msg.grant_id, generation: msg.generation },
+                      { id: "harness-ext" }, () => {});
+  }
   return {
     ret,
     respondedNow: () => responded,
@@ -545,7 +582,296 @@ function check(name, cond, detail) {
   checks.push({ name, pass: !!cond, detail: detail || "" });
 }
 
+// --- candidate 4 (P0-B): revocation stops observing, reading and reporting -----------
+async function authChecks() {
+    replyBlocks.length = 0;
+    userArticles.length = 0;
+    sentMessages.length = 0;
+    const diag0 = globalThis.__agentRelayDiag();
+    // T18: the user revokes while the reply watch runs: nothing is reported, the watch is gone
+    __harnessStartWatch("w-rev");
+    replyBlocks.push(makeNode("SYNTH-REPLY-AFTER-REVOKE", "msg-rev"));
+    await dispatch({ type: "deactivate" }).wait();
+    MutationObserverStub.fireAll();
+    await sleep(3600);
+    const diag1 = globalThis.__agentRelayDiag();
+    check("T18_revoke_stops_the_watch_and_reports_nothing",
+          sentMessages.length === 0 && diag1.watching === false && diag1.active === false &&
+          diag1.counts.reply_reads === diag0.counts.reply_reads, JSON.stringify({ diag0, diag1, sentMessages }));
+    const r = await dispatch({ type: "read_latest", nonce: "n-after-revoke" }).wait();
+    const s = await dispatch({ type: "send", text: "after revoke", nonce: "n-send-after-revoke" }).wait();
+    check("T18b_commands_after_revoke_refused_without_reading",
+          r.error === "not_authorized" && s.error === "not_authorized" && s.delivery === "not_sent" &&
+          globalThis.__agentRelayDiag().counts.reply_reads === diag0.counts.reply_reads, JSON.stringify([r, s]));
+    // T19: revoke while the settle timer is pending (async callback after revoke)
+    await dispatch({ type: "activate", grant_id: "g-harness", generation: 2 }).wait();
+    __harnessStartWatch("w-race");
+    replyBlocks.push(makeNode("SYNTH-REPLY-RACE", "msg-race"));
+    MutationObserverStub.fireAll();          // settle timer armed (3 s)
+    await sleep(500);
+    await dispatch({ type: "deactivate" }).wait();
+    await sleep(3400);
+    check("T19_pending_timer_after_revoke_transmits_nothing", sentMessages.length === 0, JSON.stringify(sentMessages));
+    // T24: a command with the previous generation is refused after re-activation
+    await dispatch({ type: "activate", grant_id: "g-harness", generation: 3 }).wait();
+    const old = await dispatch({ type: "health", nonce: "n-old-gen", generation: 2 }).wait();
+    check("T24_old_generation_refused", old.error === "not_authorized", JSON.stringify(old));
+    // only the extension's own background is obeyed (not a page / other tab)
+    let answered = false;
+    const keep = onMessageListener({ type: "read_latest", grant_id: "g-harness", generation: 3, nonce: "n-tab" },
+                                   { id: "harness-ext", tab: { id: 9 } }, () => { answered = true; });
+    const keep2 = onMessageListener({ type: "read_latest", grant_id: "g-harness", generation: 3, nonce: "n-other" },
+                                    { id: "other-extension" }, () => { answered = true; });
+    check("only_own_background_is_obeyed", keep === false && keep2 === false && !answered);
+    await dispatch({ type: "deactivate" }).wait();
+    replyBlocks.length = 0;
+    userArticles.length = 0;
+  }
+
+// --- candidate 5 (P0-B layer 1 + P0-A page side): live chat identity ----------------------
+// Every B check switches the page's chat (SPA: same document, new location)
+// at a different step and requires that NOTHING of the new chat is read,
+// hashed or forwarded: the counters below must not move after the switch.
+function snap() {
+  const c = globalThis.__agentRelayDiag().counts;
+  return { reads: c.reply_reads, hashes: c.hashes, sent: sentMessages.length, clicks: sendButtonClicks };
+}
+function delta(a, b) { return { reads: b.reads - a.reads, hashes: b.hashes - a.hashes, sent: b.sent - a.sent, clicks: b.clicks - a.clicks }; }
+const zero = (d) => d.reads === 0 && d.hashes === 0 && d.sent === 0;
+let identGen = 100;
+async function fresh(opts) {
+  opts = opts || {};
+  replyBlocks.length = 0; userMessages.length = 0; userArticles.length = 0; sentMessages.length = 0;
+  globalThis.__digestGate = null;
+  simulateApp = true; sendButtonPresent = true; sendButtonAppearsAfterInput = false; sendButtonAppearDelayMs = 200;
+  composer.value = ""; stopButtonPresent = false;
+  windowStub.location.pathname = PATHS.a;
+  await dispatch({ type: "deactivate" }).wait();
+  identGen += 1;
+  await dispatch(Object.assign({ type: "activate", grant_id: "g-ident", generation: identGen }, opts)).wait();
+  if (!opts.no_tx) {
+    __harnessTx();
+    // Muse relays a reply only after a confirmed relay send (its anchor).
+    if (SITE_KEY === "muse") {
+      const u = makeNode("SYNTH-RELAY-SENT", "msg-u" + identGen, { roleAttr: "data-message-author-role", roleValue: "user" });
+      userMessages.push(u);
+      __harnessAnchor(u);
+    }
+  }
+  return identGen;
+}
+const go = (which) => { windowStub.location.pathname = PATHS[which]; };
+// On Muse the page's verified reply node is a message item with role
+// "assistant" on the agent side (content.js museExact).
+const assistant = (text, id) => {
+  const n = makeNode(text, id, { roleAttr: "data-message-author-role", roleValue: "assistant" });
+  if (SITE_KEY === "muse") {
+    const base = n.getAttribute.bind(n);
+    const extra = { "data-message-item": "true", "data-message-role": "assistant", "data-message-side": "agent" };
+    n.getAttribute = (name) => (name in extra ? extra[name] : base(name));
+  }
+  return n;
+};
+const cmdOf = (gen, m) => Object.assign({ grant_id: "g-ident", generation: gen }, m);
+
+async function identityChecks() {
+  const S = SITE_KEY;
+  let gen = await fresh();
+  replyBlocks.push(assistant("SYNTH-SAME-CHAT-REPLY", "msg-b00"));
+  let r = await dispatch(cmdOf(gen, { type: "read_latest", nonce: "b00" })).wait();
+  check("B00_" + S + "_control_same_chat_read_works", r && r.found === true && r.content === "SYNTH-SAME-CHAT-REPLY",
+        JSON.stringify(r));
+
+  // B01 the chat switched before the read arrived
+  gen = await fresh();
+  replyBlocks.push(assistant("SYNTH-OTHER-CHAT-B01", "msg-b01"));
+  go("b");
+  let s0 = snap();
+  r = await dispatch(cmdOf(gen, { type: "read_latest", nonce: "b01" })).wait();
+  check("B01_" + S + "_switch_before_read_nothing_read", r && r.found === false && !("content" in r) && zero(delta(s0, snap())),
+        JSON.stringify([r, delta(s0, snap())]));
+
+  // B02 the chat switches during the read retry loop; the new chat's reply appears
+  gen = await fresh();
+  s0 = snap();
+  let pending = dispatch(cmdOf(gen, { type: "read_latest", nonce: "b02" }));
+  await sleep(300);
+  go("b");
+  replyBlocks.push(assistant("SYNTH-OTHER-CHAT-B02", "msg-b02"));
+  r = await pending.wait();
+  check("B02_" + S + "_switch_during_read_retry_nothing_read", r && r.found === false && !("content" in r) &&
+        zero(delta(s0, snap())), JSON.stringify([r, delta(s0, snap())]));
+
+  // B03 the chat switches while the reply hash is pending
+  gen = await fresh();
+  replyBlocks.push(assistant("SYNTH-SAME-CHAT-B03", "msg-b03"));
+  globalThis.__digestGate = [];
+  pending = dispatch(cmdOf(gen, { type: "read_latest", nonce: "b03" }));
+  await sleep(50);
+  go("b");
+  s0 = snap();
+  globalThis.__digestGate.forEach((f) => f()); globalThis.__digestGate = null;
+  r = await pending.wait();
+  check("B03_" + S + "_switch_during_hash_result_dropped", r && r.found === false && !("content" in r) &&
+        zero(delta(s0, snap())), JSON.stringify([r, delta(s0, snap())]));
+
+  // B04 the chat switches before the completion observer fires
+  gen = await fresh();
+  __harnessStartWatch("w-b04");
+  go("b");
+  s0 = snap();
+  replyBlocks.push(assistant("SYNTH-OTHER-CHAT-B04", "msg-b04"));
+  MutationObserverStub.fireAll();
+  await sleep(3400);
+  check("B04_" + S + "_switch_before_observer_callback_nothing_reported", zero(delta(s0, snap())) &&
+        globalThis.__agentRelayDiag().watching === false, JSON.stringify([delta(s0, snap()), sentMessages]));
+
+  // B05 the chat switches while the settle timer is pending
+  gen = await fresh();
+  __harnessStartWatch("w-b05");
+  replyBlocks.push(assistant("SYNTH-B05", "msg-b05"));
+  MutationObserverStub.fireAll();
+  await sleep(500);
+  go("b");
+  s0 = snap();
+  await sleep(3200);
+  check("B05_" + S + "_switch_during_settle_timer_nothing_reported", zero(delta(s0, snap())), JSON.stringify(delta(s0, snap())));
+
+  // B06 the chat switches while the reply_complete hash is pending
+  gen = await fresh();
+  __harnessStartWatch("w-b06");
+  replyBlocks.push(assistant("SYNTH-B06", "msg-b06"));
+  globalThis.__digestGate = [];
+  MutationObserverStub.fireAll();
+  await sleep(3300);
+  go("b");
+  s0 = snap();
+  (globalThis.__digestGate || []).forEach((f) => f()); globalThis.__digestGate = null;
+  await sleep(100);
+  check("B06_" + S + "_switch_during_completion_hash_nothing_sent", zero(delta(s0, snap())) && sentMessages.length === 0,
+        JSON.stringify([delta(s0, snap()), sentMessages]));
+
+  // B07 the chat switches while the send waits for its button: never clicked
+  gen = await fresh({ no_tx: true });
+  sendButtonPresent = false; sendButtonAppearsAfterInput = true; sendButtonAppearDelayMs = 800;
+  s0 = snap();
+  pending = dispatch(cmdOf(gen, { type: "send", text: "SYNTH-RELAY-B07", nonce: "b07" }));
+  await sleep(300);
+  go("b");
+  r = await pending.wait();
+  let d = delta(s0, snap());
+  check("B07_" + S + "_switch_before_click_never_clicked", r && r.ok === false && r.delivery === "not_sent" &&
+        r.error === "authorization_revoked" && d.clicks === 0 && d.sent === 0, JSON.stringify([r, d]));
+
+  // B08 the chat switched before the send arrived: nothing typed, nothing clicked
+  gen = await fresh({ no_tx: true });
+  go("b");
+  s0 = snap();
+  r = await dispatch(cmdOf(gen, { type: "send", text: "SYNTH-RELAY-B08", nonce: "b08" })).wait();
+  d = delta(s0, snap());
+  check("B08_" + S + "_switch_before_send_nothing_typed", r && r.delivery === "not_sent" && composer.value === "" &&
+        d.clicks === 0 && zero(d), JSON.stringify([r, d, composer.value]));
+
+  // B09 the chat switches while the send confirmation runs: stops at once, UNCERTAIN, no reply report
+  gen = await fresh({ no_tx: true });
+  simulateApp = false;
+  const t0 = Date.now();
+  pending = dispatch(cmdOf(gen, { type: "send", text: "SYNTH-RELAY-B09", nonce: "b09" }));
+  await sleep(500);
+  go("b");
+  s0 = snap();
+  r = await pending.wait(12000);
+  d = delta(s0, snap());
+  check("B09_" + S + "_switch_during_confirmation_stops_uncertain", r && r.ok === false && r.delivery === "uncertain" &&
+        /authorization_revoked/.test(r.error || "") && Date.now() - t0 < 9000 && d.reads === 0 && d.sent === 0,
+        JSON.stringify([r && r.error, r && r.delivery, Date.now() - t0, d]));
+
+  // B10 switching away ends the activation for good: switching back does not revive it
+  gen = await fresh();
+  replyBlocks.push(assistant("SYNTH-B10", "msg-b10"));
+  go("b");
+  await dispatch({ type: "ping", nonce: "b10-ping" }).wait();
+  go("a");
+  s0 = snap();
+  r = await dispatch(cmdOf(gen, { type: "read_latest", nonce: "b10" })).wait();
+  check("B10_" + S + "_switch_away_and_back_stays_ended", r && r.error === "not_authorized" && zero(delta(s0, snap())),
+        JSON.stringify(r));
+
+  // B11 an expired grant reads nothing
+  gen = await fresh({ expires_at: Date.now() + 200 });
+  replyBlocks.push(assistant("SYNTH-B11", "msg-b11"));
+  await sleep(300);
+  s0 = snap();
+  r = await dispatch(cmdOf(gen, { type: "read_latest", nonce: "b11" })).wait();
+  check("B11_" + S + "_expired_grant_reads_nothing", r && r.error === "not_authorized" && zero(delta(s0, snap())), JSON.stringify(r));
+
+  // B12 activate for a chat the page no longer shows is refused; nothing is armed
+  replyBlocks.length = 0;
+  await dispatch({ type: "deactivate" }).wait();
+  go("b");
+  const a12 = await dispatch({ type: "activate", grant_id: "g-b12", generation: 900 }).wait();
+  s0 = snap();
+  r = await dispatch({ type: "read_latest", grant_id: "g-b12", generation: 900, nonce: "b12" }).wait();
+  const dg = globalThis.__agentRelayDiag();
+  check("B12_" + S + "_activate_for_another_chat_refused", a12 && a12.ok === false && a12.error === "chat_changed" &&
+        !dg.active && !dg.armed && r.error === "not_authorized" && zero(delta(s0, snap())), JSON.stringify([a12, dg, r]));
+  go("a");
+
+  // --- page side of the grant lifecycle (P0-A) ---
+  await dispatch({ type: "deactivate" }).wait();
+  replyBlocks.push(assistant("SYNTH-ARMED", "msg-armed"));
+  await dispatch({ type: "activate", grant_id: "g-arm", generation: 901, no_commit: true }).wait();
+  s0 = snap();
+  r = await dispatch({ type: "read_latest", grant_id: "g-arm", generation: 901, nonce: "arm" }).wait();
+  check("AP1_" + S + "_armed_page_reads_nothing_before_commit", globalThis.__agentRelayDiag().armed === true &&
+        r.error === "not_authorized" && zero(delta(s0, snap())), JSON.stringify(r));
+  await sleep(5300);
+  const c1 = await new Promise((res) => onMessageListener({ type: "commit", grant_id: "g-arm", generation: 901 },
+    { id: "harness-ext" }, res));
+  check("AP2_" + S + "_armed_page_disarms_without_commit", !globalThis.__agentRelayDiag().armed &&
+        !globalThis.__agentRelayDiag().active && c1.ok === false, JSON.stringify(c1));
+  await dispatch({ type: "deactivate", grant_id: "g-dead" }).wait();
+  const late = await dispatch({ type: "activate", grant_id: "g-dead", generation: 902 }).wait();
+  check("AP3_" + S + "_late_activate_for_cancelled_grant_refused", late.ok === false && late.error === "grant_cancelled" &&
+        !globalThis.__agentRelayDiag().armed && !globalThis.__agentRelayDiag().active, JSON.stringify(late));
+  await dispatch({ type: "activate", grant_id: "g-x", generation: 903, no_commit: true }).wait();
+  await dispatch({ type: "deactivate", grant_id: "g-x" }).wait();
+  const c2 = await new Promise((res) => onMessageListener({ type: "commit", grant_id: "g-x", generation: 903 },
+    { id: "harness-ext" }, res));
+  check("AP4_" + S + "_commit_after_cancel_refused", c2.ok === false && !globalThis.__agentRelayDiag().active, JSON.stringify(c2));
+  replyBlocks.length = 0;
+}
+
 async function main() {
+  // candidate 4 (P0-B): dormant until activated; the recognition checks below run
+  // inside an activation, as if a relay send had just been made (harness hook).
+  {
+    const dormantObservers = MutationObserverStub.instances.length;
+    const dormantMessages = sentMessages.length;
+    check("dormant_on_load_no_observer_no_message", dormantObservers === 0 && dormantMessages === 0,
+          JSON.stringify({ dormantObservers, dormantMessages }));
+    const r = await dispatch({ type: "read_latest", nonce: "n-dormant", grant_id: "nope" }).wait();
+    check("unauthorized_read_refused", r && r.error === "not_authorized" && !("content" in r), JSON.stringify(r));
+    await dispatch({ type: "activate" }).wait();
+    const r2 = await dispatch({ type: "read_latest", nonce: "n-no-tx" }).wait();
+    check("no_relay_transaction_no_history_read", r2 && r2.found === false && r2.reason === "no_relay_transaction",
+          JSON.stringify(r2));
+    __harnessTx();
+  }
+  if (process.env.HARNESS_ONLY === "identity") {   // candidate 5: B01..B12 (run once per site)
+    await identityChecks();
+    const ok = checks.every((c) => c.pass);
+    console.log(JSON.stringify({ all_pass: ok, site: SITE_KEY, checks }, null, 2));
+    process.exitCode = ok ? 0 : 1;
+    return;
+  }
+  if (process.env.HARNESS_ONLY === "auth") {   // fast mode for the positive control / mutation tests
+    await authChecks();
+    const ok = checks.every((c) => c.pass);
+    console.log(JSON.stringify({ all_pass: ok, checks }, null, 2));
+    process.exitCode = ok ? 0 : 1;
+    return;
+  }
   // 1. ping echoes the nonce (FIX 1).
   {
     const d = dispatch({ type: "ping", nonce: "n-ping-1" });
@@ -1044,6 +1370,7 @@ async function main() {
     replyBlocks.length = 0;
     userArticles.length = 0;
     sentMessages.length = 0;
+    __harnessStartWatch("w8");
     replyBlocks.push(makeNode("Assistant answer here", "msg-a2"));
     userArticles.push(
       makeNode("user text that looks like an article", "msg-u3"));
@@ -1051,13 +1378,13 @@ async function main() {
     await sleep(3600); // REPLY_SETTLE_MS (3000) + margin
     const reports = sentMessages.filter((m) => m.type === "reply_complete");
     check("completion_watch_reports_assistant_reply",
-          reports.length >= 1 &&
-          reports[reports.length - 1].content === "Assistant answer here",
-          JSON.stringify(reports.map((r) => r.content)));
+          // candidate 4: one report for the relay send, length + hash, never the text
+          reports.length === 1 && reports[0].nonce === "w8" && !("content" in reports[0]) &&
+          reports[0].content_len === "Assistant answer here".length,
+          JSON.stringify(reports));
     check("completion_watch_never_reports_user_article",
-          !reports.some((r) => r.content &&
-            r.content.indexOf("user text that looks like") !== -1),
-          JSON.stringify(reports.map((r) => r.content)));
+          !reports.some((r) => r.content_len === "user text that looks like an article".length),
+          JSON.stringify(reports));
   }
 
   // 9. completion watch with only user articles: reports nothing.
@@ -1065,6 +1392,7 @@ async function main() {
     replyBlocks.length = 0;
     userArticles.length = 0;
     const before = sentMessages.length;
+    __harnessStartWatch("w9");
     userArticles.push(makeNode("only a user article now", "msg-u4"));
     MutationObserverStub.fireAll();
     await sleep(3600);
@@ -1606,6 +1934,8 @@ async function main() {
         observedBubbles,prompt,snap) === null);
     resetHotfix6();
   }
+
+  await authChecks();
 
   const allPass = checks.every((c) => c.pass);
   // HOTFIX 6: do NOT call process.exit() right after console.log.

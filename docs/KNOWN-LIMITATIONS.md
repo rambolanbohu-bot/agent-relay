@@ -91,3 +91,47 @@ Hotfix7 修了：命令与参数分开存（`PY=py` + `PYARGS=-3`，兜底 `PY=p
 ## 已验证的（对照）
 
 见 `tests/TEST-RECORDS-v4.md`：定时唤醒、浏览器读、浏览器写、GATE-NO-FOCUS-WRITE-01（两次后台写入）、15 秒轮询、三轮实质讨论、Relay 客户端本地 stub 9/9、file_log.py 与 watchdog.py 本地验证，以及 RC4 的自动化测试（分批通过；file_log 去重与发送事务、locking、approvals 本地审批页凭证、relay_client stub、native_host 模拟往返、扩展语法与最小权限 + 固定 ID、run.py 冒烟 + 两种模式、本地审批页真实服务器端到端 + PIN 锁定、安装器/卸载器 FakeRegistry 测试）全部通过。
+
+## RC15 Candidate 4: user authorization (extension 1.0.4)
+
+- Every page operation needs the user's authorization from the extension popup (`docs/AUTHORIZATION-MODEL.md`). Tools that drove a page without it now get `not_authorized`, including the Windows E2E read-only round trip (`windows_e2e_test/e2e_runner.py`): authorize the test chat in the popup first.
+- Muse chat identity is the URL path. If Muse switches chats without changing the URL, the switch is not detected; Muse's root page cannot be authorized.
+- On Muse (not ChatGPT), a message the user types into the authorized chat during a collaboration can make the next relayed reply ambiguous; do not type into authorized chats while a collaboration runs.
+- Static content scripts stay injected but dormant. Injecting only after authorization (`chrome.scripting`) would need the `scripting` permission and was not adopted without review.
+- Service-worker restart and extension reload are tested in simulation; the real-Chrome test covers browser restart, tabs, documents, SPA chat switches, revocation races and the Native Host boundary with synthetic pages.
+
+## RC15 Candidate 5: authorization lifecycle, live chat identity, transaction replay (extension 1.0.5)
+
+- A grant is a request with a 10 s deadline; stop, revoke, a newer request, a tab or chat change cancel it, and a late page answer can never turn it into a grant (`docs/AUTHORIZATION-MODEL.md` 3.1). The popup reports "Authorization cancelled" instead of success.
+- ChatGPT's new-chat page (`/`) can no longer be authorized; send the first message yourself and authorize once the address shows the chat id.
+- Muse needs an id-like last path segment (letters/digits/`-`/`_`, 6+ characters, at least one digit). This is a heuristic: whether Muse can show a different chat under the same path has not been verified on the real site (UAT-06). If it can, Muse must stay disabled.
+- A send in flight when the native host restarts ends UNCERTAIN (its late result reaches a new host process and is refused); it is never resent automatically.
+- Commands older than 30 s are refused by the host (`command_expired`); a large clock jump can therefore refuse commands (safe direction).
+- Real Chrome: service-worker stop and native-host kill/restart are covered with synthetic pages; extension reload could not be verified in real Chrome (the pipe-installed test extension does not come back after `chrome.runtime.reload()`), only in simulation. Everything still needs the real-site UAT (UAT-00 to UAT-09) by the user and Codex.
+
+## RC15 Candidate 6: review fixes (extension 1.0.6)
+
+- One Chrome profile per Agent Relay installation at a time. The Native Messaging host is registered per Windows user, so every Chrome profile with the extension would start its own host on the same state directory; candidate 6 lets only one host dispatch (an OS lock). A second profile's extension gets no host while the first one is connected (its reconnects are bounded and then stop). Customers keep using their normal Chrome profile.
+- Once the dispatch history is untrusted (corrupt or incomplete record, lost journal, offset behind the journal, truncated tail), the quarantine is permanent: sends written before it stay UNCERTAIN and are never dispatched. A send the adapter wrote while the host was restarting after such an event is also refused as UNCERTAIN (once).
+- A final reply is consumed once per send transaction; reading it again returns `found:false` (`reply_already_consumed`).
+- Pause takes effect in the background at once; the page confirms within 2 s or the popup says it did not. A send already clicked when the user pauses is reported as it ends (UNCERTAIN if unknown) and never resent.
+- Muse chat identity remains unverified on the real site (UAT-06); if Muse can switch chats without changing the URL, Muse stays disabled.
+
+## RC15 Candidate 7: one consumption of a final reply (extension 1.0.7)
+
+- A final reply whose consumption record was written just before a crash is not returned again (`reply_already_consumed`). `run.py advance` then pauses the project and reports `manual_recovery_required` with the send nonce, read nonce and ledger sequence number; nothing is replayed or resent. The operator reviews that ledger record, records the reply with `file_log.py append` (a `message` with `status: received`, `reply_to_nonce`, `read_nonce`) and runs `resume`. This is the fail-closed side of "consumed once".
+- `run.py advance` does not advance on a streaming (incomplete) reply; it polls until the final reply. Two sends whose replies have identical text are two rounds.
+- Two orchestrator processes advancing the same project at the same moment can make one of them stop with `manual_recovery_required` while the other is still recording the reply (safe direction; `resume` continues). This follows from the code and is not covered by a test.
+- Reads and new sends of one installation serialise on one ledger lock; a reader or sender that cannot get it within 10 s returns an error without content and without sending.
+
+## RC15 Candidate 8: project-wide recovery gate (extension 1.0.8)
+
+- A collaboration project (created with `run.py create`) with any unresolved record cannot advance, send, read or resume on either site: a final reply consumed but never recorded as a received message, or a confirmed send without its "sent" message. `run.py` pauses the project and prints `manual_recovery_required` with nonces, message ids and ledger sequence numbers (no content). This replaces the Candidate 7 behaviour, where only the selected site's latest transaction was checked and `--reply-file` sends and `resume` were not checked.
+- Recovery is manual and explicit: for each `ledger_seq` reported, run `run.py recover --project-id <P> --ledger-seq <N>` (a confirmed send also needs `--content-file` with the exact sent text, checked against the send's hash; a consumed reply is taken from its own ledger record). The command derives project, direction, sender, origin, nonces, message id, content and the next turn from the ledger, validates and writes under the project lock, and writes a content-free `recovery_rejected` audit event (no message) when it refuses; two concurrent calls give exactly one message. Then `resume`. A message appended by hand that does not match (wrong reference, direction, sender, content, origin or turn, a stored hash that does not match its content, a second record for the same item) stays in the append-only ledger as history but is not part of the transcript and does not count for turns or the round limit; `resume` lists it under `rejected_recovery_records`.
+- A confirmed send from an older ledger without a recorded content hash cannot be verified, so it cannot be recovered: `recover` refuses and no hand-written record closes it (`unverifiable_confirmed_send`); the project stays paused. A sent record whose `send_nonce` and `message_id` name different sends closes neither (`conflicting_references`).
+- Several unresolved items must be recovered in the order they happened: the ledger order of the final consumption or of the send confirmation (not the order of the send intents, not the operator's order). `manual_recovery_required` lists them in that order. `recover` refuses a later item while an earlier one is open (`out_of_order`, naming the item to recover first), and a hand-written record for a later item does not count. If the ledger's sequence numbers do not establish the order (missing or not strictly increasing), nothing can be recovered (`recovery_order_unknown`) and the project stays paused.
+- A consumed reply whose own ledger record no longer matches its stored hash (altered on disk) can never be recovered this way; the project stays blocked (`consumption_integrity_failed`).
+- `record-send --outcome sent` without `--content-file` in a collaboration project leaves a confirmed send without its message, so the project blocks until the message is recorded. An UNCERTAIN send later reconciled as delivered also needs its message recorded.
+- Ledgers written by Candidate 6 or earlier in native-host mode can contain consumptions that were never recorded (those candidates raised `duplicate nonce` before the message was written); such projects report `manual_recovery_required` after the upgrade (follows from the code; not tested).
+- Only one `advance` or `resume` of a project runs at a time; a second one waits up to 10 s, then returns `project_busy` without doing anything.
+- Using `adapter.py read_latest` directly on a collaboration project consumes the reply without recording it, so the project blocks until the operator records it. Standalone adapter use (no project record) is not gated.

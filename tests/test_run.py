@@ -18,13 +18,16 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PKG = os.path.dirname(HERE)
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import pkgcopy  # noqa: E402
 
 
 class TestRunPy(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.skill_root = os.path.join(self.tmp.name, "agent-relay-skill")
-        shutil.copytree(PKG, self.skill_root)
+        pkgcopy.copy_package(PKG, self.skill_root)
         self.run = os.path.join(self.skill_root, "orchestrator", "run.py")
 
     def tearDown(self):
@@ -122,7 +125,7 @@ class TestTwoModes(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.skill_root = os.path.join(self.tmp.name, "agent-relay-skill")
-        shutil.copytree(PKG, self.skill_root)
+        pkgcopy.copy_package(PKG, self.skill_root)
         self.run = os.path.join(self.skill_root, "orchestrator", "run.py")
         sys.path.insert(0, os.path.join(self.skill_root, "approvals"))
         sys.path.insert(0, os.path.join(self.skill_root, "orchestrator"))
@@ -138,14 +141,23 @@ class TestTwoModes(unittest.TestCase):
             [sys.executable, "-X", "utf8", self.run, "--skill-root", self.skill_root,
              "--mode", "browser_task", *args],
             capture_output=True, encoding="utf-8", timeout=60)
+        # RC15 candidate 7 (W1 diagnosis): every failure names the command and
+        # carries the complete stdout, stderr and exit code. A command whose
+        # stdout is not one JSON object FAILS here, so an uncaught exception
+        # (which also exits 1) can never pass for an exit-1 refusal.
+        detail = (f"{args}: exit={proc.returncode}\n--- stdout ---\n{proc.stdout}"
+                  f"\n--- stderr ---\n{proc.stderr}")
         if expect is not None:
-            self.assertEqual(proc.returncode, expect,
-                             f"{args}: stdout={proc.stdout} "
-                             f"stderr={proc.stderr}")
+            self.assertEqual(proc.returncode, expect, detail)
         try:
-            return json.loads(proc.stdout)
+            out = json.loads(proc.stdout)
         except ValueError:
-            return {"_raw": proc.stdout, "_stderr": proc.stderr}
+            out = None
+        if expect is not None:
+            self.assertIsInstance(out, dict, "stdout is not one JSON object; " + detail)
+        if out is None:
+            return {"_raw": proc.stdout, "_stderr": proc.stderr, "_exit": proc.returncode}
+        return out
 
     def _params(self, **over):
         params = {"action": "write_file", "path": "summary.md",
@@ -214,13 +226,24 @@ class TestTwoModes(unittest.TestCase):
                               "projects", "P-EXE", "summary.md")
         with open(target, "r", encoding="utf-8") as f:
             self.assertEqual(f.read(), params["content"])
+        before = os.stat(target)
+        store = os.path.join(self.skill_root, "orchestrator", "state", "approvals.json")
         # Second execute with the same approval is refused (one-shot).
         out = self._run("execute", "--project-id", "P-EXE",
                         "--decision-id", created["decision_id"],
                         "--operation-id", "OP-write-summary",
                         "--params-file", params_file, expect=1)
-        self.assertEqual(out["status"], "refused")
-        self.assertEqual(out["reason"], "approval_already_executed")
+        self.assertEqual(out.get("status"), "refused", out)
+        self.assertEqual(out.get("reason"), "approval_already_executed", out)
+        # ... and performed no operation: the file is untouched and the
+        # approval was executed exactly once.
+        after = os.stat(target)
+        self.assertEqual((after.st_mtime_ns, after.st_size), (before.st_mtime_ns, before.st_size))
+        with open(target, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), params["content"])
+        with open(store, "r", encoding="utf-8") as f:
+            executions = json.load(f)["executions"].values()
+        self.assertEqual([e["decision_id"] for e in executions], [created["decision_id"]])
 
     def test_execute_path_escape_refused(self):
         self._run("create", "--topic", "t", "--project-id", "P-EXE")
@@ -273,7 +296,7 @@ class TestStateMachine(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.skill_root = os.path.join(self.tmp.name, "agent-relay-skill")
-        shutil.copytree(PKG, self.skill_root)
+        pkgcopy.copy_package(PKG, self.skill_root)
         self.run = os.path.join(self.skill_root, "orchestrator", "run.py")
 
     def tearDown(self):

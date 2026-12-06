@@ -1,0 +1,93 @@
+{
+  "branch": "kiro/rc15-candidate-7",
+  "ci_for_build_commit": {
+    "core_release_real_chrome_repeat_jobs": "first attempt 13/15 non-experimental jobs: Windows core batch 4 stopped by the 900 s hang watchdog while progressing (batch runs about 15 min on Windows; test_authorization_controls alone 10 min; also at b50ec9a, run 47352018338), and Windows repeat-under-load had one FileLock timeout in test_executor_security (approvals.json.lock, 3 parallel processes x 30 rounds; executors unchanged since candidate 4; same class as the test-only fix in 88ae202). The repeat job re-run (attempt 2) passed. The watchdog for the core batch jobs is raised to 1500 s in the acceptance-tools commit (CI configuration only; .github is not in the package); the final CI run at that commit is the evidence for 15/15",
+    "experimental_jobs": "failed by design at this commit: the acceptance tools still pinned candidate 6; the acceptance-tools commit re-pins them",
+    "first_attempt": false,
+    "note": "GitHub Actions; not a user-machine acceptance",
+    "run": 47360449650
+  },
+  "core_tests_inside_built_directory": {
+    "errors": 0,
+    "failures": 0,
+    "run": 544,
+    "skip_reason": "Git-checkout tests, opt-in real-Chrome tests and positive controls that need earlier candidate ZIPs (not in a release directory)",
+    "skipped": 37,
+    "tracebacks_in_output": 0
+  },
+  "deterministic_rebuild_identical": true,
+  "diff_from_candidate_6": {
+    "added": 2,
+    "changed": 17,
+    "file": "DIFF-6-TO-7.txt",
+    "removed": 0
+  },
+  "executors_default": "disabled",
+  "extension": {
+    "action_popup": "popup.html",
+    "host_permissions": [
+      "https://chatgpt.com/*",
+      "https://muse.ai/*"
+    ],
+    "id": "jeelmedmciafjnfdpnjgbgipplcddhka",
+    "permissions": [
+      "nativeMessaging",
+      "storage",
+      "tabs"
+    ],
+    "version": "1.0.7"
+  },
+  "extension_key_unchanged_from_candidate_6": true,
+  "fixes": [
+    "Candidate 6 audit: the final-reply consumption check and the durable consumption record are one step under the ledger transaction lock (<ledger>.tx.lock); Adapter.send writes send_intent under the same lock; lock timeout or failed record returns no content (send: not_sent)",
+    "unreadable ledger: read returns ledger_integrity_unknown without content; file_log verify reports unreadable_record and duplicate_final_consumption",
+    "run.py advance (native host): message records carry send_nonce / read_nonce (candidates up to 6 raised duplicate nonce on both sides)",
+    "run.py advance: a streaming reply does not advance; already-recorded is decided by the transaction (reply_to_nonce), not by the content hash; a final consumed but never recorded (crash) pauses the project with manual_recovery_required, no replay, no resend",
+    "test-only: background_js_harness deadline 400 ms -> 2 s; test_host_integrity B1/B2 readiness ping instead of sleep; TestTwoModes strict JSON diagnostics"
+  ],
+  "freeze_commit": "29e7e78ffdd38fb163f8df69062c1269491c4707",
+  "host_exe_sha256": "0e6a9748685d48e435a7f07775bdb9ba020f1348661a154b9276e3bc37bf36de",
+  "host_exe_unchanged_from_candidate_6": true,
+  "manifest_copy": "MANIFEST-7.json",
+  "manifest_file_count": 146,
+  "manifest_total_bytes": 2377111,
+  "mcp_evidence_authority": "none",
+  "mcp_required_for_customers": false,
+  "native_host_name_for_acceptance": "com.agentrelay.host.rc15g",
+  "new_permissions": [],
+  "not_in_package": [
+    "experimental/",
+    "candidate/",
+    ".git",
+    ".github",
+    ".gitattributes",
+    ".gitignore"
+  ],
+  "parent_review_commit": "4e9cdfa",
+  "poc_verified": false,
+  "real_chrome_not_verified": [
+    "real ChatGPT / Muse pages (W15, W16)",
+    "whether Muse can show another chat under the same URL (UAT-06)",
+    "extension reload in real Chrome (UAT-08)",
+    "real Native Host browser scenarios on Windows (the real-Chrome Native Host scenarios run on Linux only)"
+  ],
+  "software": {
+    "chrome_devtools_mcp": "1.15.0 (diagnostics only; not needed by customers)",
+    "node": "^20.19.0 || ^22.12.0 || >=23 (JS tests, diagnostics)",
+    "python": "3.11+",
+    "third_party_python_packages": "none"
+  },
+  "source_commit": "29e7e78ffdd38fb163f8df69062c1269491c4707",
+  "source_tree": "ecc17e71e41e1193b3efcd3676ecaa8a566672a4",
+  "status": "RC15 CANDIDATE 7 - HOLD - NOT A RELEASE - NOT WINDOWS-ACCEPTED",
+  "supersedes": {
+    "history": "candidate 6 failed the independent audit (concurrent read_latest double consumption) and the Business W1 run (test_run.TestTwoModes, KeyError status; root cause unknown, not reproduced on Windows runners)",
+    "kept": true,
+    "zip_name": "rc15-candidate-6-5cd8cf5.zip",
+    "zip_sha256": "bdf622835be450123b0d1b3cf8c2fe8751190ab8192a032fc0b6aac6597fa46f"
+  },
+  "zip_bytes": 766405,
+  "zip_entries": 147,
+  "zip_name": "rc15-candidate-7-29e7e78.zip",
+  "zip_sha256": "c2c73a5b6ff5932e157e79303d62abed32508aa432e14c8d95c6f59a51380690"
+}

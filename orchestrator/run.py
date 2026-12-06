@@ -91,9 +91,13 @@ sys.path.insert(0, os.path.join(HERE, "..", "approvals"))
 import file_log  # noqa: E402
 import watchdog  # noqa: E402
 from adapter import Adapter  # noqa: E402
+from locking import FileLock  # noqa: E402
 from approvals import ApprovalStore, _canonical, _sha256 as _appr_sha256  # noqa: E402
 
 MAX_ROUNDS = 3
+# RC15 candidate 8: advance and resume of one project run one at a time
+# (lock order: project lock -> ledger transaction lock -> ledger write lock).
+PROJECT_LOCK_TIMEOUT = 10
 MAX_CONTENT_CHARS = 8000
 MODES = ("discussion", "execution")
 # 执行白名单（RC3）：目前只有一个对外生效的动作。加新动作必须同时
@@ -223,12 +227,14 @@ class Runner:
         return project is not None and project.get("status") in (
             "COMPLETED", "BLOCKED")
 
+    def _messages(self, project_id):
+        """RC15 candidate 8: the project's effective transcript. Rejected recovery
+        attempts stay in the ledger as history but are not messages of the
+        collaboration (file_log.project_view)."""
+        return file_log.project_view(self._records(), project_id)["effective"]
+
     def _last_message(self, project_id, sender=None):
-        for rec in reversed(self._records()):
-            if rec.get("kind") != "message":
-                continue
-            if rec.get("project_id") != project_id:
-                continue
+        for rec in reversed(self._messages(project_id)):
             if sender and rec.get("sender") != sender:
                 continue
             return rec
@@ -236,10 +242,8 @@ class Runner:
 
     def _turn_number(self, project_id):
         n = 0
-        for rec in self._records():
-            if rec.get("project_id") == project_id \
-                    and rec.get("kind") == "message":
-                n = max(n, rec.get("turn_number", 0))
+        for rec in self._messages(project_id):
+            n = max(n, rec.get("turn_number", 0))
         return n
 
     def _write_heartbeat(self, project_id, status):
@@ -304,7 +308,46 @@ class Runner:
             return False, result["uncertain"]
         return True, []
 
+    # -- RC15 candidate 8: one project at a time, and the recovery gate -------
+
+    def _project_lock(self, project_id):
+        """Held for a whole advance or resume of the project. Taken before the
+        adapter's transaction lock, never while holding it. Released by the OS
+        when the process dies."""
+        key = hashlib.sha256(project_id.encode("utf-8")).hexdigest()[:16]
+        return FileLock(self.log_path + ".project-%s.lock" % key, timeout=PROJECT_LOCK_TIMEOUT)
+
+    def _locked(self, project_id, fn, *args):
+        """Run fn under the project lock; a ledger that cannot be read refuses."""
+        try:
+            lock = self._project_lock(project_id)
+            lock.__enter__()
+        except TimeoutError:
+            print(json.dumps({"error": "project_busy", "project_id": project_id,
+                              "instruction": "Another advance or resume of this "
+                                             "project is running. Nothing was "
+                                             "done; try again later."},
+                             ensure_ascii=False))
+            return 1
+        try:
+            try:
+                self._records()
+            except ValueError:
+                return self._manual_recovery(project_id, [{"kind": "ledger_integrity_unknown"}])
+            return fn(project_id, *args)
+        finally:
+            lock.__exit__(None, None, None)
+
+    def _recovery_blockers(self, project_id):
+        """The project-wide recovery gate (file_log.recovery_blockers): every
+        unresolved final-reply consumption and every confirmed send without its
+        message, on all sites, not only the latest transaction."""
+        return file_log.project_recovery_blockers(self.log_path, project_id)
+
     def advance(self, project_id, reply_file=None, site="chatgpt"):
+        return self._locked(project_id, self._advance, reply_file, site)
+
+    def _advance(self, project_id, reply_file=None, site="chatgpt"):
         project = self._project(project_id)
         if project is None:
             print(json.dumps({"error": "project_not_found",
@@ -320,6 +363,12 @@ class Runner:
                               "project_id": project_id},
                              ensure_ascii=False))
             return 1
+        # RC15 candidate 8: the recovery gate comes before everything that can
+        # send, read, reconcile or change the project's state. The adapter checks
+        # it again atomically under its transaction lock.
+        blockers = self._recovery_blockers(project_id)  # gate: advance
+        if blockers:
+            return self._manual_recovery(project_id, blockers)
         if status == "PAUSED":
             print(json.dumps({
                 "error": "project_paused",
@@ -375,6 +424,8 @@ class Runner:
                 return 1
             res = self.adapter.send(site, text, project_id)
             if not res.get("ok"):
+                if res.get("error") == "manual_recovery_required":
+                    return self._manual_recovery(project_id, res.get("recovery") or [])
                 if res.get("uncertain"):
                     self._set_status(project_id, "PAUSED_UNCERTAIN",
                                      detail=res.get("error", "timeout"))
@@ -408,7 +459,8 @@ class Runner:
                 "kind": "message",
                 "project_id": project_id,
                 "message_id": res["message_id"],
-                "nonce": res["nonce"],
+                # the send nonce is already the send_intent's (ledger nonces are unique)
+                "send_nonce": res["nonce"],
                 "sender": "muse",
                 "turn_number": turn,
                 "content": text,
@@ -425,8 +477,12 @@ class Runner:
             }, ensure_ascii=False))
             return 0
         # 3. No reply file: poll for a new reply from ChatGPT.
+        # (RC15 candidate 8: a consumed but unrecorded reply on any site has
+        # already stopped this advance at the recovery gate above.)
         res = self.adapter.read_latest(site, project_id)
         if not res.get("ok"):
+            if res.get("error") == "manual_recovery_required":
+                return self._manual_recovery(project_id, res.get("recovery") or [])
             if res.get("handoff"):
                 print(json.dumps({
                     "status": "handoff_needed",
@@ -451,8 +507,23 @@ class Runner:
                                              "again later (poll)."},
                              ensure_ascii=False))
             return 0
-        last = self._last_message(project_id, sender="chatgpt")
-        if last and last.get("content_sha256") == res.get("content_sha256"):
+        # RC15 candidate 7: a streaming (still incomplete) reply never advances
+        # the collaboration; only the final reply of the transaction does.
+        if res.get("streaming"):
+            self._write_heartbeat(project_id, "DISCUSSING")
+            print(json.dumps({"status": "waiting_for_reply",
+                              "project_id": project_id,
+                              "detail": "reply_streaming",
+                              "instruction": "The reply is still being "
+                                             "generated. Run advance again "
+                                             "later (poll)."},
+                             ensure_ascii=False))
+            return 0
+        # RC15 candidate 7: "already recorded" is decided by the transaction
+        # (the send this final reply answers), not by the content hash: two
+        # transactions may legitimately get identical reply text.
+        reply_to = self._consumed_transaction(res.get("nonce"))
+        if self._reply_recorded(project_id, reply_to, res):
             print(json.dumps({"status": "waiting_for_reply",
                               "project_id": project_id,
                               "detail": "latest reply already recorded"},
@@ -463,7 +534,9 @@ class Runner:
             "kind": "message",
             "project_id": project_id,
             "message_id": "m-" + (res.get("nonce") or secrets.token_hex(8)),
-            "nonce": res.get("nonce"),
+            # the read nonce is already the adapter_op's (ledger nonces are unique)
+            "read_nonce": res.get("nonce"),
+            "reply_to_nonce": reply_to,
             "sender": res.get("sender", "chatgpt"),
             "origin": res.get("origin"),
             "turn_number": turn,
@@ -486,6 +559,177 @@ class Runner:
                            % project_id,
             "honesty": HONESTY_BLOCK["muse_handoff_auto_wake"],
         }, ensure_ascii=False))
+        return 0
+
+    # -- RC15 candidate 7: reply transaction helpers --------------------------
+
+    def _consumed_transaction(self, read_nonce):
+        """The send nonce whose final reply the read `read_nonce` consumed
+        (the adapter's record detail "final:<send nonce>"), else None."""
+        if not read_nonce:
+            return None
+        for rec in reversed(self._records()):
+            if rec.get("kind") == "adapter_op" and rec.get("nonce") == read_nonce:
+                detail = str(rec.get("detail") or "")
+                return detail[len("final:"):] if detail.startswith("final:") else None
+        return None
+
+    def _reply_recorded(self, project_id, reply_to, res):
+        """True if the reply to transaction `reply_to` is already a received
+        message. Without a transaction reference: the content hash, as before."""
+        if reply_to is None:
+            last = self._last_message(project_id, sender="chatgpt")
+            return bool(last and last.get("content_sha256") == res.get("content_sha256"))
+        return any(rec.get("status") == "received" and rec.get("reply_to_nonce") == reply_to
+                   for rec in self._messages(project_id))
+
+    def _manual_recovery(self, project_id, blockers):
+        """Stop: the project is paused (if the ledger can be written) and the
+        content-free references of what must be recorded are printed. Nothing
+        is replayed or resent; the consumed records are left as they are."""
+        rejected = []
+        if not any(b.get("kind") == "ledger_integrity_unknown" for b in blockers):
+            rejected = file_log.project_view(self._records(), project_id)["rejected"]
+            project = self._project(project_id)
+            if project is not None and project.get("status") != "PAUSED":
+                self._set_status(project_id, "PAUSED",
+                                 detail="manual_recovery_required: %d unresolved record(s)" % len(blockers))
+            self._write_heartbeat(project_id, "PAUSED")
+        print(json.dumps({
+            "status": "manual_recovery_required",
+            "project_id": project_id,
+            "recovery": blockers,
+            # content-free: message records that did not count as recovery (kept as history)
+            "rejected_recovery_records": rejected,
+            "instruction": "This project cannot advance, send, read or resume. "
+                           "unrecorded_final_consumption: a final reply was "
+                           "consumed (its adapter_op record at ledger_seq holds "
+                           "the content) but never recorded as a message. "
+                           "unrecorded_confirmed_send: a delivered send has no "
+                           "'sent' message. Nothing is replayed or resent "
+                           "automatically. Ask the user to review these records. "
+                           "To recover each item: recover --project-id %s "
+                           "--ledger-seq <ledger_seq> (a consumed reply is taken "
+                           "from its ledger record; a confirmed send needs "
+                           "--content-file with the exact sent text), one at a "
+                           "time in the order listed (the order they happened; "
+                           "a later item is refused while an earlier one is "
+                           "open). All "
+                           "message fields and the turn are derived from the "
+                           "ledger. A record that does not match stays in the "
+                           "ledger as history and does not count. Then: "
+                           "resume --project-id %s" % (project_id, project_id),
+        }, ensure_ascii=False))
+        return 1
+
+    def recover(self, project_id, ledger_seq, content_file=None):
+        """RC15 candidate 8: explicit operator recovery of ONE unresolved item (the
+        ledger_seq printed by manual_recovery_required). Every field of the message
+        is derived from the authoritative ledger records: project, direction,
+        sender, origin, read_nonce, reply_to_nonce, send_nonce, message_id, the
+        consumed content (from the consumption record itself) and the next turn.
+        For a confirmed send the sent text is not in the ledger: --content-file
+        must hold it and its hash must equal the send's. Validation and the write
+        happen under the project lock, and the replay (file_log.project_view) must
+        then accept the written message. A refusal writes a content-free
+        recovery_rejected audit event and no message. Nothing is sent or read."""
+        return self._locked(project_id, self._recover, ledger_seq, content_file)
+
+    def _recover_refused(self, project_id, ledger_seq, reason, instruction):
+        try:
+            file_log.append_record(self.log_path, {"kind": "recovery_rejected", "project_id": project_id,
+                                                   "ledger_seq": ledger_seq, "reason": reason})
+        except (ValueError, OSError):
+            pass
+        print(json.dumps({"status": "recovery_refused", "project_id": project_id, "ledger_seq": ledger_seq,
+                          "reason": reason, "instruction": instruction}, ensure_ascii=False))
+        return 1
+
+    def _recover(self, project_id, ledger_seq, content_file=None):
+        if self._project(project_id) is None:
+            print(json.dumps({"error": "project_not_found", "project_id": project_id}, ensure_ascii=False))
+            return 1
+        records = self._records()
+        view = file_log.project_view(records, project_id)
+        item = next((b for b in view["blockers"] if b.get("ledger_seq") == ledger_seq), None)
+        if item is None:
+            return self._recover_refused(
+                project_id, ledger_seq, "no_open_item_at_ledger_seq",
+                "No unresolved record of this project has this ledger_seq (already "
+                "recovered, or not a final consumption / confirmed send). Run "
+                "resume to see what is still open.")
+        if item["kind"] not in ("unrecorded_final_consumption", "unrecorded_confirmed_send") \
+                and item is view["blockers"][0]:
+            return self._recover_refused(
+                project_id, ledger_seq, item["kind"],
+                "The source record cannot be verified (its stored integrity "
+                "metadata does not match, or an older send has no recorded "
+                "content hash), so the message cannot be recovered "
+                "unambiguously. Do not edit the ledger; keep the project "
+                "paused and report it.")
+        # RC15 candidate 8: the same ordering rule as the replay: only the earliest
+        # unresolved item, in authoritative event order, may be recovered now.
+        if view["next_recoverable"] != ledger_seq:  # ordering guard (recover)
+            if view["next_recoverable"] is None:
+                return self._recover_refused(
+                    project_id, ledger_seq, "recovery_order_unknown",
+                    "The ledger's sequence numbers do not establish the order of "
+                    "the unresolved items, so none can be recovered "
+                    "unambiguously. Do not edit the ledger; keep the project "
+                    "paused and report it.")
+            return self._recover_refused(
+                project_id, ledger_seq, "out_of_order",
+                "Unresolved items are recovered in the order they happened "
+                "(final consumption or send confirmation). Recover ledger_seq "
+                "%s first." % view["next_recoverable"])
+        source = next(x for x in records if x.get("seq") == ledger_seq)
+        text = None
+        if content_file:
+            try:
+                with open(content_file, "r", encoding="utf-8") as f:
+                    text = f.read()
+            except OSError as e:
+                print(json.dumps({"error": f"cannot read content file: {e}"}, ensure_ascii=False))
+                return 2
+        if item["kind"] == "unrecorded_final_consumption":
+            content = source["content"]
+            if text is not None and text != content:
+                return self._recover_refused(
+                    project_id, ledger_seq, "content_differs_from_consumed_record",
+                    "The consumed reply is taken from its ledger record; omit "
+                    "--content-file or give exactly that text.")
+            ref = item["read_nonce"]
+            rec = {"kind": "message", "project_id": project_id, "message_id": "m-" + ref,
+                   "read_nonce": ref, "reply_to_nonce": item["reply_to_nonce"],
+                   "origin": source.get("origin"), "sender": file_log.sender_for_origin(source.get("origin")),
+                   "content": content, "status": "received"}
+        else:
+            if text is None or hashlib.sha256(text.encode("utf-8")).hexdigest() != source["content_sha256"]:
+                return self._recover_refused(
+                    project_id, ledger_seq, "content_does_not_match_send",
+                    "Give the exact text that was sent with --content-file; its "
+                    "SHA-256 must equal the send's recorded hash.")
+            ref = source["nonce"]
+            rec = {"kind": "message", "project_id": project_id, "message_id": source["message_id"],
+                   "send_nonce": ref, "sender": file_log.SENT_MESSAGE_SENDER, "content": text,
+                   "status": "sent"}
+        taken = {x.get("message_id") for x in records if x.get("kind") == "message"}
+        n = 0
+        while rec["message_id"] in taken:
+            n += 1
+            rec["message_id"] = "m-recovered-%s-%d" % (ref, n)
+        rec["turn_number"] = self._turn_number(project_id) + 1
+        rec["recovered_from_seq"] = ledger_seq
+        saved = file_log.append_record(self.log_path, rec)
+        after = file_log.project_view(self._records(), project_id)
+        if saved["message_id"] not in {m.get("message_id") for m in after["effective"]}:
+            return self._recover_refused(project_id, ledger_seq, "written_record_not_accepted",
+                                         "The recovery record was not accepted; report it.")
+        print(json.dumps({"status": "recovered", "project_id": project_id, "ledger_seq": ledger_seq,
+                          "message_id": saved["message_id"], "turn_number": saved["turn_number"],
+                          "remaining": after["blockers"],
+                          "next": ("resume --project-id %s" % project_id) if not after["blockers"]
+                          else "recover the remaining items"}, ensure_ascii=False))
         return 0
 
     def record_send(self, project_id, message_id, outcome, content_file=None):
@@ -529,6 +773,9 @@ class Runner:
         return 0 if res.get("ok") else 1
 
     def resume(self, project_id):
+        return self._locked(project_id, self._resume)
+
+    def _resume(self, project_id):
         project = self._project(project_id)
         if project is None:
             print(json.dumps({"error": "project_not_found",
@@ -562,6 +809,12 @@ class Runner:
             print(json.dumps({"status": "paused_uncertain",
                               "uncertain": unc}, ensure_ascii=False))
             return 1
+        # RC15 candidate 8: resume is refused until every unresolved record of
+        # the project is recovered (checked after reconcile, which may confirm
+        # a pending send).
+        blockers = self._recovery_blockers(project_id)  # gate: resume
+        if blockers:
+            return self._manual_recovery(project_id, blockers)
         # FIX 2: resume writes the new state into the log, so the
         # merged _project() status moves out of PAUSED (a resume that
         # wrote nothing would leave advance() refusing forever).
@@ -688,6 +941,22 @@ class Runner:
             print(json.dumps({"error": "params must be a JSON object"},
                              ensure_ascii=False))
             return 2
+        if params.get("action") == "executor_task":
+            # RC15: generic executor dispatch. Disabled unless configured;
+            # policy refusals happen BEFORE the approval is consumed, and
+            # the approval itself is still checked by check_execution via
+            # the bridge. Failures here never touch other operations.
+            code, payload = self._executor_call("submit", project_id, decision_id,
+                                                operation_id, params)
+            print(json.dumps(payload, ensure_ascii=False))
+            return code
+        if params.get("action") == "executor_release":
+            # RC15 candidate 2: free the slot of a task that provably never reached
+            # the remote side. Same gate: execution mode + one-time local approval.
+            code, payload = self._executor_call("release", project_id, decision_id,
+                                                operation_id, params)
+            print(json.dumps(payload, ensure_ascii=False))
+            return code
         params_digest = _appr_sha256(_canonical(params))
         allowed, reason = self.approval_store.check_execution(
             decision_id, operation_id, params_digest)
@@ -710,6 +979,59 @@ class Runner:
                                             operation_id, params,
                                             params_digest)
         return 1
+
+    # -- RC15 executors (disabled by default; see executor_dispatch.py) ----
+
+    def _executor_call(self, name, *args):
+        try:
+            import executor_dispatch
+            return getattr(executor_dispatch, name)(self, *args)
+        except Exception as e:  # any executor-side failure stays contained
+            return 1, {"status": "error", "reason": "executor_failure",
+                       "error_type": type(e).__name__}
+
+    def _append_executor_record(self, project_id, executor, task_id, decision_id):
+        file_log.append_record(self.log_path, {
+            "kind": "executor_submitted", "project_id": project_id,
+            "executor": executor, "task_id": task_id, "decision_id": decision_id})
+
+    def executor_command(self, args):
+        name = args.command
+        if name == "executors":
+            code, payload = self._executor_call("list_executors")
+        elif name == "executor-prepare":
+            code, payload = self._executor_call(
+                "prepare", args.project_id, args.executor, args.repo, args.title,
+                args.task_id, args.spec_file, args.trigger)
+        elif name in ("executor-status", "executor-collect", "executor-reconcile"):
+            try:
+                with open(args.params_file, "r", encoding="utf-8") as f:
+                    params = json.load(f)
+            except (OSError, ValueError):
+                code, payload = 2, {"error": "cannot read params file"}
+            else:
+                code, payload = self._executor_call(
+                    "read_only", args.project_id, params, name.split("-", 1)[1])
+        elif name == "executor-release-check":
+            try:
+                with open(args.params_file, "r", encoding="utf-8") as f:
+                    params = json.load(f)
+            except (OSError, ValueError):
+                code, payload = 2, {"error": "cannot read params file"}
+            else:
+                code, payload = self._executor_call("release_check", args.project_id, params)
+        elif name == "executor-prepare-release":
+            code, payload = self._executor_call(
+                "prepare_release", args.project_id, args.params_file, args.reason)
+        elif name == "executor-monitor":
+            code, payload = self._executor_call("monitor", args.executor, args.budget)
+        elif name == "executor-usage":
+            code, payload = self._executor_call(
+                "usage_record", args.executor, args.task_id, args.amount, args.note)
+        else:  # executor-usage-summary
+            code, payload = self._executor_call("usage_summary", args.executor)
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return code
 
     def _execute_write_file(self, project_id, decision_id, operation_id,
                             params, params_digest):
@@ -829,6 +1151,10 @@ def main(argv=None):
     p_adv.add_argument("--site", default="chatgpt")
     p_res = sub.add_parser("resume")
     p_res.add_argument("--project-id", required=True)
+    p_recover = sub.add_parser("recover")
+    p_recover.add_argument("--project-id", required=True)
+    p_recover.add_argument("--ledger-seq", required=True, type=int)
+    p_recover.add_argument("--content-file", default=None)
     p_recsend = sub.add_parser("record-send")
     p_recsend.add_argument("--project-id", required=True)
     p_recsend.add_argument("--message-id", required=True)
@@ -853,14 +1179,49 @@ def main(argv=None):
     p_exec.add_argument("--decision-id", required=True)
     p_exec.add_argument("--operation-id", required=True)
     p_exec.add_argument("--params-file", required=True)
+    sub.add_parser("executors")
+    p_prep = sub.add_parser("executor-prepare")
+    p_prep.add_argument("--project-id", required=True)
+    p_prep.add_argument("--executor", required=True)
+    p_prep.add_argument("--repo", required=True)
+    p_prep.add_argument("--title", required=True)
+    p_prep.add_argument("--task-id", required=True)
+    p_prep.add_argument("--spec-file", required=True)
+    p_prep.add_argument("--trigger", default="label", choices=["label", "comment", "manual"])
+    for cmd in ("executor-status", "executor-collect", "executor-reconcile"):
+        p_ro = sub.add_parser(cmd)
+        p_ro.add_argument("--project-id", required=True)
+        p_ro.add_argument("--params-file", required=True)
+    p_rc = sub.add_parser("executor-release-check")
+    p_rc.add_argument("--project-id", required=True)
+    p_rc.add_argument("--params-file", required=True)
+    p_pr = sub.add_parser("executor-prepare-release")
+    p_pr.add_argument("--project-id", required=True)
+    p_pr.add_argument("--params-file", required=True, help="the task's executor params file")
+    p_pr.add_argument("--reason", required=True)
+    p_use = sub.add_parser("executor-usage")
+    p_use.add_argument("--executor", required=True)
+    p_use.add_argument("--task-id", required=True)
+    p_use.add_argument("--amount", required=True, type=float)
+    p_use.add_argument("--note", default="")
+    p_mon = sub.add_parser("executor-monitor")
+    p_mon.add_argument("--executor", required=True)
+    p_mon.add_argument("--budget", type=float, default=60.0,
+                       help="seconds for this pass; run again to continue (stateless, no loop)")
+    p_usum = sub.add_parser("executor-usage-summary")
+    p_usum.add_argument("--executor", required=True)
     args = parser.parse_args(argv)
     runner = Runner(args.skill_root, mode=args.mode)
+    if args.command == "executors" or args.command.startswith("executor-"):
+        return runner.executor_command(args)
     if args.command == "create":
         return runner.create(args.topic, args.project_id, args.mode)
     if args.command == "advance":
         return runner.advance(args.project_id, args.reply_file, args.site)
     if args.command == "resume":
         return runner.resume(args.project_id)
+    if args.command == "recover":
+        return runner.recover(args.project_id, args.ledger_seq, args.content_file)
     if args.command == "record-send":
         return runner.record_send(args.project_id, args.message_id,
                                   args.outcome, args.content_file)

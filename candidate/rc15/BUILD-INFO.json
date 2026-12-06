@@ -1,0 +1,38 @@
+{
+  "branch": "kiro/rc15-devtools-executor",
+  "changes_since_freeze": "documentation, deterministic ZIP tooling, acceptance tooling only; no change under executors/, orchestrator/, approvals/, transport/, install/uninstall, protocol/, windows_e2e_test/",
+  "ci_for_freeze_commit": {
+    "conclusion": "success",
+    "jobs": "12/12 success",
+    "note": "GitHub Actions; not a user-machine acceptance",
+    "run": 47012589697
+  },
+  "core_tests_inside_built_directory": {
+    "errors": 0,
+    "failures": 0,
+    "run": 370,
+    "skip_reason": "tests that need a Git checkout (.git); the built directory has none",
+    "skipped": 8
+  },
+  "deterministic_rebuild_identical": true,
+  "executors_default": "disabled",
+  "freeze_commit": "1d84bba2c0e34b10881313630ee4bcf9fecf4386",
+  "host_exe_sha256": "0e6a9748685d48e435a7f07775bdb9ba020f1348661a154b9276e3bc37bf36de",
+  "manifest_file_count": 120,
+  "manifest_total_bytes": 1798853,
+  "not_in_package": [
+    "experimental/",
+    "candidate/",
+    ".git",
+    ".github",
+    ".gitattributes",
+    ".gitignore"
+  ],
+  "source_commit": "b156d5b9d2b5c69021b5068bacd9bc81e663f327",
+  "source_tree": "1f3285609da7be1734d13333928443420d72f33a",
+  "status": "RC15 CANDIDATE - HOLD - NOT A RELEASE - NOT WINDOWS-ACCEPTED",
+  "zip_bytes": 589769,
+  "zip_entries": 121,
+  "zip_name": "rc15-candidate-b156d5b.zip",
+  "zip_sha256": "6a1860bad80c42a54740f3a18d165d51faf02e1f641e823177e80a5587338280"
+}

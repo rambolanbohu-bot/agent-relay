@@ -1,0 +1,32 @@
+package: /projects/sandbox/agent-relay
+== 1. correct recovery record with turn_number 99, then the correct turn
+   resume_after_99  (1, 'manual_recovery_required')
+   resume           (0, 'resumed')
+   send_turn        3
+   read_turn        4
+   ledger_messages  [(1, 'sent', 'RC15-V-ROUND-1'), (99, 'received', 'SYNTH-V-REPLY-1'), (2, 'received', 'SYNTH-V-REPLY-1'), (3, 'sent', 'RC15-V-ROUND-2'), (4, 'received', 'SYNTH-V-REPLY-2')]
+   effective        [(1, 'sent', 'RC15-V-ROUND-1'), (2, 'received', 'SYNTH-V-REPLY-1'), (3, 'sent', 'RC15-V-ROUND-2'), (4, 'received', 'SYNTH-V-REPLY-2')]
+   rejected         [('m-rec-turn99', 'wrong_turn')]
+== 2. incorrect recovery (wrong content), then correct recovery
+   resume           (0, 'resumed')
+   send_turn        3
+   read_turn        4
+   ledger_messages  [(1, 'sent', 'RC15-V-ROUND-1'), (2, 'received', 'SYNTH-WRONG'), (2, 'received', 'SYNTH-V-REPLY-1'), (3, 'sent', 'RC15-V-ROUND-2'), (4, 'received', 'SYNTH-V-REPLY-2')]
+   effective        [(1, 'sent', 'RC15-V-ROUND-1'), (2, 'received', 'SYNTH-V-REPLY-1'), (3, 'sent', 'RC15-V-ROUND-2'), (4, 'received', 'SYNTH-V-REPLY-2')]
+   rejected         [('m-rec-bad', 'wrong_content')]
+== 4a. consumed record altered on disk, recovery matches the altered content
+   resume           (1, 'manual_recovery_required')
+   send_turn        None
+   read_turn        None
+   ledger_messages  [(1, 'sent', 'RC15-V-ROUND-1'), (2, 'received', 'SYNTH-ALTERED-CONSUMED')]
+   effective        [(1, 'sent', 'RC15-V-ROUND-1')]
+   rejected         [('m-rec-altered', 'consumption_integrity_failed')]
+   verify_log_ok    False
+== 4b. recovery line whose stored content hash does not match its content
+   resume           (1, 'manual_recovery_required')
+   send_turn        None
+   read_turn        None
+   ledger_messages  [(1, 'sent', 'RC15-V-ROUND-1'), (2, 'received', 'SYNTH-V-REPLY-1')]
+   effective        [(1, 'sent', 'RC15-V-ROUND-1')]
+   rejected         [('m-rec-badhash', 'message_integrity_failed')]
+   verify_log_ok    False

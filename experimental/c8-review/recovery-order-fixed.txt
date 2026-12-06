@@ -1,0 +1,11 @@
+test_V11a_confirmed_send_then_consumed_reply (__main__.RecoveryOrderTests.test_V11a_confirmed_send_then_consumed_reply) ... ok
+test_V11b_consumed_reply_then_confirmed_send (__main__.RecoveryOrderTests.test_V11b_consumed_reply_then_confirmed_send) ... ok
+test_V11c_event_order_not_send_intent_order (__main__.RecoveryOrderTests.test_V11c_event_order_not_send_intent_order) ... ok
+test_V12_order_cannot_be_established (__main__.RecoveryOrderTests.test_V12_order_cannot_be_established) ... ok
+test_V08_several_items_in_sequence_and_round_limit (__main__.RecoveryCommandTests.test_V08_several_items_in_sequence_and_round_limit) ... ok
+test_G07_older_consumption_not_hidden_by_newer_transaction (__main__.RecoveryGateTests.test_G07_older_consumption_not_hidden_by_newer_transaction) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.668s
+
+OK

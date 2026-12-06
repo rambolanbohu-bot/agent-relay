@@ -1,0 +1,163 @@
+{
+  "environment": "real Chrome (headless test profile) + official chrome-devtools-mcp 1.15.0; SYNTHETIC local chat pages, not real AI sites",
+  "post_without_token": 403,
+  "start_before_connect": "not_connected",
+  "connect": {
+    "ok": true
+  },
+  "start_s": 2.0,
+  "forwards": {
+    "ChatGPT->Muse": 3,
+    "Muse->ChatGPT": 3
+  },
+  "slow_delivery": {
+    "to": {
+      "agent-ef9035": "delivered",
+      "agent-72ea6e": "delivered"
+    },
+    "reconciled": [
+      [
+        "sent",
+        "verified automatically in the chat"
+      ],
+      [
+        "sent",
+        "verified automatically in the chat"
+      ]
+    ],
+    "user_asked": false,
+    "delivery_log": [
+      [
+        "unconfirmed_after_3s",
+        "no_new_user_turn"
+      ],
+      [
+        "unconfirmed_after_3s",
+        "no_new_user_turn"
+      ],
+      [
+        "auto_verify:sent",
+        "exact"
+      ],
+      [
+        "auto_verify:undecided",
+        "no_new_user_turn_composer_empty"
+      ],
+      [
+        "auto_verify:sent",
+        "exact"
+      ]
+    ]
+  },
+  "human_broadcast_to": {
+    "agent-ef9035": "delivered",
+    "agent-72ea6e": "delivered"
+  },
+  "human_mention_to": {
+    "agent-72ea6e": "delivered"
+  },
+  "attachment_status": {
+    "ChatGPT": {
+      "F1f75b2e7": "sent"
+    },
+    "Muse": {
+      "F1f75b2e7": "sent"
+    }
+  },
+  "ais_saw_attachment": [
+    "ChatGPT",
+    "Muse"
+  ],
+  "pause": {
+    "status": "paused",
+    "new_submits_while_paused": 0,
+    "states": {
+      "ChatGPT": "queued",
+      "Muse": "queued"
+    }
+  },
+  "host_now": "Muse",
+  "artifacts": [
+    [
+      "final",
+      1,
+      "Muse",
+      false
+    ]
+  ],
+  "latency": {
+    "forwards": 18,
+    "p95_s": 0.0,
+    "max_s": 0.0,
+    "delivered_p95_s": 7.12,
+    "delivered_max_s": 8.31
+  },
+  "duplicate_deliveries": 0,
+  "items_delivered_twice": [],
+  "bindings_followed": {
+    "agent-ef9035": "/c/conv-mp4ech",
+    "agent-72ea6e": "/chat/conv-ckfjsn"
+  },
+  "chat_matches_pages": {
+    "ChatGPT": {
+      "page_replies": 12,
+      "chat_replies": 12,
+      "equal": true,
+      "page_user_turns": 12,
+      "ledger_sends": 12
+    },
+    "Muse": {
+      "page_replies": 9,
+      "chat_replies": 9,
+      "equal": true,
+      "page_user_turns": 9,
+      "ledger_sends": 9
+    }
+  },
+  "privacy_markers_in_ledger": [],
+  "mcp_tools_used": [
+    "evaluate_script",
+    "list_pages",
+    "new_page",
+    "press_key",
+    "take_snapshot",
+    "upload_file"
+  ],
+  "model_read": {
+    "ChatGPT": {
+      "model": "即时",
+      "expected": "Instant",
+      "ok": true
+    }
+  },
+  "focus_audit": {
+    "entries": 4,
+    "became_visible_after": [
+      "new_page"
+    ],
+    "new_tabs": [
+      null,
+      "visible",
+      null,
+      "visible"
+    ]
+  },
+  "discover": {
+    "ChatGPT": "ready",
+    "Muse": "ready"
+  },
+  "search": true,
+  "after_restart": {
+    "status": "ended",
+    "messages": 29,
+    "artifacts": 1,
+    "profiles": 2
+  },
+  "continued_same_chats": {
+    "ChatGPT": "verified",
+    "Muse": "verified"
+  },
+  "disconnect": {
+    "ok": true
+  }
+}

@@ -1,0 +1,254 @@
+{
+  "baseline": {
+    "at": "2026-12-03T02:06:33Z",
+    "official_main": "860801d3da6c72ecd42fba56509a3684cd4b2990",
+    "poc_main": "a4d0d18768cfef057c34e35f94444a9cf502b53d"
+  },
+  "log": [
+    {
+      "at": "2026-12-03T02:06:33Z",
+      "event": "baseline",
+      "official_main": "860801d3da6c72ecd42fba56509a3684cd4b2990",
+      "poc_main": "a4d0d18768cfef057c34e35f94444a9cf502b53d",
+      "t": "2026-12-03T02:06:33Z"
+    },
+    {
+      "event": "preflight",
+      "ok": true,
+      "t": "2026-12-03T02:06:35Z"
+    },
+    {
+      "event": "issue_opened",
+      "how": "label",
+      "issue": 1,
+      "t": "2026-12-03T02:06:44Z",
+      "task": "POC-API-LABEL",
+      "with_label": true
+    },
+    {
+      "comments": 1,
+      "event": "observed",
+      "events": 1,
+      "issue": 1,
+      "prs": 0,
+      "state": "open",
+      "t": "2026-12-03T02:07:18Z"
+    },
+    {
+      "comments": 1,
+      "event": "observed",
+      "events": 1,
+      "issue": 1,
+      "prs": 1,
+      "state": "open",
+      "t": "2026-12-03T02:07:34Z"
+    },
+    {
+      "event": "issue_opened",
+      "how": "comment",
+      "issue": 3,
+      "t": "2026-12-03T02:08:03Z",
+      "task": "POC-API-COMMENT",
+      "with_label": false
+    },
+    {
+      "event": "api_comment_posted",
+      "issue": 3,
+      "t": "2026-12-03T02:08:05Z"
+    },
+    {
+      "comments": 1,
+      "event": "observed",
+      "events": 0,
+      "issue": 3,
+      "prs": 1,
+      "state": "open",
+      "t": "2026-12-03T02:08:44Z"
+    },
+    {
+      "event": "issue_opened",
+      "how": "manual",
+      "issue": 4,
+      "t": "2026-12-03T02:09:10Z",
+      "task": "POC-MANUAL-LABEL",
+      "with_label": false
+    },
+    {
+      "comments": 1,
+      "event": "observed",
+      "events": 0,
+      "issue": 3,
+      "prs": 1,
+      "state": "open",
+      "t": "2026-12-03T02:09:14Z"
+    },
+    {
+      "event": "api_label_added",
+      "issue": 4,
+      "t": "2026-12-03T02:09:28Z"
+    },
+    {
+      "event": "issue_opened",
+      "how": "manual",
+      "issue": 5,
+      "t": "2026-12-03T02:09:29Z",
+      "task": "POC-MANUAL-LABEL-2",
+      "with_label": false
+    },
+    {
+      "comments": 1,
+      "event": "observed",
+      "events": 1,
+      "issue": 4,
+      "prs": 1,
+      "state": "open",
+      "t": "2026-12-03T02:09:58Z"
+    },
+    {
+      "comments": 1,
+      "event": "observed",
+      "events": 1,
+      "issue": 1,
+      "prs": 2,
+      "state": "open",
+      "t": "2026-12-03T02:10:50Z"
+    },
+    {
+      "comments": 1,
+      "event": "observed",
+      "events": 0,
+      "issue": 3,
+      "prs": 2,
+      "state": "open",
+      "t": "2026-12-03T02:10:54Z"
+    },
+    {
+      "comments": 1,
+      "event": "observed",
+      "events": 1,
+      "issue": 4,
+      "prs": 2,
+      "state": "open",
+      "t": "2026-12-03T02:10:58Z"
+    },
+    {
+      "comments": 0,
+      "event": "observed",
+      "events": 0,
+      "issue": 5,
+      "prs": 2,
+      "state": "open",
+      "t": "2026-12-03T02:11:02Z"
+    },
+    {
+      "event": "api_comment_posted",
+      "issue": 3,
+      "t": "2026-12-03T02:11:16Z",
+      "text": "/kiro please start this task"
+    },
+    {
+      "comments": 2,
+      "event": "observed",
+      "events": 0,
+      "issue": 3,
+      "prs": 2,
+      "state": "open",
+      "t": "2026-12-03T02:12:00Z"
+    },
+    {
+      "comments": 1,
+      "event": "observed",
+      "events": 1,
+      "issue": 1,
+      "prs": 2,
+      "state": "open",
+      "t": "2026-12-03T02:12:19Z"
+    },
+    {
+      "comments": 1,
+      "event": "observed",
+      "events": 1,
+      "issue": 4,
+      "prs": 2,
+      "state": "open",
+      "t": "2026-12-03T02:12:24Z"
+    },
+    {
+      "event": "api_label_added",
+      "issue": 4,
+      "t": "2026-12-03T02:12:26Z"
+    },
+    {
+      "event": "api_comment_posted",
+      "issue": 1,
+      "t": "2026-12-03T02:12:27Z",
+      "text": "/kiro"
+    },
+    {
+      "comments": 2,
+      "event": "observed",
+      "events": 1,
+      "issue": 1,
+      "prs": 2,
+      "state": "open",
+      "t": "2026-12-03T02:13:16Z"
+    },
+    {
+      "comments": 1,
+      "event": "observed",
+      "events": 1,
+      "issue": 4,
+      "prs": 2,
+      "state": "open",
+      "t": "2026-12-03T02:13:21Z"
+    },
+    {
+      "event": "final_check",
+      "official_main_unchanged": true,
+      "poc_main_unchanged": true,
+      "t": "2026-12-03T02:13:32Z"
+    },
+    {
+      "comments": 2,
+      "event": "observed",
+      "events": 1,
+      "issue": 1,
+      "prs": 2,
+      "state": "open",
+      "t": "2026-12-03T02:13:37Z"
+    },
+    {
+      "comments": 2,
+      "event": "observed",
+      "events": 0,
+      "issue": 3,
+      "prs": 2,
+      "state": "open",
+      "t": "2026-12-03T02:13:41Z"
+    },
+    {
+      "comments": 1,
+      "event": "observed",
+      "events": 1,
+      "issue": 4,
+      "prs": 2,
+      "state": "open",
+      "t": "2026-12-03T02:13:45Z"
+    },
+    {
+      "comments": 0,
+      "event": "observed",
+      "events": 0,
+      "issue": 5,
+      "prs": 2,
+      "state": "open",
+      "t": "2026-12-03T02:13:49Z"
+    },
+    {
+      "event": "final_check",
+      "official_main_unchanged": true,
+      "poc_main_unchanged": true,
+      "t": "2026-12-03T02:15:10Z"
+    }
+  ]
+}

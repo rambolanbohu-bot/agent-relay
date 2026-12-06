@@ -125,16 +125,28 @@ def uninstall(dest_dir, registry, keep_state=False, backup_dir=None,
             "backup_dir": backup_dir if keep_state else None}
 
 
+def _tolerate_console_encoding():
+    """A legacy Windows console code page (cp1252/cp437) cannot encode the
+    Chinese messages. Replace unencodable characters instead of crashing:
+    the install PIN is ASCII digits and must always be shown."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Agent Relay Skill uninstaller (Windows)")
     parser.add_argument("--dest", default=None,
                         help="installed skill folder (default: "
-                             "%USERPROFILE%\\agent-relay-skill)")
+                             "%%USERPROFILE%%\\agent-relay-skill)")
     parser.add_argument("--keep-state", action="store_true",
                         help="back up discussion state to the Desktop first")
     parser.add_argument("--non-interactive", action="store_true")
     args = parser.parse_args(argv)
+    _tolerate_console_encoding()
     dest = args.dest or default_dest()
     if os.name != "nt":
         print("uninstall.py: 本卸载器只在 Windows 上写注册表；"

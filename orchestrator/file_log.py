@@ -194,8 +194,11 @@ def append_record(log_path, record):
 
 
 def send_intent(log_path, project_id, message_id, nonce,
-                content_hash=None, content_len=None):
-    """Step 1 of the send transaction: record the intent BEFORE sending."""
+                content_hash=None, content_len=None, extra=None):
+    """Step 1 of the send transaction: record the intent BEFORE sending.
+
+    ``extra`` (RC15 executors) adds fields to the SAME record, so they are
+    written atomically with the intent; it can never override a core field."""
     if not message_id or not nonce:
         raise ValueError("send_intent requires message_id and nonce")
     record = {
@@ -209,6 +212,10 @@ def send_intent(log_path, project_id, message_id, nonce,
         record["content_sha256"] = content_hash
     if content_len is not None:
         record["content_len"] = content_len
+    for key, value in (extra or {}).items():
+        if key in record or key in ("seq", "ts", "content", "content_sha256", "content_len"):
+            raise ValueError("send_intent extra field not allowed: %r" % key)
+        record[key] = value
     return append_record(log_path, record)
 
 
@@ -326,13 +333,208 @@ def reconcile(log_path, verify_fn=None):
     return result
 
 
+def _integrity_ok(rec):
+    """The stored content hash and length match the stored content."""
+    content = rec.get("content")
+    return isinstance(content, str) and rec.get("content_sha256") == _content_hash(content) \
+        and rec.get("content_len") == len(content)
+
+
+def sender_for_origin(origin):
+    """The sender a reply from this page origin has (as the adapter derives it)."""
+    origin = origin or ""
+    return "chatgpt" if "chatgpt.com" in origin else "muse" if "muse.ai" in origin else None
+
+
+SENT_MESSAGE_SENDER = "muse"   # run.py records every sent message as the Muse session's
+
+
+MULTI_SENT_SENDER = "relay"   # multi-agent projects (relay_app): the relay sends, each agent replies
+
+
+def _expected_sender(key, item):
+    if item.get("_multi"):
+        # relay_app projects (engine "multi"): a reply's sender is the agent it came from
+        # (the send's site is the agent id); every sent message is the relay's
+        return item.get("site") if key[0] == "consumption" else MULTI_SENT_SENDER
+    return sender_for_origin(item.get("_origin")) if key[0] == "consumption" else SENT_MESSAGE_SENDER
+
+
+def project_view(records, project_id):
+    """RC15 candidate 8: the effective transcript and the recovery gate of a project,
+    from ONE replay of the append-only ledger in order.
+
+    For a collaboration project (one with a kind="project" record):
+    - every final consumption (adapter_op read_latest, status ok, detail
+      "final:<send nonce>") and every confirmed send (send_success, or
+      send_reconciled "sent") of the project, on any site, opens an item;
+    - a message becomes EFFECTIVE (part of the transcript, counted in turns) only
+      if it closes an open item: its stored hash/length match its content, it
+      names the item (received: read_nonce; sent: send_nonce or message_id), and
+      received: same reply_to_nonce and origin, the sender of that origin, content
+      hash equal to the consumed content's; sent: sender "muse", content hash equal
+      to the send's; and its turn_number is
+      exactly the last effective turn + 1. A consumption whose own stored hash or
+      length does not match its content can never be closed;
+    - any other message is REJECTED (kept in the ledger as audit history, not
+      effective): wrong reference, content, origin or turn, integrity failure,
+      a duplicate of an item already closed, or any message while an item is
+      open that it does not close. Only a message without any reference, written
+      while nothing is open, is accepted as before (older ledgers).
+    The items still open are the blockers. Everything returned is content-free
+    except "effective" (the message records themselves). Records are never
+    modified. Items must be closed in event order (the order of the final
+    consumption or of the send confirmation in the ledger): a message for any
+    item but the earliest open one is rejected (out_of_order); if the ledger's
+    sequence numbers do not establish that order, nothing can be closed
+    (recovery_order_unknown). A project without a project record is returned
+    unchanged."""
+    msgs = [r for r in records if r.get("kind") == "message" and r.get("project_id") == project_id]
+    if not project_id or not any(r.get("kind") == "project" and r.get("project_id") == project_id
+                                 for r in records):
+        return {"collaboration": False, "effective": msgs, "rejected": [], "blockers": [],
+                "next_recoverable": None}
+    intents_by_mid, site_of, latest_on_site = {}, {}, {}
+    open_items, closed = {}, set()
+    effective, rejected = [], []
+    turn = 0
+    multi = any(r.get("kind") == "project" and r.get("project_id") == project_id and r.get("engine") == "multi"
+                for r in records)
+    # Recovery order is the authoritative event order: the ledger sequence of the
+    # event that opened each item (final consumption; send_success /
+    # send_reconciled), never the operator's order or the send_intent's. It is
+    # known only while every record carries a strictly increasing seq.
+    prev_seq, order_known = 0, True
+    for rec in records:
+        seq = rec.get("seq")
+        if isinstance(seq, int) and not isinstance(seq, bool) and seq > prev_seq:
+            prev_seq = seq
+        else:
+            order_known = False
+        kind = rec.get("kind")
+        if kind == "send_intent" and rec.get("project_id") == project_id:
+            intents_by_mid[rec.get("message_id")] = rec
+            site_of[rec.get("nonce")] = rec.get("site")
+            latest_on_site[rec.get("site")] = rec.get("nonce")
+        elif kind == "adapter_op" and rec.get("op") == "read_latest" and rec.get("status") == "ok" \
+                and (rec.get("project_id") or "") == project_id \
+                and str(rec.get("detail") or "").startswith("final:"):
+            x = str(rec["detail"])[len("final:"):]
+            ok = _integrity_ok(rec)
+            open_items[("consumption", rec.get("nonce"))] = {
+                "kind": "unrecorded_final_consumption" if ok else "consumption_integrity_failed",
+                "site": site_of.get(x), "read_nonce": rec.get("nonce"), "reply_to_nonce": x,
+                "ledger_seq": rec.get("seq"), "event_seq": rec.get("seq"), "_origin": rec.get("origin"),
+                "_hash": _content_hash(rec["content"]) if ok else None, "_multi": multi}
+        elif kind == "send_success" or (kind == "send_reconciled" and rec.get("status") == "sent"):
+            intent = intents_by_mid.get(rec.get("message_id"))
+            if intent is not None and ("send", intent.get("nonce")) not in closed:
+                # a send without a recorded content hash (older ledger) cannot be
+                # verified, so it can never be closed (like a failed consumption)
+                open_items.setdefault(("send", intent.get("nonce")), {
+                    "kind": "unrecorded_confirmed_send" if intent.get("content_sha256")
+                    else "unverifiable_confirmed_send", "site": intent.get("site"),
+                    "message_id": intent.get("message_id"), "send_nonce": intent.get("nonce"),
+                    "ledger_seq": intent.get("seq"), "event_seq": rec.get("seq"),
+                    "_hash": intent.get("content_sha256"), "_multi": multi})
+        elif kind == "message" and rec.get("project_id") == project_id:
+            key, conflict = None, False
+            if rec.get("status") == "received" and rec.get("read_nonce"):
+                key = ("consumption", rec.get("read_nonce"))
+            elif rec.get("status") == "sent":
+                by_mid = intents_by_mid.get(rec.get("message_id"))
+                if rec.get("send_nonce"):
+                    key = ("send", rec.get("send_nonce"))
+                    # a message_id that is another send's names a different transaction
+                    conflict = by_mid is not None and by_mid.get("nonce") != rec.get("send_nonce")
+                elif by_mid is not None:
+                    key = ("send", by_mid.get("nonce"))
+            item = open_items.get(key) if key else None
+            reason = None
+            if not _integrity_ok(rec):
+                reason = "message_integrity_failed"
+            elif conflict:
+                reason = "conflicting_references"
+            elif item is not None:
+                if item["kind"] in ("consumption_integrity_failed", "unverifiable_confirmed_send"):
+                    reason = item["kind"]
+                elif not order_known:
+                    reason = "recovery_order_unknown"
+                elif key != next(iter(open_items)):  # ordering guard: only the earliest open item
+                    reason = "out_of_order"
+                elif key[0] == "consumption" and rec.get("reply_to_nonce") != item["reply_to_nonce"]:
+                    reason = "wrong_transaction"
+                elif key[0] == "consumption" and rec.get("origin") != item["_origin"]:
+                    reason = "wrong_origin"
+                elif _expected_sender(key, item) is None or rec.get("sender") != _expected_sender(key, item):  # sender check
+                    reason = "wrong_sender"
+                elif item["_hash"] is not None and _content_hash(rec["content"]) != item["_hash"]:  # recovery content check
+                    reason = "wrong_content"
+                elif rec.get("turn_number") != turn + 1:
+                    reason = "wrong_turn"
+            elif key in closed:
+                reason = "duplicate_recovery_record"
+            elif key is not None:
+                reason = "no_matching_record"
+            elif open_items:
+                reason = "project_blocked"
+            if reason:
+                rejected.append({"message_id": rec.get("message_id"), "ledger_seq": rec.get("seq"),
+                                 "reason": reason})
+                continue
+            effective.append(rec)
+            if item is not None:
+                del open_items[key]
+                closed.add(key)
+                turn = rec["turn_number"]
+            elif isinstance(rec.get("turn_number"), int):
+                turn = max(turn, rec["turn_number"])
+    for key, item in open_items.items():
+        item["_latest_on_site"] = key[0] != "consumption" or latest_on_site.get(item["site"]) == item["reply_to_nonce"]
+    scope = list(open_items.values())  # project-wide: every unresolved item of the project
+    blockers = [{k: v for k, v in item.items() if not k.startswith("_")} for item in scope]
+    if blockers and not order_known:
+        blockers.append({"kind": "recovery_order_unknown"})
+    return {"collaboration": True, "effective": effective, "rejected": rejected, "blockers": blockers,
+            # the only item that may be recovered now (blockers are in event order)
+            "next_recoverable": blockers[0]["ledger_seq"] if blockers and order_known else None}
+
+
+def recovery_blockers(records, project_id):
+    """RC15 candidate 8: the project-wide recovery gate (the one authoritative check):
+    the items of project_view() that no effective message has closed. Content-free
+    references; empty when not blocked; standalone use (no project record) is never
+    blocked."""
+    return project_view(records, project_id)["blockers"]
+
+
+def project_recovery_blockers(log_path, project_id):
+    """recovery_blockers() on the ledger file. An unreadable ledger cannot prove
+    that nothing is unresolved: it blocks (ledger_integrity_unknown)."""
+    if not project_id:
+        return []
+    try:
+        records = read_records(log_path)
+    except (ValueError, OSError):
+        return [{"kind": "ledger_integrity_unknown"}]
+    return recovery_blockers(records, project_id)
+
+
 def verify_log(log_path):
     """Recompute hashes; report corrupt / out-of-order / duplicate records."""
-    records = read_records(log_path)
+    try:
+        records = read_records(log_path)
+    except ValueError:
+        # RC15 candidate 7: a record that is not JSON (a torn write) is reported,
+        # not raised: the ledger's integrity cannot be established.
+        return {"records": None, "problems": [{"seq": None, "problem": "unreadable_record"}], "ok": False}
     problems = []
     prev_seq = 0
     seen_message_ids = set()
     seen_nonces = set()
+    # RC15 candidate 7: the final reply of a send transaction is consumed once
+    # (adapter read_latest records detail "final:<send nonce>").
+    seen_finals = set()
     for rec in records:
         if rec.get("seq") != prev_seq + 1:
             problems.append(
@@ -356,6 +558,14 @@ def verify_log(log_path):
                 problems.append({"seq": rec.get("seq"),
                                  "problem": "duplicate_nonce"})
             seen_nonces.add(rec["nonce"])
+        detail = rec.get("detail")
+        if rec.get("kind") == "adapter_op" and rec.get("op") == "read_latest" and \
+                rec.get("status") == "ok" and isinstance(detail, str) and detail.startswith("final:"):
+            key = (rec.get("project_id") or "", detail)
+            if key in seen_finals:
+                problems.append({"seq": rec.get("seq"),
+                                 "problem": "duplicate_final_consumption"})
+            seen_finals.add(key)
     return {"records": len(records), "problems": problems,
             "ok": len(problems) == 0}
 

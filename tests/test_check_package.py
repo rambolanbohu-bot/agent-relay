@@ -76,12 +76,52 @@ def _zip_tree(root, zip_path):
                 zf.write(full, os.path.relpath(full, root))
 
 
+def _real_release_dir():
+    """The directory a release is judged on.
+
+    Inside an extracted release (no .git) that is the package itself.
+    Inside a Git source checkout it is a clean directory built from the
+    committed tree by build_dist.py: a source checkout is not a release
+    (it holds .git, CI files, experimental code), so it is never checked
+    directly and nothing is excluded to make it pass.
+    Returns (dir, cleanup) where cleanup may be None.
+    """
+    if not os.path.exists(os.path.join(PKG, ".git")):
+        return PKG, None
+    import build_dist
+    tmp = tempfile.TemporaryDirectory()
+    out = os.path.join(tmp.name, "dist")
+    build_dist.build(PKG, "HEAD", out)
+    return out, tmp
+
+
 class TestCheckPackage(unittest.TestCase):
     def test_real_package_dir_passes(self):
-        """The actual RC4 package directory must pass the check —
-        this is the gate the corrected delivery is built on."""
-        errors = check_package.check_dir(PKG)
-        self.assertEqual(errors, [])
+        """The real release content must pass the check: the package
+        directory itself, or a clean directory built from the Git tree."""
+        pkg, tmp = _real_release_dir()
+        try:
+            self.assertEqual(check_package.check_dir(pkg), [])
+        finally:
+            if tmp:
+                tmp.cleanup()
+
+    def test_source_checkout_is_not_accepted_as_a_release(self):
+        """A directory holding .git / experimental / CI files must FAIL;
+        the check is not relaxed to tolerate a source tree."""
+        with tempfile.TemporaryDirectory() as tmp:
+            _fake_tree(tmp)
+            for rel in (".git/HEAD", "experimental/x.py", ".github/workflows/ci.yml",
+                        ".gitattributes"):
+                path = os.path.join(tmp, *rel.split("/"))
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w") as f:
+                    f.write("x")
+            errors = check_package.check_dir(tmp)
+            for rel in (".git/HEAD", "experimental/x.py", ".github/workflows/ci.yml",
+                        ".gitattributes"):
+                self.assertTrue(any(rel in e and "must not be in a release" in e
+                                    for e in errors), rel)
 
     def test_complete_fake_tree_passes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -210,12 +250,17 @@ class TestCheckPackage(unittest.TestCase):
                                 for e in errors))
 
     def test_cli_passes_on_real_package(self):
-        proc = subprocess.run(
-            [sys.executable,
-             os.path.join(HERE, "check_package.py"), "--dir", PKG],
-            capture_output=True, encoding="utf-8", timeout=30)
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("PACKAGE CHECK PASSED", proc.stdout)
+        pkg, tmp = _real_release_dir()
+        try:
+            proc = subprocess.run(
+                [sys.executable,
+                 os.path.join(HERE, "check_package.py"), "--dir", pkg],
+                capture_output=True, encoding="utf-8", timeout=60)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("PACKAGE CHECK PASSED", proc.stdout)
+        finally:
+            if tmp:
+                tmp.cleanup()
 
     def test_cli_fails_loudly_on_incomplete_package(self):
         with tempfile.TemporaryDirectory() as tmp:

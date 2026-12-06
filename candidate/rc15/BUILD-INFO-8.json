@@ -1,0 +1,105 @@
+{
+  "approval": "ChatGPT Plus and ChatGPT Business: APPROVE PREBUILD of d792db57efec7ecc9bc0b8661393edb458db07c6 (Business 97/100, P0 0, P1 0, P2 1: documented experimental CI identity pins)",
+  "approved_source_commit": "d792db57efec7ecc9bc0b8661393edb458db07c6",
+  "branch": "kiro/rc15-candidate-8",
+  "build_environment": {
+    "command": "PYTHONDONTWRITEBYTECODE=1 python3 tests/build_dist.py --tree d792db57efec7ecc9bc0b8661393edb458db07c6 --out <dir> --zip <zip>",
+    "git": "2.50.1",
+    "os": "Linux 6.1 (Kiro sandbox), x86_64",
+    "python": "3.11.15",
+    "working_directory": "fresh local clone, detached at the approved SHA, clean (0 changes); the build reads Git blobs of that tree"
+  },
+  "ci_for_build_commit": {
+    "experimental_jobs": "2 failed by design (ubuntu, windows): the 3 Candidate 7 identity pins of the acceptance tools (package differs from the C7 build commit; W0 package_unchanged_since_build; repository extension 1.0.8, not 1.0.7). Documented P2; re-pinned by the Candidate 8 acceptance-tools commit",
+    "first_attempt": true,
+    "note": "GitHub Actions; not a user-machine acceptance",
+    "product_jobs": "15/15 success (core batches 1-4 on ubuntu and windows, windows single process, clean release directory x2, real Chrome x2, repeat under load x2); windows batch 4: 35/35 test_recovery_gate ok",
+    "run": 47471309061
+  },
+  "core_tests_inside_built_directory": {
+    "errors": 0,
+    "failures": 0,
+    "run": 579,
+    "skip_reason": "8 need a Git checkout; 21 opt-in real-Chrome tests; 9 positive controls need earlier candidate ZIPs (not in a release directory)",
+    "skipped": 38,
+    "tracebacks_in_output": 0
+  },
+  "deterministic_rebuild_identical": true,
+  "diff_from_candidate_7": {
+    "added": 1,
+    "changed": 17,
+    "file": "DIFF-7-TO-8.txt",
+    "removed": 0
+  },
+  "executors_default": "disabled",
+  "extension": {
+    "action_popup": "popup.html",
+    "host_permissions": [
+      "https://chatgpt.com/*",
+      "https://muse.ai/*"
+    ],
+    "id": "jeelmedmciafjnfdpnjgbgipplcddhka",
+    "permissions": [
+      "nativeMessaging",
+      "storage",
+      "tabs"
+    ],
+    "version": "1.0.8",
+    "version_name": "RC15-candidate-8"
+  },
+  "extension_key_unchanged_from_candidate_7": true,
+  "fixes": [
+    "project-wide recovery gate (file_log.project_view / recovery_blockers): an unresolved final-reply consumption or a confirmed send without its message, on any site, blocks advance, send, read and resume of the collaboration project; enforced at run.py advance/resume and in Adapter.send/read_latest (before any command and atomically under the transaction lock); standalone adapter use not gated",
+    "per-project orchestrator lock (project -> transaction -> ledger lock order); no spurious pause by an in-progress reader",
+    "recovery integrity: only a message that exactly closes the earliest open item (references, direction, sender, origin, recomputed content hash, intact stored hash/length, next effective turn) counts; rejected records stay as audit history only; unverifiable sends and conflicting references never close; items recovered in authoritative event order; unknown order stops safely",
+    "run.py recover --project-id --ledger-seq [--content-file]: explicit operator recovery deriving every field from the ledger, under the project lock, content-free recovery_rejected audit events",
+    "test-only: tests/test_local_page.py imports time before the wait loop"
+  ],
+  "freeze_commit": "d792db57efec7ecc9bc0b8661393edb458db07c6",
+  "host_exe_sha256": "0e6a9748685d48e435a7f07775bdb9ba020f1348661a154b9276e3bc37bf36de",
+  "host_exe_unchanged_from_candidate_7": true,
+  "manifest_copy": "MANIFEST-8.json",
+  "manifest_file_count": 147,
+  "manifest_total_bytes": 2472615,
+  "mcp_evidence_authority": "none",
+  "mcp_required_for_customers": false,
+  "native_host_name_for_acceptance": "com.agentrelay.host.rc15h",
+  "native_host_py_unchanged_from_candidate_7": true,
+  "new_permissions": [],
+  "not_in_package": [
+    "experimental/",
+    "candidate/",
+    ".git",
+    ".github",
+    ".gitattributes",
+    ".gitignore"
+  ],
+  "packaging_metadata_changes": "none: the approved source already carries extension 1.0.8 / RC15-candidate-8; build commit = approved source commit",
+  "poc_verified": false,
+  "real_chrome_not_verified": [
+    "real ChatGPT / Muse pages (W15, W16)",
+    "whether Muse can show another chat under the same URL (UAT-06)",
+    "extension reload in real Chrome (UAT-08)",
+    "real Native Host browser scenarios on Windows (they run on Linux only)",
+    "recovery gate with a real browser (tests use a synthetic host)"
+  ],
+  "software": {
+    "chrome_devtools_mcp": "1.15.0 (diagnostics only; not needed by customers)",
+    "node": "^20.19.0 || ^22.12.0 || >=23 (JS tests, diagnostics)",
+    "python": "3.11+",
+    "third_party_python_packages": "none"
+  },
+  "source_commit": "d792db57efec7ecc9bc0b8661393edb458db07c6",
+  "source_tree": "fa4810cd6dbf671a66a4ae17553a11747cdd6ab5",
+  "status": "RC15 CANDIDATE 8 - BUILT - READY FOR INDEPENDENT WINDOWS ACCEPTANCE - HOLD - NOT A RELEASE - NOT WINDOWS-ACCEPTED - PRODUCTION RELEASE HOLD",
+  "supersedes": {
+    "history": "candidate 7 blocked from customer acceptance: run.py recovery bypasses (reply_file send before the recovery check, site-only scope, resume unchecked, newer send_intent hides an older consumption)",
+    "kept": true,
+    "zip_name": "rc15-candidate-7-29e7e78.zip",
+    "zip_sha256": "c2c73a5b6ff5932e157e79303d62abed32508aa432e14c8d95c6f59a51380690"
+  },
+  "zip_bytes": 788706,
+  "zip_entries": 148,
+  "zip_name": "rc15-candidate-8-d792db5.zip",
+  "zip_sha256": "0a24f8cf457ef11faed34efa0cbdefc91ce280e8a7de8b047b32dc8b183d90f0"
+}

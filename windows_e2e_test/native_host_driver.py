@@ -223,7 +223,11 @@ class Driver:
         # 3. send: message id / ACK — the forwarded envelope keeps id
         #    and message_id intact.
         t0 = time.time()
+        # Candidate 5: the host dispatches a send only with a nonce and a
+        # fresh issued_at (older commands are refused, never replayed).
         self._append_inbox({"id": "e2e-send-1", "type": "send",
+                            "nonce": "n-send-%d" % int(time.time() * 1000),
+                            "issued_at": time.time(),
                             "message_id": "msg-e2e-1",
                             "content": "E2E test message",
                             "auth": self.secret})

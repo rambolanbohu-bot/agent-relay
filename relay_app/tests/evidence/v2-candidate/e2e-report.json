@@ -1,0 +1,105 @@
+{
+  "environment": "real Chrome (headless test profile) + official chrome-devtools-mcp 1.15.0; SYNTHETIC local chat pages, not real AI sites",
+  "post_without_token": 403,
+  "start_before_connect": "not_connected",
+  "connect": {
+    "ok": true
+  },
+  "start_s": 0.7,
+  "forwards": {
+    "ChatGPT->Muse": 3,
+    "Muse->ChatGPT": 3
+  },
+  "human_broadcast_to": {
+    "agent-a8a927": "delivered",
+    "agent-afe478": "delivered"
+  },
+  "human_mention_to": {
+    "agent-afe478": "delivered"
+  },
+  "attachment_status": {
+    "ChatGPT": {
+      "F4e9b2ff6": "sent"
+    },
+    "Muse": {
+      "F4e9b2ff6": "sent"
+    }
+  },
+  "ais_saw_attachment": [
+    "ChatGPT",
+    "Muse"
+  ],
+  "pause": {
+    "status": "paused",
+    "new_submits_while_paused": 0,
+    "states": {
+      "ChatGPT": "queued",
+      "Muse": "queued"
+    }
+  },
+  "host_now": "Muse",
+  "artifacts": [
+    [
+      "final",
+      1,
+      "Muse",
+      false
+    ]
+  ],
+  "latency": {
+    "forwards": 15,
+    "p95_s": 0.0,
+    "max_s": 0.0,
+    "delivered_p95_s": 5.22,
+    "delivered_max_s": 5.26
+  },
+  "duplicate_deliveries": 0,
+  "items_delivered_twice": [],
+  "bindings_followed": {
+    "agent-a8a927": "/c/conv-b6go8v",
+    "agent-afe478": "/chat/conv-u69zuw"
+  },
+  "chat_matches_pages": {
+    "ChatGPT": {
+      "page_replies": 10,
+      "chat_replies": 10,
+      "equal": true,
+      "page_user_turns": 10,
+      "ledger_sends": 10
+    },
+    "Muse": {
+      "page_replies": 8,
+      "chat_replies": 8,
+      "equal": true,
+      "page_user_turns": 8,
+      "ledger_sends": 8
+    }
+  },
+  "privacy_markers_in_ledger": [],
+  "mcp_tools_used": [
+    "evaluate_script",
+    "list_pages",
+    "new_page",
+    "press_key",
+    "take_snapshot",
+    "upload_file"
+  ],
+  "discover": {
+    "ChatGPT": "ready",
+    "Muse": "ready"
+  },
+  "search": true,
+  "after_restart": {
+    "status": "ended",
+    "messages": 25,
+    "artifacts": 1,
+    "profiles": 2
+  },
+  "continued_same_chats": {
+    "ChatGPT": "ok",
+    "Muse": "ok"
+  },
+  "disconnect": {
+    "ok": true
+  }
+}

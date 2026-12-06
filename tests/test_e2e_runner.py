@@ -21,13 +21,13 @@ invariants on Linux with a fake ops object (no Windows, no Chrome):
 The real Windows run is ATTEMPT-10.
 """
 
+import contextlib
 import json
 import os
 import shutil
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PKG = os.path.dirname(HERE)
@@ -51,6 +51,21 @@ def _script_name(cmd):
         if part.endswith(".py"):
             return os.path.basename(part)
     return ""
+
+
+@contextlib.contextmanager
+def _env_key(key, value):
+    """Set ONE environment variable for the block and restore exactly that key."""
+    missing = object()
+    saved = os.environ.get(key, missing)
+    os.environ[key] = value
+    try:
+        yield
+    finally:
+        if saved is missing:
+            del os.environ[key]
+        else:
+            os.environ[key] = saved
 
 
 class StatefulFakeOps(FakeOps):
@@ -322,8 +337,12 @@ class TestFailFast(RunnerTestBase):
                          {"extension_id": e2e_runner.EXTENSION_ID})
 
     def test_real_ops_captures_non_ascii_stage_output(self):
+        # The parent looks like a cp1252 console; RealOps must still hand its child
+        # UTF-8. Only this one key is set and restored: patching the whole mapping would
+        # clear and re-add EVERY variable, and on Windows that dropped empty-valued
+        # ones (GIT_CONFIG_VALUE_0="") for every later child process (RC15 W1).
         with tempfile.TemporaryFile(mode="w+b") as log:
-            with patch.dict(os.environ, {"PYTHONIOENCODING": "cp1252"}):
+            with _env_key("PYTHONIOENCODING", "cp1252"):
                 code = e2e_runner.RealOps().run(
                     [sys.executable, "-c", "print(chr(0x4E2D))"], log)
             self.assertEqual(code, EXIT_OK)

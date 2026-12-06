@@ -1,0 +1,14 @@
+== V tests against 51f6dca (git worktree, its own run.py / adapter.py / file_log.py)
+test_V01_wrong_turn_rejected_then_correct_turn                 FAILED | AssertionError: Tuples differ: (0, 'resumed') != (1, 'manual_recovery_required')
+test_V02_incorrect_then_correct_recovery                       FAILED | AssertionError: 'wrong_content' not found in [] : {'status': 'manual_recovery_required', 'project_id': 'P-ADV', 'recovery': [{'kind': 'unrecorded_final_consumption', 'sit
+test_V03_consumed_and_recovery_integrity_are_verified          FAILED | AssertionError: Tuples differ: (0, 'resumed') != (1, 'manual_recovery_required')
+test_V04_second_recovery_of_the_same_item_not_counted          FAILED | AttributeError: module 'file_log' has no attribute 'project_view'
+test_V05_wrong_sender_or_metadata_then_correct                 FAILED | AssertionError: Tuples differ: (0, 'resumed') != (1, 'manual_recovery_required')
+test_V06_two_concurrent_recover_calls                          FAILED | AttributeError: 'Runner' object has no attribute 'recover'
+test_V07_confirmed_send_recovery_references_and_direction      FAILED | AssertionError: 1 != 0 : wrong-send-nonce
+test_V08_several_items_in_sequence_and_round_limit             FAILED | AssertionError: 99 != 2
+== new mutations
+recovery_turn_check_removed              test_V01_wrong_turn_rejected_then_correct_turn     FAILED marker=True | AssertionError: Tuples differ: (0, 'resumed') != (1, 'manual_recovery_required')
+recovery_integrity_check_removed         test_V03_consumed_and_recovery_integrity_are_verified FAILED marker=True | AssertionError: Tuples differ: (0, 'resumed') != (1, 'manual_recovery_required')
+rejected_records_counted_as_messages     test_V02_incorrect_then_correct_recovery           FAILED marker=True | AssertionError: 2 != 1
+recovery_sender_check_removed            test_V05_wrong_sender_or_metadata_then_correct     FAILED marker=True | AssertionError: Tuples differ: (0, 'resumed') != (1, 'manual_recovery_required')

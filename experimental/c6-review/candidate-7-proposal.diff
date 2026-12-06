@@ -1,0 +1,67 @@
+--- a/transport/adapter.py
++++ b/transport/adapter.py
+@@ -369,29 +369,41 @@
+         # send must be confirmed, the page origin must be this site, and the
+         # final reply of a transaction is consumed only once. A reply to an
+         # earlier transaction never becomes a new round.
+-        refusal = self._reply_refusal(project_id, site, reply_to, env)
+-        if refusal == "reply_already_consumed":
+-            self._record_op(project_id, "read_latest", nonce, "not_found", detail=refusal)
+-            return {"ok": True, "found": False, "reason": refusal, "nonce": nonce}
+-        if refusal:
+-            self._record_op(project_id, "read_latest", nonce,
+-                            "refused_unlinked_reply", detail=refusal)
+-            return {"ok": False, "error": refusal, "nonce": nonce}
+-        content = env.get("content") or ""
+-        claimed = env.get("content_sha256")
+-        actual = _sha256(content)
+-        if claimed and claimed != actual:
+-            self._record_op(project_id, "read_latest", nonce, "corrupt",
+-                            origin=env.get("origin"))
+-            return {"ok": False, "error": "hash_mismatch", "nonce": nonce}
+-        # Provenance is bound to the page origin, not just the sender field.
+-        origin = env.get("origin") or SITE_ORIGINS.get(site, "")
+-        sender = "chatgpt" if "chatgpt.com" in origin else \
+-            "muse" if "muse.ai" in origin else env.get("sender", "unknown")
+-        # A final (not streaming) reply consumes its transaction.
+-        self._record_op(project_id, "read_latest", nonce, "ok",
+-                        detail=None if env.get("streaming") else "final:" + reply_to,
+-                        content=content, origin=origin)
++        # Audit fix: the consumption check and the consumption record are ONE
++        # step under a dedicated cross-process lock (separate from the ledger's own
++        # write lock), so concurrent readers cannot both take the same final
++        # reply. The consumption record is written durably BEFORE the content is
++        # returned; if it cannot be written, the content is not returned.
++        with FileLock(self.log_path + ".consume.lock", timeout=10):
++            refusal = self._reply_refusal(project_id, site, reply_to, env)
++            if refusal == "reply_already_consumed":
++                self._record_op(project_id, "read_latest", nonce, "not_found", detail=refusal)
++                return {"ok": True, "found": False, "reason": refusal, "nonce": nonce}
++            if refusal:
++                self._record_op(project_id, "read_latest", nonce,
++                                "refused_unlinked_reply", detail=refusal)
++                return {"ok": False, "error": refusal, "nonce": nonce}
++            content = env.get("content") or ""
++            claimed = env.get("content_sha256")
++            actual = _sha256(content)
++            if claimed and claimed != actual:
++                self._record_op(project_id, "read_latest", nonce, "corrupt",
++                                origin=env.get("origin"))
++                return {"ok": False, "error": "hash_mismatch", "nonce": nonce}
++            # Provenance is bound to the page origin, not just the sender field.
++            origin = env.get("origin") or SITE_ORIGINS.get(site, "")
++            sender = "chatgpt" if "chatgpt.com" in origin else \
++                "muse" if "muse.ai" in origin else env.get("sender", "unknown")
++            # A final (not streaming) reply consumes its transaction.
++            record = {"kind": "adapter_op", "project_id": project_id or "", "op": "read_latest",
++                      "nonce": nonce, "status": "ok", "mode": self.mode, "origin": origin,
++                      "content": content}
++            if not env.get("streaming"):
++                record["detail"] = "final:" + reply_to
++            try:
++                file_log.append_record(self.log_path, record)
++            except Exception:
++                return {"ok": False, "error": "consumption_record_failed", "nonce": nonce}
+         return {"ok": True, "found": True, "sender": sender,
+                 "origin": origin, "content": content,
+                 "content_sha256": actual,

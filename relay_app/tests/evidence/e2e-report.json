@@ -1,0 +1,107 @@
+{
+  "environment": "real Chrome (headless test profile) + official chrome-devtools-mcp 1.15.0; SYNTHETIC local chat pages, not real AI sites",
+  "post_without_token": 403,
+  "start_before_connect": "connect Chrome first",
+  "connect": {
+    "ok": true
+  },
+  "bindable_tabs": 4,
+  "agents_added": 3,
+  "agent_a_bound_to_new_chat": true,
+  "precheck": [
+    {
+      "ChatGPT C": [
+        "model",
+        "Model: GPT Thinking"
+      ]
+    }
+  ],
+  "two_agents": {
+    "status": "completed",
+    "rounds": 3,
+    "final_has_sections": true,
+    "agent_status": {
+      "ChatGPT A": "done",
+      "Muse B": "done"
+    },
+    "agreed": [
+      "start with a pilot"
+    ],
+    "disagree": [
+      "timeline"
+    ],
+    "dropped": {},
+    "blockers": [],
+    "duplicate_sends": [],
+    "replies": 5,
+    "events": [
+      "running",
+      "round 1 (full: ChatGPT A, Muse B)",
+      "round 2 (directed: Muse B)",
+      "round 3 (full: ChatGPT A, Muse B)",
+      "rounds finished (converged)",
+      "final solution ready"
+    ]
+  },
+  "new_chat_url_followed": {
+    "agent_a_url_now": "/c/conv-vp0q7k",
+    "events": [
+      {
+        "event": "chat_url_followed",
+        "from": "/",
+        "to": "/c/conv-vp0q7k"
+      }
+    ]
+  },
+  "directed_round": [
+    [
+      "agent-df5f27",
+      [
+        "agent-02b89b"
+      ],
+      2,
+      "reply"
+    ]
+  ],
+  "chat_shows_identity": true,
+  "three_agents_pause": "paused",
+  "three_agents_debate": {
+    "status": "completed",
+    "rounds": 2,
+    "final_has_sections": true,
+    "agent_status": {
+      "ChatGPT A": "done",
+      "Muse B": "done",
+      "ChatGPT C": "done"
+    },
+    "agreed": [
+      "start with a pilot"
+    ],
+    "disagree": [
+      "timeline"
+    ],
+    "dropped": {},
+    "blockers": [],
+    "duplicate_sends": [],
+    "replies": 6,
+    "events": [
+      "pause requested",
+      "paused",
+      "running",
+      "round 2 (full: ChatGPT A, Muse B, ChatGPT C)",
+      "rounds finished (converged)",
+      "final solution ready"
+    ]
+  },
+  "requirement_delivered": true,
+  "privacy_markers_in_ledger": [],
+  "mcp_tools_used": [
+    "evaluate_script",
+    "list_pages",
+    "press_key"
+  ],
+  "disconnect": {
+    "ok": true
+  },
+  "connected_after_disconnect": false
+}

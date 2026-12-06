@@ -1,34 +1,55 @@
 # Agent Relay
 
-Open-source Windows tooling for verified message relay between Muse and ChatGPT.
+A local meeting console in which two AIs (ChatGPT and Muse) talk to each other in real time in
+your own signed-in Chrome, led by a host AI, with you in the room.
 
-**Status:** RC14 v6 public preview. Core functionality has been tested in an isolated Chrome environment, including a six-send/six-reply discussion run. An installation on a real Windows computer has also been used successfully. Long-running unattended operation and a clean-room Windows installation are **not yet validated**.
+**Current release: [Agent Relay 2.0.0](https://github.com/rambolanbohu-bot/agent-relay/releases/tag/v2.0.0)**
+(Windows). The user's real-use acceptance on Windows passed; the full T01–T18 real-machine
+checklist has not been signed off item by item. Read the
+[known limitations](release/KNOWN-LIMITATIONS.md) before relying on it.
 
-## What it does
+2.0.0 is in maintenance mode (bug fixes only). New features are planned for 2.1.
 
-- Uses a Chrome extension and Windows Native Messaging Host to communicate with supported chat tabs.
-- Uses a Python coordinator for project state, message receipts, pause/resume and safe reconciliation.
-- Fences duplicate dispatch and stops on uncertain delivery rather than retrying automatically.
-- Provides a local, approval-gated execution path with limited scope.
+## Download
 
-## Before you install
+- [Agent-Relay-v2.0.0-Windows.zip](https://github.com/rambolanbohu-bot/agent-relay/raw/release-assets-v2.0.0/Agent-Relay-v2.0.0-Windows.zip)
+- [SHA256SUMS.txt](https://github.com/rambolanbohu-bot/agent-relay/raw/release-assets-v2.0.0/SHA256SUMS.txt)
 
-Read the [English quick-start](docs/START-HERE-English.md) or [中文使用说明](docs/START-HERE-中文.md) first, once available. Verify the downloadable ZIP SHA-256 against the release's published checksum. Keep local approval PINs, browser cookies and personal logs private.
+The files are hosted on the `release-assets-v2.0.0` branch.
 
-**Important:** Typing "start a discussion" into an ordinary Muse chat is not itself an automatic trigger. Muse needs access to local computer tools or an operator must call the coordinator. Creating a project does not itself send six messages.
+SHA-256 of the ZIP: `e8b1ec2abc175cae990661938c91096ef1f4154b61cf16adc3b81168946441f0`.
+Check the download in PowerShell:
+`Get-FileHash .\Agent-Relay-v2.0.0-Windows.zip -Algorithm SHA256` must show this value.
 
-## Version
+## Install and use (Windows)
 
-RC14 v6 installer ZIP SHA-256 (for identifying the already-tested candidate):
+1. Install Python 3.11+, Node.js 20.19+ and Chrome 144+; sign in to ChatGPT and Muse in Chrome.
+2. Extract the ZIP to a folder you own (for example `C:\AgentRelay`).
+3. Double-click `start.bat`. The console opens at `http://127.0.0.1:8770/`.
+4. Once: in Chrome open `chrome://inspect/#remote-debugging` and turn remote debugging on.
+5. Click **Connect** in the console, then **Allow** in Chrome.
+6. **New meeting**: enter the goal, choose the mode, the two AIs and the host, **Start meeting**.
 
-`81f3505b3535d53bf8910fda3ee8abe076e9160cdc1befce6a1c660a5c0def3f`
+Full instructions: [English](release/README-Windows.md) · [中文使用说明](release/使用说明.md).
+Changes: [CHANGELOG](release/CHANGELOG.md). Components and licenses:
+[DEPENDENCIES](release/DEPENDENCIES.md). Design notes: [relay_app/README.md](relay_app/README.md).
 
-This checksum identifies the frozen candidate; do not assume an asset is uploaded until it is visible in GitHub Releases.
+Running from a Git checkout instead of the ZIP: `start.bat` (Windows) or `./start.sh`
+installs the pinned MCP server with `npm ci` on first start.
+
+## Privacy and security
+
+Agent Relay runs only on `127.0.0.1` and works only in the chats it opens for a meeting. It
+does not read passwords, cookies or other tabs, and does not move the mouse, type with the OS
+keyboard or switch your visible tab. Your meetings are stored in `relay_data\`; do not share
+that folder, Chrome profiles, cookies or tokens.
+
+## Earlier versions
+
+V1 (Chrome extension + Native Messaging Host, tag `v1.0.0-rc14-v6`) is kept in this
+repository for reference (`docs/`, `transport/`, `orchestrator/`). It was a public preview
+and is superseded by 2.0.0.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
-
-## Security
-
-Do not commit or share approval PINs, access tokens, cookies, credentials, raw user conversations, Native Host state journals or browser profiles. The project is a **pre-release**, not a promise of unattended production reliability.
+MIT. See [LICENSE](LICENSE). Third-party licenses: [release/DEPENDENCIES.md](release/DEPENDENCIES.md).

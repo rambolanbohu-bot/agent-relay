@@ -1,0 +1,32 @@
+{
+ "E1_kill_mcp_managed": {
+  "browser_after_5s": 0,
+  "browser_before": 1
+ },
+ "E2_mcp_hang_after_fix": {
+  "after_resume": "pass",
+  "browser_after_session_close": 0,
+  "browser_kept_while_hung": true,
+  "diagnostic_results_while_hung": [
+   "unavailable:timeout",
+   "unavailable:timeout"
+  ],
+  "same_browser": true,
+  "same_mcp_process": true
+ },
+ "E2_mcp_hang_before_fix": {
+  "browser_after_session_recovery": 0,
+  "diagnostic_result": "unavailable:timeout"
+ },
+ "E3_connect_mode_not_adopted": {
+  "chrome_alive_after_mcp_killed": true,
+  "connected_and_listed_relay_tab": true
+ },
+ "authority": "none",
+ "chrome": "Chrome for Testing 151.0.7922.10",
+ "environment": "cloud_linux_headless",
+ "mcp": "chrome-devtools-mcp 1.15.0",
+ "note": "NOT Windows evidence; local fixture pages, no accounts",
+ "recorded_utc": "2026-12-03",
+ "schema": "rc15-w9-isolation-evidence-v1"
+}

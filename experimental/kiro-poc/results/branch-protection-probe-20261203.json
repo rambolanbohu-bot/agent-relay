@@ -1,0 +1,25 @@
+{
+  "authority": "none",
+  "finalize": {
+    "real_draft": "refused: unrecorded_checks (11 manual checks not recorded)",
+    "throwaway_copy_with_11_checks_set_pass": "refused: failed_checks:branch_protection_enforced; no evidence file written"
+  },
+  "kind": "real read-only GitHub REST (gh api GET only)",
+  "poc_repo_main_sha_after": "a4d0d18768cfef057c34e35f94444a9cf502b53d",
+  "poc_verified": false,
+  "recorded_utc": "2026-12-03",
+  "repo": "rambolanbohu-bot/agent-relay-kiro-poc",
+  "result": {
+    "branch": "main",
+    "facts": {
+      "branch_reports_protected": false,
+      "ruleset_rule_types": null
+    },
+    "method": "github_rest_branch_protection_v1",
+    "observed_at": "2026-12-03T05:36:21.045008+00:00",
+    "reason": "protection_api_forbidden",
+    "repo": "rambolanbohu-bot/agent-relay-kiro-poc",
+    "status": "BLOCKED"
+  },
+  "schema": "rc15-kiro-poc-protection-probe-v1"
+}

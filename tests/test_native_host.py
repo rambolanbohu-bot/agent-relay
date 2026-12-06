@@ -100,6 +100,10 @@ class TestNativeHost(unittest.TestCase):
         self.tmp.cleanup()
 
     def _append_inbox(self, cmd):
+        # Candidate 5: page commands carry the adapter's issued_at (the host
+        # refuses stale commands; see tests/test_host_replay.py).
+        cmd = dict(cmd)
+        cmd.setdefault("issued_at", time.time())
         with open(self.inbox, "a", encoding="utf-8") as f:
             f.write(json.dumps(cmd, ensure_ascii=False) + "\n")
 
@@ -142,6 +146,11 @@ class TestNativeHost(unittest.TestCase):
         self.assertNotIn("auth", message)
 
     def test_extension_to_coordinator_recorded(self):
+        # RC15 candidate 4: a result is recorded only when it answers a
+        # command this host forwarded (same nonce, matching type).
+        self._append_inbox({"id": "cmd-9", "type": "send", "site": "chatgpt", "text": "x",
+                            "nonce": "nonce-9", "auth": self.secret})
+        self.assertEqual(read_msg(self.proc, timeout=5)["nonce"], "nonce-9")
         write_msg(self.proc, {"type": "send_result", "nonce": "nonce-9",
                               "ok": True, "origin": "https://chatgpt.com"})
         found = _wait_file_contains(
@@ -150,6 +159,31 @@ class TestNativeHost(unittest.TestCase):
                        and r.get("envelope", {}).get("type") == "send_result"
                        and r.get("envelope", {}).get("nonce") == "nonce-9"))
         self.assertTrue(found, "extension message was not recorded in outbox")
+
+    def test_unsolicited_page_content_never_reaches_the_outbox(self):
+        """Candidate 4 receive boundary: page content that answers no forwarded
+        command (or the wrong command type) is dropped; only a content-free
+        audit line is written."""
+        self._append_inbox({"id": "cmd-h", "type": "health", "site": "chatgpt",
+                            "nonce": "nonce-h", "auth": self.secret})
+        read_msg(self.proc, timeout=5)
+        marker = "SYNTH-PRIVATE-CHAT-TEXT-0001"
+        for env in ({"type": "reply_complete", "nonce": "never-sent", "content": marker},
+                    {"type": "read_result", "nonce": "never-sent", "found": True, "content": marker},
+                    {"type": "reply_complete", "nonce": "nonce-h", "content": marker},  # not a send
+                    {"type": "read_result", "nonce": "nonce-h", "found": True, "content": marker},
+                    {"type": "page_dump", "nonce": "nonce-h", "content": marker},
+                    {"type": "authorization_event", "event": "granted", "content": marker}):
+            write_msg(self.proc, env)
+        self.assertTrue(_wait_file_contains(
+            self.outbox, lambda r: r.get("envelope", {}).get("type") == "authorization_event"))
+        with open(self.outbox, encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertNotIn(marker, text)
+        drops = [json.loads(l) for l in text.splitlines() if "unsolicited_envelope_dropped" in l]
+        self.assertEqual(len(drops), 5)
+        self.assertEqual({d["reason"] for d in drops},
+                         {"no_forwarded_command", "type_mismatch", "unexpected_type"})
 
     def test_ping_round_trip(self):
         self._append_inbox({"id": "cmd-ping", "type": "ping",

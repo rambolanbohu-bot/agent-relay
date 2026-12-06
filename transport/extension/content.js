@@ -1,5 +1,28 @@
 /**
- * Agent Relay Browser Adapter — content script (v1.0.0-rc4-hotfix5).
+ * Agent Relay Browser Adapter — content script (RC15 candidate 6, extension 1.0.6).
+ *
+ * RC15 CANDIDATE 5 (P0-A, P0-B): "activate" only ARMS the document; it starts
+ * reading nothing until "commit" arrives (and disarms itself without one).
+ * A grant id the background ended is remembered as dead, so a late
+ * "activate" cannot revive it. stillActive() also checks, at every step, that
+ * the page's LIVE location still shows the authorized chat (same rules as the
+ * background) and that the grant has not expired; on a mismatch the
+ * activation ends at once, before anything is read, hashed or sent.
+ *
+ * RC15 CANDIDATE 4 (P0-B): DORMANT UNTIL THE USER AUTHORIZES THIS CHAT.
+ * This script is injected into every chatgpt.com / muse.ai page, but on its
+ * own it does nothing: no observer, no timer, no reading of chat text, no
+ * message to the extension. It only becomes active when the background,
+ * after the user clicked "Authorize this chat" in the popup, sends
+ * "activate" for this document. Every page command must carry that grant's
+ * id and generation. Even when active it only reads the reply to the message
+ * Agent Relay itself sent in this activation (the transaction): existing
+ * history is never read for relaying, and nothing is reported on its own
+ * except one reply_complete per relay send (hash and length, no text).
+ * "deactivate" (revoke, stop, tab or chat change) stops the observer, the
+ * timers and any running send confirmation at once; every async step
+ * (timers, hashing, polling) re-checks the activation before it touches the
+ * page or sends anything.
  *
  * Runs inside the user's own chatgpt.com / muse.ai tab. It does exactly
  * three things: read the latest assistant reply, send a message, and detect
@@ -191,6 +214,105 @@
   var SITE = window.location.hostname;
   var IS_CHATGPT = SITE.indexOf("chatgpt.com") !== -1;
   var IS_MUSE = SITE.indexOf("muse.ai") !== -1;
+
+  // --- authorization state (candidate 4) ---------------------------------
+  // null = dormant. Set only by "activate" from the background; an object
+  // identity, so an async step can check it is still the SAME activation.
+  var activation = null;
+  // The relay transaction of this activation: the send Agent Relay made,
+  // and the assistant nodes that already existed before it (never relayed).
+  var tx = null;
+  var abortConfirmation = null;
+  // Counters for tests (isolated world: the page cannot see them).
+  var diag = { activations: 0, observers_started: 0, reply_reads: 0, hashes: 0,
+               runtime_messages: 0, refused: 0, commits: 0, identity_mismatch: 0,
+               dead_grant_refused: 0 };
+  // Candidate 5 (P0-A): grant ids the background ended. A late "activate" or
+  // "commit" for one of them is refused, so a cancelled grant cannot revive.
+  var deadGrants = {};
+  // An armed (activated, not yet committed) page disarms itself after this.
+  var COMMIT_TIMEOUT_MS = 5000;
+
+  // Candidate 5 (P0-B, layer 1): the chat this document shows NOW, from the
+  // live location, with the same rules as background.js chatIdentity(). A
+  // single-page app can switch chats (history.pushState) before the
+  // background hears about it; every content-touching step re-checks this.
+  function liveChatKey() {
+    var origin, path;
+    try { origin = window.location.origin; path = window.location.pathname || ""; } catch (e) { return null; }
+    if (origin === "https://chatgpt.com") {
+      var m = path.match(/^\/(?:g\/[A-Za-z0-9_-]+\/)?c\/([A-Za-z0-9-]{8,})\/?$/);
+      return m ? "chatgpt:" + m[1] : null;
+    }
+    if (origin === "https://muse.ai") {
+      var p = path.replace(/\/+$/, "");
+      var segs = p.split("/").filter(function (x) { return x; });
+      if (!segs.length) return null;
+      var last = segs[segs.length - 1];
+      if (!/^[A-Za-z0-9_-]{6,}$/.test(last) || !/[0-9]/.test(last)) return null;
+      return "muse:" + p;
+    }
+    return null;
+  }
+  // True only for the SAME, committed activation, while this document still
+  // shows the authorized chat and the grant has not expired. A mismatch ends
+  // the activation at once (fail closed).
+  function stillActive(a) {
+    if (a === null || a === undefined || activation !== a || !a.committed) return false;
+    if (Date.now() > a.expires_at || liveChatKey() !== a.chat_key) {
+      diag.identity_mismatch++;
+      deactivate();
+      return false;
+    }
+    return true;
+  }
+  // Candidate 6 (E): pause epochs. The background starts a new epoch at every
+  // pause and resume and stamps each command with the epoch it was dispatched
+  // in. A command (op) is halted for good once the activation is paused or has
+  // moved to another epoch: a quick resume starts new work, it never revives
+  // work begun before the pause. Out-of-order notices are ignored (only a
+  // higher epoch is applied).
+  function opFor(a, msg) {
+    var e = msg && typeof msg.pause_epoch === "number" ? msg.pause_epoch : null;
+    if (e === null) return { epoch: a.pauseEpoch };
+    if (e > a.pauseEpoch) { a.pauseEpoch = e; a.paused = false; }   // the background dispatched it unpaused
+    return { epoch: e };
+  }
+  function halted(a, op) {
+    return !!a && (a.paused === true || (!!op && a.pauseEpoch !== op.epoch));
+  }
+  function grantOf(msg) {
+    return activation && msg && msg.grant_id === activation.grant_id &&
+      msg.generation === activation.generation && !deadGrants[msg.grant_id] &&
+      (typeof msg.chat_key === "undefined" || msg.chat_key === activation.chat_key) &&
+      stillActive(activation) ? activation : null;
+  }
+  function runtimeAlive() {
+    try { return !!(chrome.runtime && chrome.runtime.id); } catch (e) { return false; }
+  }
+  function toBackground(obj) {
+    if (!runtimeAlive()) { deactivate(); return; }  // extension reloaded: orphaned script
+    diag.runtime_messages++;
+    try { chrome.runtime.sendMessage(obj); } catch (e) { deactivate(); }
+  }
+  function deactivate() {
+    if (activation && activation.commitTimer) clearTimeout(activation.commitTimer);
+    activation = null;
+    tx = null;
+    stopCompletionWatch();
+    if (abortConfirmation) { var f = abortConfirmation; abortConfirmation = null; f(); }
+    lastConfirmedUserTurn = null;
+    lastSentText = null;
+  }
+  function isOldAssistantNode(el) {
+    if (!tx || !el) return true;
+    for (var i = 0; i < tx.preEls.length; i++) {
+      var p = tx.preEls[i];
+      if (p === el) return true;
+      if (p && typeof p.contains === "function" && (p.contains(el) || (el.contains && el.contains(p)))) return true;
+    }
+    return false;
+  }
 
   // --- selectors (best-effort, with fallbacks) ---------------------------
   function first(selectors) {
@@ -668,6 +790,7 @@
 
   // --- helpers ------------------------------------------------------------
   function sha256Hex(text) {
+    diag.hashes++;
     if (window.crypto && window.crypto.subtle && window.crypto.subtle.digest) {
       var data = new TextEncoder().encode(text);
       return window.crypto.subtle.digest("SHA-256", data).then(function (buf) {
@@ -741,7 +864,9 @@
     });
     if (!cands.length) return null;
     var last = cands[cands.length - 1];
+    diag.reply_reads++;
     return {
+      el: last.el,
       text: effectiveText(last.el),
       // A stable-ish id: prefer a DOM id, else the content hash (set below).
       dom_id: nodeDomId(last.el),
@@ -774,40 +899,63 @@
   }
 
   // --- completion detection ------------------------------------------------
-  // Watches the chat container for mutations. When nothing changes for
-  // REPLY_SETTLE_MS and no stop button is present, the reply is complete.
-  var settleTimer = null;
-  var observing = false;
-  var lastReportedHash = null;
+  // Only inside an activation, only after Agent Relay clicked send in it, and
+  // only for the reply to THAT send: started by doSend, stopped by deactivate
+  // or after one report. When nothing changes for REPLY_SETTLE_MS and no stop
+  // button is present, the reply is complete; the report carries the send's
+  // nonce, a hash and the length - not the text (read_latest relays text).
+  var watch = null;
 
-  function startCompletionWatch() {
-    if (observing) return;
+  function stopCompletionWatch() {
+    var w = watch;
+    watch = null;
+    if (!w) return;
+    if (w.timer) clearTimeout(w.timer);
+    try { w.observer.disconnect(); } catch (e) { /* already gone */ }
+  }
+
+  function transactionReply(a) {
+    if (!stillActive(a) || !tx || tx.a !== a || !tx.clicked) return null;
+    var latest = latestReply();
+    if (!latest || isOldAssistantNode(latest.el)) return null;
+    return latest;
+  }
+
+  function startCompletionWatch(a, nonce) {
+    if (!stillActive(a)) return;
+    stopCompletionWatch();
     var container =
       document.querySelector("main") || document.body;
     if (!container || !window.MutationObserver) return;
-    observing = true;
-    var observer = new MutationObserver(function () {
-      if (settleTimer) clearTimeout(settleTimer);
-      settleTimer = setTimeout(function () {
+    var w = { a: a, nonce: nonce, timer: null, observer: null };
+    diag.observers_started++;
+    w.observer = new MutationObserver(function () {
+      if (watch !== w || !stillActive(a)) { if (watch === w) stopCompletionWatch(); return; }
+      if (w.timer) clearTimeout(w.timer);
+      w.timer = setTimeout(function () {
+        if (watch !== w || !stillActive(a)) return;
+        if (a.paused) return;      // review E: nothing is read while paused; keep watching
         if (isStreaming()) return; // still going; keep watching
-        var latest = latestReply();
+        var latest = transactionReply(a);
         if (!latest) return;
         sha256Hex(latest.text).then(function (hash) {
-          if (hash && hash === lastReportedHash) return;
-          lastReportedHash = hash;
-          chrome.runtime.sendMessage({
+          // Revoked (or a newer send) while hashing: report nothing.
+          if (watch !== w || !stillActive(a)) return;
+          stopCompletionWatch();
+          toBackground({
             type: "reply_complete",
-            origin: window.location.origin,
-            sender: IS_CHATGPT ? "chatgpt" : IS_MUSE ? "muse" : "unknown",
+            nonce: w.nonce,
+            grant_id: a.grant_id,
+            generation: a.generation,
             dom_id: latest.dom_id,
-            content: latest.text,
             content_sha256: hash,
             content_len: latest.text.length,
           });
         });
       }, REPLY_SETTLE_MS);
     });
-    observer.observe(container, {
+    watch = w;
+    w.observer.observe(container, {
       childList: true,
       subtree: true,
       characterData: true,
@@ -916,7 +1064,7 @@
     };
   }
 
-  function doReadLatest(nonce) {
+  function doReadLatest(nonce, a, op) {
     // FIX 1 (P0): echo the request nonce in both outcomes.
     // HOTFIX 4 (P2-B): retry briefly. A single immediate check can
     // miss a reply that is still rendering — the ATTEMPT-07 page
@@ -925,8 +1073,21 @@
     // node (latestReply); it never relaxes identification.
     return new Promise(function (resolve) {
       var deadline = Date.now() + READ_RETRY_TIMEOUT_MS;
+      if (!tx || tx.a !== a || !tx.clicked) {
+        // No relay send in this activation yet: there is no reply to relay,
+        // and existing history is never read (candidate 4, P0-B).
+        resolve({ type: "read_result", origin: window.location.origin, nonce: nonce || null,
+                  found: false, reason: "no_relay_transaction" });
+        return;
+      }
+      var txNonce = tx.nonce;
       (function poll() {
-        var latest = latestReply();
+        if (!stillActive(a) || halted(a, op)) {
+          resolve({ type: "read_result", origin: window.location.origin, nonce: nonce || null,
+                    ok: false, found: false, error: halted(a, op) ? "paused_by_user" : "authorization_revoked" });
+          return;
+        }
+        var latest = transactionReply(a);
         if (!latest) {
           if (Date.now() >= deadline) {
             // HOTFIX 6: attach the de-sensitized diagnostic
@@ -945,11 +1106,17 @@
           return;
         }
         sha256Hex(latest.text).then(function (hash) {
+          if (!stillActive(a) || halted(a, op)) {
+            resolve({ type: "read_result", origin: window.location.origin, nonce: nonce || null,
+                      ok: false, found: false, error: halted(a, op) ? "paused_by_user" : "authorization_revoked" });
+            return;
+          }
           resolve({
             type: "read_result",
             origin: window.location.origin,
             nonce: nonce || null,
             found: true,
+            reply_to_nonce: txNonce,
             sender: IS_CHATGPT ? "chatgpt" : IS_MUSE ? "muse" : "unknown",
             dom_id: latest.dom_id,
             content: latest.text,
@@ -1311,7 +1478,7 @@
             strategy: "verified_marker_reply_after_rerender"};
   }
 
-  function waitForSendConfirmation(comp, text, snapshot, assistSnap, beforeBubbles) {
+  function waitForSendConfirmation(comp, text, snapshot, assistSnap, beforeBubbles, a) {
     // MutationObserver is the primary clock: background setTimeout callbacks
     // can be severely throttled. No retry of send.click() is ever attempted.
     // The DOM is also scanned immediately to cover mutations before observer
@@ -1341,6 +1508,7 @@
       function finish(message, confirmation, reason) {
         if (finished) return;
         finished = true;
+        abortConfirmation = null;
         diagnostic.termination_reason = reason;
         if (observer) observer.disconnect();
         if (fallbackTimer !== null) clearTimeout(fallbackTimer);
@@ -1351,8 +1519,12 @@
           diagnostics: diagnostic
         });
       }
+      // Revocation stops the confirmation at once: no further reading.
+      // The send was clicked, so the outcome stays UNCERTAIN (never resent).
+      abortConfirmation = function () { finish(null, null, "authorization_revoked"); };
       function inspect(trigger) {
         if (finished) return;
+        if (a && !stillActive(a)) { finish(null, null, "authorization_revoked"); return; }
         var now = Date.now();
         var bubbles = observedUserBubbles();
         var observedLayout = beforeBubbles.length > 0 || bubbles.length > 0;
@@ -1488,13 +1660,15 @@
   // samples (every ~500ms plus a final sample at timeout) into
   // the timeline passed in, and resolves {button, timeline}.
   // A hidden tab gets the longer HIDDEN_BUTTON_TIMEOUT_MS bound.
-  function waitForSendButton(comp, text, timeline, t0) {
+  function waitForSendButton(comp, text, timeline, t0, a, op) {
     return new Promise(function (resolve) {
       var timeout = visibilityState() === "hidden"
         ? HIDDEN_BUTTON_TIMEOUT_MS : SEND_BUTTON_TIMEOUT_MS;
       var deadline = Date.now() + timeout;
       var lastSampleAt = Date.now();
       (function poll() {
+        if (a && !stillActive(a)) { resolve({ button: null, revoked: true, timeline: timeline }); return; }
+        if (halted(a, op)) { resolve({ button: null, paused: true, timeline: timeline }); return; }
         var btn = sendButton();
         if (btn && composerHasText(comp, text) && !btn.disabled) {
           timeline.push(buttonSample(comp, text, "button_found", t0));
@@ -1516,7 +1690,7 @@
     });
   }
 
-  function doSend(text, nonce) {
+  function doSend(text, nonce, a, op) {
     // NEVER activate the tab, never focus anything, never use system input.
     // Order is the HOTFIX 4 (P2-A) fix, per ChatGPT ROUND 22: the
     // send button does NOT exist while the composer is empty — it
@@ -1545,6 +1719,8 @@
     // visible-tab one and distinguish the four button states.
     var timeline = [];
     var t0 = Date.now();
+    if (!stillActive(a)) return fail("authorization_revoked");
+    if (halted(a, op)) return fail("paused_by_user");
     var comp = composer();
     if (!comp) {
       return fail("composer_or_send_button_missing");
@@ -1564,11 +1740,17 @@
     // with the sent text, so old duplicates of the same text are
     // in the snapshot (text-anchored strategy) and are never
     // mistaken for the new message.
+    if (!stillActive(a)) return fail("authorization_revoked");
     var beforeBubbles = observedUserBubbles().map(function (el) {
       return { el: el, text: observedBubbleText(el) };
     });
     var snapshot = userMessageFingerprints(text);
     var assistSnap = assistantSnapshot();
+    // Transaction baseline: every assistant node that exists before this send
+    // is history and is never relayed as the reply.
+    var preEls = roleTurnEls(ASSISTANT_ROLE_SELECTORS, ASSISTANT_ROLE_ALT_SELECTORS)
+      .concat(assistantCandidates().map(function (c) { return c.el; }));
+    tx = { a: a, nonce: nonce, preEls: preEls, clicked: false };
     if (IS_CHATGPT) lastConfirmedUserTurn = null;
     lastSentText = text;
     timeline.push(buttonSample(comp, text, "before_input", t0));
@@ -1602,7 +1784,9 @@
       if (!richTextPending) return fail("composer_input_not_accepted");
     }
     timeline.push(buttonSample(comp, text, "after_input", t0));
-    return waitForSendButton(comp, text, timeline, t0).then(function (res) {
+    return waitForSendButton(comp, text, timeline, t0, a, op).then(function (res) {
+      if (res.revoked) return fail("authorization_revoked");
+      if (res.paused) return fail("paused_by_user");
       var send = res.button;
       if (!send) {
         // No ENABLED button ever appeared after the input, and we
@@ -1622,14 +1806,32 @@
         }
         return fail("send_button_missing_after_input");
       }
+      // Last check before the one irreversible step.
+      if (!stillActive(a)) return fail("authorization_revoked");
+      if (halted(a, op)) return fail("paused_by_user");
       try {
         send.click(); // DOM-level click only; does not activate the window.
       } catch (e) {
         return fail("send_failed:" + (e && e.message ? e.message : String(e)));
       }
-      startCompletionWatch();
-      return waitForSendConfirmation(comp, text, snapshot, assistSnap, beforeBubbles)
+      if (tx && tx.a === a) tx.clicked = true;
+      startCompletionWatch(a, nonce);
+      return waitForSendConfirmation(comp, text, snapshot, assistSnap, beforeBubbles, a)
         .then(function (res) {
+          if (!stillActive(a)) {
+            // Clicked, then the user revoked: never confirmed by further
+            // reading; UNCERTAIN, never resent.
+            return {
+              type: "send_result",
+              origin: window.location.origin,
+              nonce: nonce,
+              ok: false,
+              delivery: res.confirmation ? "message_sent" : "uncertain",
+              error: res.confirmation ? "authorization_revoked_after_confirmation"
+                                      : "authorization_revoked_after_click",
+              confirmation: res.confirmation || null,
+            };
+          }
           if (!res.confirmation) {
             // Delivery cannot be confirmed: UNCERTAIN. Never
             // auto-resend; the coordinator marks it UNCERTAIN and stops.
@@ -1684,32 +1886,126 @@
   }
 
   // --- message handling -------------------------------------------------------
+  function refused(msg, type) {
+    diag.refused++;
+    var out = { type: type, origin: window.location.origin, nonce: msg.nonce || null,
+                ok: false, error: "not_authorized" };
+    if (msg.type === "send") out.delivery = "not_sent";
+    if (msg.type === "read_latest") out.found = false;
+    return out;
+  }
+
   chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
-    // Messages arrive only from our own background service worker.
-    // msg.content (if any) is untrusted data: it is only placed into the
-    // composer as text, never executed.
+    // Only our own background service worker talks to this script (no tab:
+    // not another page). msg.content (if any) is untrusted data: it is only
+    // placed into the composer as text, never executed.
+    if (!sender || !runtimeAlive() || sender.id !== chrome.runtime.id || sender.tab) {
+      return false;
+    }
     if (!msg || typeof msg.type !== "string") {
       sendResponse({ type: "error", error: "bad_message" });
       return true;
     }
     if (msg.type === "ping") {
-      // FIX 1 (P0): echo the request nonce in the pong.
+      // Liveness only: no page content. active_grant lets the background
+      // check this document still holds ITS activation.
       sendResponse({ type: "pong", origin: window.location.origin,
-                     nonce: msg.nonce || null, document_ready_state: document.readyState });
+                     nonce: msg.nonce || null, document_ready_state: document.readyState,
+                     active_grant: activation && stillActive(activation) ? activation.grant_id : null });
+      return true;
+    }
+    if (msg.type === "identify") {
+      // The background learns this document's id from Chrome (the sender of
+      // doc_hello). Nothing from the page is read or sent.
+      toBackground({ type: "doc_hello", nonce: msg.nonce || null });
+      sendResponse({ type: "identify_result", nonce: msg.nonce || null,
+                     document_ready_state: document.readyState });
+      return true;
+    }
+    if (msg.type === "activate") {
+      // Candidate 5: "activate" only ARMS this document. Nothing is read or
+      // observed until the background re-verified the tab and sent "commit".
+      if (typeof msg.grant_id !== "string" || typeof msg.generation !== "number" ||
+          typeof msg.chat_key !== "string" || typeof msg.expires_at !== "number") {
+        sendResponse({ type: "activate_result", ok: false, error: "bad_grant" });
+        return true;
+      }
+      if (deadGrants[msg.grant_id]) {
+        diag.dead_grant_refused++;
+        sendResponse({ type: "activate_result", ok: false, error: "grant_cancelled" });
+        return true;
+      }
+      if (liveChatKey() !== msg.chat_key) {
+        diag.identity_mismatch++;
+        sendResponse({ type: "activate_result", ok: false, error: "chat_changed" });
+        return true;
+      }
+      deactivate();
+      var armed = { grant_id: msg.grant_id, generation: msg.generation, chat_key: msg.chat_key,
+                    pauseEpoch: typeof msg.pause_epoch === "number" ? msg.pause_epoch : 0,
+                    paused: msg.paused === true,
+                    expires_at: msg.expires_at, committed: false, commitTimer: null };
+      armed.commitTimer = setTimeout(function () {
+        if (activation === armed && !armed.committed) deactivate();
+      }, COMMIT_TIMEOUT_MS);
+      activation = armed;
+      diag.activations++;
+      sendResponse({ type: "activate_result", ok: true, grant_id: msg.grant_id });
+      return true;
+    }
+    if (msg.type === "commit") {
+      var c = activation;
+      if (!c || c.committed || msg.grant_id !== c.grant_id || msg.generation !== c.generation ||
+          deadGrants[msg.grant_id]) {
+        sendResponse({ type: "commit_result", ok: false, error: "grant_cancelled" });
+        return true;
+      }
+      if (Date.now() > c.expires_at || liveChatKey() !== c.chat_key) {
+        diag.identity_mismatch++;
+        deactivate();
+        sendResponse({ type: "commit_result", ok: false, error: "chat_changed" });
+        return true;
+      }
+      clearTimeout(c.commitTimer);
+      c.commitTimer = null;
+      c.committed = true;
+      diag.commits++;
+      sendResponse({ type: "commit_result", ok: true, grant_id: c.grant_id });
+      return true;
+    }
+    if (msg.type === "pause") {
+      // Review E: the user paused. The activation stays (resume needs no new
+      // grant), but nothing is clicked, read or reported while it is paused.
+      var pa = activation;
+      if (pa && msg.grant_id === pa.grant_id && msg.generation === pa.generation) {
+        var pe = typeof msg.pause_epoch === "number" ? msg.pause_epoch : pa.pauseEpoch + 1;
+        if (pe > pa.pauseEpoch) { pa.pauseEpoch = pe; pa.paused = msg.paused === true; }
+      }
+      sendResponse({ type: "pause_result", ok: true, pause_epoch: pa ? pa.pauseEpoch : null });
+      return true;
+    }
+    if (msg.type === "deactivate") {
+      if (typeof msg.grant_id === "string" && msg.grant_id) deadGrants[msg.grant_id] = true;
+      if (!activation || !msg.grant_id || msg.grant_id === activation.grant_id) deactivate();
+      sendResponse({ type: "deactivate_result", ok: true });
       return true;
     }
     if (msg.type === "health") {
-      sendResponse(doHealth(msg.nonce || null));
+      var ah = grantOf(msg);
+      sendResponse(ah ? doHealth(msg.nonce || null) : refused(msg, "health_result"));
       return true;
     }
     if (msg.type === "read_latest") {
-      doReadLatest(msg.nonce || null).then(sendResponse);
+      var ar = grantOf(msg);
+      if (!ar) { sendResponse(refused(msg, "read_result")); return true; }
+      doReadLatest(msg.nonce || null, ar, opFor(ar, msg)).then(sendResponse);
       return true; // async response
     }
     if (msg.type === "collect_dom") {
       // HOTFIX 6 (ROUND 25): optional read-only diagnostic mode.
       // Returns de-sensitized DOM structure for the two known test
       // markers (no message content, no history, no network).
+      if (!grantOf(msg)) { sendResponse(refused(msg, "collect_dom_result")); return true; }
       if (typeof msg.user_marker !== "string" ||
           typeof msg.assistant_marker !== "string" ||
           !msg.user_marker || !msg.assistant_marker) {
@@ -1727,6 +2023,8 @@
       return true;
     }
     if (msg.type === "send") {
+      var as = grantOf(msg);
+      if (!as) { sendResponse(refused(msg, "send_result")); return true; }
       if (typeof msg.text !== "string" || !msg.text) {
         sendResponse({
           type: "send_result",
@@ -1742,18 +2040,18 @@
       // Return true to keep the message response channel open until
       // the confirmation resolves — do NOT close it early, or the
       // ACK (and the nonce) is lost.
-      doSend(msg.text, msg.nonce || null).then(sendResponse);
+      doSend(msg.text, msg.nonce || null, as, opFor(as, msg)).then(sendResponse);
       return true;
     }
     sendResponse({ type: "error", error: "unknown_type:" + msg.type });
     return true;
   });
 
-  // Start watching for reply completion as soon as the page is ready.
-  if (document.readyState === "complete" ||
-      document.readyState === "interactive") {
-    startCompletionWatch();
-  } else {
-    document.addEventListener("DOMContentLoaded", startCompletionWatch);
-  }
+  // Candidate 4: nothing starts on page load. No observer, no timer, no
+  // reading until the user authorizes this chat (see "activate").
+  globalThis.__agentRelayDiag = function () {
+    return { active: !!(activation && activation.committed), armed: !!(activation && !activation.committed),
+             watching: !!watch, transaction: !!tx,
+             counts: Object.assign({}, diag) };
+  };
 })();

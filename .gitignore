@@ -21,3 +21,6 @@ test-output-*
 Thumbs.db
 .vscode/
 .idea/
+build/
+relay_data/
+relay_app/node_modules/

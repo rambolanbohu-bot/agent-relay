@@ -1,0 +1,367 @@
+diff --git a/docs/AUTHORIZATION-MODEL.md b/docs/AUTHORIZATION-MODEL.md
+index 66a33cf..01ed68e 100644
+--- a/docs/AUTHORIZATION-MODEL.md
++++ b/docs/AUTHORIZATION-MODEL.md
+@@ -183,6 +183,6 @@ Candidate 4 的问题:转发记录从 `inbox.jsonl` 重建,Host 重启后历史
+ 
+ **只有一个检查函数**(`file_log.recovery_blockers`),在这些位置调用:`run.py advance` 开始时(发送、读取、对账、状态变更之前)、`run.py resume`(对账之后)、`Adapter.send` 与 `Adapter.read_latest`(派发任何命令之前一次,再在账本事务锁内、写 `send_intent` 或消费记录之前一次)。被拒绝时:不写 `send_intent`、不派发命令(包括 Muse 的预检)、不增加轮次、不消费回复;`run.py` 把项目设为 PAUSED,输出 `manual_recovery_required` 和不含正文的引用(nonce、message_id、账本序号)。原始消费记录不修改;不重放回复,不自动重发。没有项目记录的适配器调用(独立诊断,例如 W15 的 `P-W15`)不受影响;其他项目不受影响。
+ 
+-**恢复由操作员显式完成。** 用 `file_log.py append` 为每一项追加且只追加一条消息:收到消息须与消费记录的 `project_id`、`read_nonce`、`reply_to_nonce`、`origin` 一致,内容哈希(重新计算)等于被消费的内容;发出消息须带该发送的 `message_id` 或 `send_nonce`,内容哈希等于该发送的哈希。恢复用 `run.py recover --project-id <P> --ledger-seq <N>`(已确认发送另加 `--content-file`,其哈希必须等于发送记录的哈希):项目、方向、发送者、来源、nonce、message_id、内容与轮次全部由账本推出,在项目锁内校验并写入;拒绝时只写不含正文的 `recovery_rejected` 审计事件,不写消息;两个同时的恢复只产生一条消息。没有记录内容哈希的旧发送无法核实,`recover` 拒绝,手工记录也不能解除(`unverifiable_confirmed_send`);`send_nonce` 与 `message_id` 指向不同发送的记录两者都不能解除(`conflicting_references`)。多项未恢复时可按任意顺序恢复,每条恢复的消息取下一轮次,对话中的顺序即恢复顺序;按 `manual_recovery_required` 列出的顺序(出现的顺序)恢复可保持时间顺序。手工追加的恢复消息同样要通过校验:发送者必须与来源相符(收到)或为 muse(发出),`turn_number` 必须是有效对话的下一轮(`status` 显示的当前轮次 + 1)。项目、事务、内容、来源或轮次不对,字段缺失,记录自身保存的哈希与内容不符,或同一项的第二条记录,都不能解除:这些记录作为历史留在只追加的账本里,但**不属于有效对话**,不计入轮次(`resume` 在 `rejected_recovery_records` 里列出,不含正文)。被消费记录本身的哈希或长度与内容不符时,这一项永远不能这样恢复(`consumption_integrity_failed`)。有效对话与恢复门来自对账本的同一次按顺序回放(`file_log.project_view`)。然后 `resume`。
++**恢复由操作员显式完成。** 用 `file_log.py append` 为每一项追加且只追加一条消息:收到消息须与消费记录的 `project_id`、`read_nonce`、`reply_to_nonce`、`origin` 一致,内容哈希(重新计算)等于被消费的内容;发出消息须带该发送的 `message_id` 或 `send_nonce`,内容哈希等于该发送的哈希。恢复用 `run.py recover --project-id <P> --ledger-seq <N>`(已确认发送另加 `--content-file`,其哈希必须等于发送记录的哈希):项目、方向、发送者、来源、nonce、message_id、内容与轮次全部由账本推出,在项目锁内校验并写入;拒绝时只写不含正文的 `recovery_rejected` 审计事件,不写消息;两个同时的恢复只产生一条消息。没有记录内容哈希的旧发送无法核实,`recover` 拒绝,手工记录也不能解除(`unverifiable_confirmed_send`);`send_nonce` 与 `message_id` 指向不同发送的记录两者都不能解除(`conflicting_references`)。多项未恢复时必须按发生的顺序恢复:最终回复被消费或发送被确认在账本中的顺序(不是发送意图的顺序,也不是操作员的顺序);`manual_recovery_required` 按这个顺序列出。前面一项未恢复时,`recover` 拒绝恢复后面的项(`out_of_order`,并指明应先恢复哪一项),手工追加的后面一项的记录也不计入。账本序号不能确定顺序时(缺失或不严格递增),任何一项都不能恢复(`recovery_order_unknown`),项目保持暂停。手工追加的恢复消息同样要通过校验:发送者必须与来源相符(收到)或为 muse(发出),`turn_number` 必须是有效对话的下一轮(`status` 显示的当前轮次 + 1)。项目、事务、内容、来源或轮次不对,字段缺失,记录自身保存的哈希与内容不符,或同一项的第二条记录,都不能解除:这些记录作为历史留在只追加的账本里,但**不属于有效对话**,不计入轮次(`resume` 在 `rejected_recovery_records` 里列出,不含正文)。被消费记录本身的哈希或长度与内容不符时,这一项永远不能这样恢复(`consumption_integrity_failed`)。有效对话与恢复门来自对账本的同一次按顺序回放(`file_log.project_view`)。然后 `resume`。
+ 
+ **锁的顺序:** 项目锁(`discussion.jsonl.project-<哈希>.lock`,`run.py` 在一次 advance 或 resume 的全过程持有)→ 账本事务锁(`discussion.jsonl.tx.lock`,适配器)→ 账本写锁(`file_log`)。从不在持有内层锁时取外层锁,同一把锁不嵌套获取。项目锁让同一项目的两个协调器依次执行,所以正在记录回复的读取者不会让另一个协调器误判为崩溃而暂停项目;另一个协调器最多等 10 秒,拿不到就返回 `project_busy`,什么都不做。
+diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
+index 492e662..eb2cac4 100644
+--- a/docs/KNOWN-LIMITATIONS.md
++++ b/docs/KNOWN-LIMITATIONS.md
+@@ -129,7 +129,7 @@ Hotfix7 修了：命令与参数分开存（`PY=py` + `PYARGS=-3`，兜底 `PY=p
+ - A collaboration project (created with `run.py create`) with any unresolved record cannot advance, send, read or resume on either site: a final reply consumed but never recorded as a received message, or a confirmed send without its "sent" message. `run.py` pauses the project and prints `manual_recovery_required` with nonces, message ids and ledger sequence numbers (no content). This replaces the Candidate 7 behaviour, where only the selected site's latest transaction was checked and `--reply-file` sends and `resume` were not checked.
+ - Recovery is manual and explicit: for each `ledger_seq` reported, run `run.py recover --project-id <P> --ledger-seq <N>` (a confirmed send also needs `--content-file` with the exact sent text, checked against the send's hash; a consumed reply is taken from its own ledger record). The command derives project, direction, sender, origin, nonces, message id, content and the next turn from the ledger, validates and writes under the project lock, and writes a content-free `recovery_rejected` audit event (no message) when it refuses; two concurrent calls give exactly one message. Then `resume`. A message appended by hand that does not match (wrong reference, direction, sender, content, origin or turn, a stored hash that does not match its content, a second record for the same item) stays in the append-only ledger as history but is not part of the transcript and does not count for turns or the round limit; `resume` lists it under `rejected_recovery_records`.
+ - A confirmed send from an older ledger without a recorded content hash cannot be verified, so it cannot be recovered: `recover` refuses and no hand-written record closes it (`unverifiable_confirmed_send`); the project stays paused. A sent record whose `send_nonce` and `message_id` name different sends closes neither (`conflicting_references`).
+-- Several unresolved items can be recovered in any order. Each recovered message takes the next turn, so recovered messages appear in the transcript in the order they were recovered. `manual_recovery_required` lists the items in the order they arose; recovering them in that order keeps the transcript chronological.
++- Several unresolved items must be recovered in the order they happened: the ledger order of the final consumption or of the send confirmation (not the order of the send intents, not the operator's order). `manual_recovery_required` lists them in that order. `recover` refuses a later item while an earlier one is open (`out_of_order`, naming the item to recover first), and a hand-written record for a later item does not count. If the ledger's sequence numbers do not establish the order (missing or not strictly increasing), nothing can be recovered (`recovery_order_unknown`) and the project stays paused.
+ - A consumed reply whose own ledger record no longer matches its stored hash (altered on disk) can never be recovered this way; the project stays blocked (`consumption_integrity_failed`).
+ - `record-send --outcome sent` without `--content-file` in a collaboration project leaves a confirmed send without its message, so the project blocks until the message is recorded. An UNCERTAIN send later reconciled as delivered also needs its message recorded.
+ - Ledgers written by Candidate 6 or earlier in native-host mode can contain consumptions that were never recorded (those candidates raised `duplicate nonce` before the message was written); such projects report `manual_recovery_required` after the upgrade (follows from the code; not tested).
+diff --git a/orchestrator/file_log.py b/orchestrator/file_log.py
+index 1c79816..1796909 100644
+--- a/orchestrator/file_log.py
++++ b/orchestrator/file_log.py
+@@ -376,16 +376,32 @@ def project_view(records, project_id):
+       while nothing is open, is accepted as before (older ledgers).
+     The items still open are the blockers. Everything returned is content-free
+     except "effective" (the message records themselves). Records are never
+-    modified. A project without a project record is returned unchanged."""
++    modified. Items must be closed in event order (the order of the final
++    consumption or of the send confirmation in the ledger): a message for any
++    item but the earliest open one is rejected (out_of_order); if the ledger's
++    sequence numbers do not establish that order, nothing can be closed
++    (recovery_order_unknown). A project without a project record is returned
++    unchanged."""
+     msgs = [r for r in records if r.get("kind") == "message" and r.get("project_id") == project_id]
+     if not project_id or not any(r.get("kind") == "project" and r.get("project_id") == project_id
+                                  for r in records):
+-        return {"collaboration": False, "effective": msgs, "rejected": [], "blockers": []}
++        return {"collaboration": False, "effective": msgs, "rejected": [], "blockers": [],
++                "next_recoverable": None}
+     intents_by_mid, site_of, latest_on_site = {}, {}, {}
+     open_items, closed = {}, set()
+     effective, rejected = [], []
+     turn = 0
++    # Recovery order is the authoritative event order: the ledger sequence of the
++    # event that opened each item (final consumption; send_success /
++    # send_reconciled), never the operator's order or the send_intent's. It is
++    # known only while every record carries a strictly increasing seq.
++    prev_seq, order_known = 0, True
+     for rec in records:
++        seq = rec.get("seq")
++        if isinstance(seq, int) and not isinstance(seq, bool) and seq > prev_seq:
++            prev_seq = seq
++        else:
++            order_known = False
+         kind = rec.get("kind")
+         if kind == "send_intent" and rec.get("project_id") == project_id:
+             intents_by_mid[rec.get("message_id")] = rec
+@@ -399,7 +415,7 @@ def project_view(records, project_id):
+             open_items[("consumption", rec.get("nonce"))] = {
+                 "kind": "unrecorded_final_consumption" if ok else "consumption_integrity_failed",
+                 "site": site_of.get(x), "read_nonce": rec.get("nonce"), "reply_to_nonce": x,
+-                "ledger_seq": rec.get("seq"), "_origin": rec.get("origin"),
++                "ledger_seq": rec.get("seq"), "event_seq": rec.get("seq"), "_origin": rec.get("origin"),
+                 "_hash": _content_hash(rec["content"]) if ok else None}
+         elif kind == "send_success" or (kind == "send_reconciled" and rec.get("status") == "sent"):
+             intent = intents_by_mid.get(rec.get("message_id"))
+@@ -410,7 +426,8 @@ def project_view(records, project_id):
+                     "kind": "unrecorded_confirmed_send" if intent.get("content_sha256")
+                     else "unverifiable_confirmed_send", "site": intent.get("site"),
+                     "message_id": intent.get("message_id"), "send_nonce": intent.get("nonce"),
+-                    "ledger_seq": intent.get("seq"), "_hash": intent.get("content_sha256")})
++                    "ledger_seq": intent.get("seq"), "event_seq": rec.get("seq"),
++                    "_hash": intent.get("content_sha256")})
+         elif kind == "message" and rec.get("project_id") == project_id:
+             key, conflict = None, False
+             if rec.get("status") == "received" and rec.get("read_nonce"):
+@@ -432,6 +449,10 @@ def project_view(records, project_id):
+             elif item is not None:
+                 if item["kind"] in ("consumption_integrity_failed", "unverifiable_confirmed_send"):
+                     reason = item["kind"]
++                elif not order_known:
++                    reason = "recovery_order_unknown"
++                elif key != next(iter(open_items)):  # ordering guard: only the earliest open item
++                    reason = "out_of_order"
+                 elif key[0] == "consumption" and rec.get("reply_to_nonce") != item["reply_to_nonce"]:
+                     reason = "wrong_transaction"
+                 elif key[0] == "consumption" and rec.get("origin") != item["_origin"]:
+@@ -463,7 +484,11 @@ def project_view(records, project_id):
+         item["_latest_on_site"] = key[0] != "consumption" or latest_on_site.get(item["site"]) == item["reply_to_nonce"]
+     scope = list(open_items.values())  # project-wide: every unresolved item of the project
+     blockers = [{k: v for k, v in item.items() if not k.startswith("_")} for item in scope]
+-    return {"collaboration": True, "effective": effective, "rejected": rejected, "blockers": blockers}
++    if blockers and not order_known:
++        blockers.append({"kind": "recovery_order_unknown"})
++    return {"collaboration": True, "effective": effective, "rejected": rejected, "blockers": blockers,
++            # the only item that may be recovered now (blockers are in event order)
++            "next_recoverable": blockers[0]["ledger_seq"] if blockers and order_known else None}
+ 
+ 
+ def recovery_blockers(records, project_id):
+diff --git a/orchestrator/run.py b/orchestrator/run.py
+index 3a4a724..d8baf33 100644
+--- a/orchestrator/run.py
++++ b/orchestrator/run.py
+@@ -611,7 +611,10 @@ class Runner:
+                            "To recover each item: recover --project-id %s "
+                            "--ledger-seq <ledger_seq> (a consumed reply is taken "
+                            "from its ledger record; a confirmed send needs "
+-                           "--content-file with the exact sent text). All "
++                           "--content-file with the exact sent text), one at a "
++                           "time in the order listed (the order they happened; "
++                           "a later item is refused while an earlier one is "
++                           "open). All "
+                            "message fields and the turn are derived from the "
+                            "ledger. A record that does not match stays in the "
+                            "ledger as history and does not count. Then: "
+@@ -655,7 +658,8 @@ class Runner:
+                 "No unresolved record of this project has this ledger_seq (already "
+                 "recovered, or not a final consumption / confirmed send). Run "
+                 "resume to see what is still open.")
+-        if item["kind"] not in ("unrecorded_final_consumption", "unrecorded_confirmed_send"):
++        if item["kind"] not in ("unrecorded_final_consumption", "unrecorded_confirmed_send") \
++                and item is view["blockers"][0]:
+             return self._recover_refused(
+                 project_id, ledger_seq, item["kind"],
+                 "The source record cannot be verified (its stored integrity "
+@@ -663,6 +667,21 @@ class Runner:
+                 "content hash), so the message cannot be recovered "
+                 "unambiguously. Do not edit the ledger; keep the project "
+                 "paused and report it.")
++        # RC15 candidate 8: the same ordering rule as the replay: only the earliest
++        # unresolved item, in authoritative event order, may be recovered now.
++        if view["next_recoverable"] != ledger_seq:  # ordering guard (recover)
++            if view["next_recoverable"] is None:
++                return self._recover_refused(
++                    project_id, ledger_seq, "recovery_order_unknown",
++                    "The ledger's sequence numbers do not establish the order of "
++                    "the unresolved items, so none can be recovered "
++                    "unambiguously. Do not edit the ledger; keep the project "
++                    "paused and report it.")
++            return self._recover_refused(
++                project_id, ledger_seq, "out_of_order",
++                "Unresolved items are recovered in the order they happened "
++                "(final consumption or send confirmation). Recover ledger_seq "
++                "%s first." % view["next_recoverable"])
+         source = next(x for x in records if x.get("seq") == ledger_seq)
+         text = None
+         if content_file:
+diff --git a/tests/test_recovery_gate.py b/tests/test_recovery_gate.py
+index 883af74..ef93ba1 100644
+--- a/tests/test_recovery_gate.py
++++ b/tests/test_recovery_gate.py
+@@ -42,12 +42,18 @@ process exits (os._exit) right after the durable record.
+     V06 two concurrent run.py recover calls for one item: exactly one message
+     V07 confirmed-send recovery with wrong references, direction, sender or text
+         is rejected; the correct text closes it
+-    V08 several items recovered in sequence: turns stay consecutive, the round
++    V08 several items: the later one is refused first (raw and recover), then
++        chronological recovery, exactly once; turns stay consecutive, the round
+         limit is reached exactly at turn 6
+     V09 a confirmed send without a recorded content hash can never be closed:
+         neither by a hand-written record nor by run.py recover
+     V10 a sent record whose send_nonce and message_id name different sends closes
+         neither of them
++    V11 items are recovered in authoritative event order (final consumption, send
++        confirmation), by both paths: send then reply (a), reply then send (b),
++        confirmation order rather than send_intent order (c); V08: two replies
++    V12 if the ledger's sequence numbers do not establish the order, nothing is
++        recovered
+ 
+ Every blocked send asserts: no new send_intent, no command dispatched to the
+ host, no new turn, no new consumption. RUN_SOURCE=<package root> runs the tests
+@@ -302,20 +308,21 @@ class RecoveryGateTests(_Gate):
+     def test_G07_older_consumption_not_hidden_by_newer_transaction(self):
+         self.send(T1, "chatgpt")
+         x = self.intents()[-1]["nonce"]
+-        self.crash_consume()
+-        # A newer confirmed chatgpt transaction, as candidate 7 allowed after the crash (G01):
+-        # send_intent, send_success and its "sent" message.
++        # A newer, complete chatgpt transaction (send_intent, send_success, "sent" message),
++        # then a durable consumption of the reply to the OLDER send that was never recorded
++        # (as an earlier candidate could leave it). The older consumption must still block.
+         fl = self.run.file_log
+         fl.send_intent(self.r.log_path, PID, "m-newer", "newer", _sha(T2), len(T2), extra={"site": "chatgpt"})
+         fl.send_confirm(self.r.log_path, "m-newer", "sent")
+         fl.append_record(self.r.log_path, {"kind": "message", "project_id": PID, "message_id": "m-newer",
+                                            "send_nonce": "newer", "sender": "muse", "turn_number": 2,
+                                            "content": T2, "status": "sent"})
++        self.forge_consumption(x, "chatgpt", "SYNTH-REPLY-1")
+         self.restart()
+         before = self.snapshot()
+         code, res = call(self.r.advance, PID, site="chatgpt")
+         self.assert_refused((code, res), before)
+-        self.assertIn(x, [b.get("reply_to_nonce") for b in res["recovery"]])
++        self.assertEqual([b.get("reply_to_nonce") for b in res["recovery"]], [x], res)
+ 
+     def test_G08_multiple_unresolved_block_until_all_recovered(self):
+         self.send(T1, "chatgpt")
+@@ -690,18 +697,29 @@ class RecoveryCommandTests(RecoveryIntegrityTests):
+         self.send(T1, "chatgpt")
+         self.send(T2, "muse")
+         x, y = [i["nonce"] for i in self.intents()]
+-        self.crash_consume()
+-        self.forge_consumption(y, "muse", "SYNTH-REPLY-2")
+-        # rejected attempts first: they must not move the turn or the round limit
++        self.crash_consume()                                   # X consumed first ...
++        self.forge_consumption(y, "muse", "SYNTH-REPLY-2")     # ... then Y
++        fx, fy = self.final_for(x), self.final_for(y)
++        # rejected attempts: noise, then the LATER item (Y) first by both paths
+         for n, turn in enumerate((3, 50, 99)):
+-            self.assertEqual(self.recover(self.final_for(y), message_id="m-noise-%d" % n, turn_number=turn,
++            self.assertEqual(self.recover(fy, message_id="m-noise-%d" % n, turn_number=turn,
+                                           content="SYNTH-NOISE"), 0)
++        self.assertEqual(self.recover(fy, message_id="m-raw-y-first"), 0)              # correct but out of order
++        code, res = self.recover_cmd(fy["seq"])
++        self.assertEqual((code, res.get("status"), res.get("reason")), (1, "recovery_refused", "out_of_order"), res)
+         self.restart()
++        view = self.run.file_log.project_view(self.ledger(), PID)
++        self.assertEqual(view["effective"][-1]["turn_number"], 2)
+         self.assertEqual(self.r._turn_number(PID), 2)
+-        # recover the muse item first, then the chatgpt one (any order; turns stay consecutive)
+-        for nonce, turn in ((y, 3), (x, 4)):
+-            code, res = self.recover_cmd(self.final_for(nonce)["seq"])
++        self.assertEqual([b["reply_to_nonce"] for b in view["blockers"]], [x, y])     # recovery state unchanged
++        self.assertEqual(view["next_recoverable"], fx["seq"])
++        self.assertIn(("m-raw-y-first", "out_of_order"), [(z["message_id"], z["reason"]) for z in view["rejected"]])
++        # chronological recovery: X (turn 3), then Y (turn 4); each exactly once
++        for f, turn in ((fx, 3), (fy, 4)):
++            code, res = self.recover_cmd(f["seq"])
+             self.assertEqual((code, res.get("status"), res.get("turn_number")), (0, "recovered", turn), res)
++        code, res = self.recover_cmd(fy["seq"])
++        self.assertEqual((code, res.get("reason")), (1, "no_open_item_at_ledger_seq"), res)
+         self.restart()
+         self.assertEqual(call(self.r.resume, PID)[0], 0)
+         code, res = call(self.r.advance, PID, reply_file=self.reply_file(T3), site="chatgpt")
+@@ -710,7 +728,8 @@ class RecoveryCommandTests(RecoveryIntegrityTests):
+         self.assertEqual((code, res.get("status"), res.get("turn_number")), (0, "next_round_needed", 6), res)
+         code, res = call(self.r.advance, PID, reply_file=self.reply_file("RC15-G-OTHER"), site="chatgpt")
+         self.assertEqual((code, res.get("error")), (1, "round_cap_reached"), res)     # exactly at turn 6
+-        self.assertEqual([m["turn_number"] for m in self.r._messages(PID)], [1, 2, 3, 4, 5, 6])
++        self.assertEqual([(m["turn_number"], m["content"]) for m in self.r._messages(PID)],
++                         [(1, T1), (2, T2), (3, "SYNTH-REPLY-1"), (4, "SYNTH-REPLY-2"), (5, T3), (6, "SYNTH-REPLY-3")])
+         self.assert_clean()
+ 
+ 
+@@ -779,6 +798,96 @@ class RecoveryReferenceTests(RecoveryCommandTests):
+         self.assert_clean()
+ 
+ 
++class RecoveryOrderTests(RecoveryReferenceTests):
++    """Review of a1de590: unresolved items are recovered in authoritative event order."""
++    test_V09_send_without_content_hash_cannot_be_closed = None
++    test_V10_conflicting_send_nonce_and_message_id = None
++
++    def raw_sent(self, intent, text, mid):
++        self.append_raw({"kind": "message", "project_id": PID, "message_id": mid, "send_nonce": intent["nonce"],
++                         "sender": "muse", "turn_number": self.r._turn_number(PID) + 1, "content": text,
++                         "status": "sent"})
++
++    def test_V11a_confirmed_send_then_consumed_reply(self):
++        p = CTX.Process(target=crash_after_send_success_worker, args=(self.root, self.script, self.reply_file(T1)))
++        run_procs([p])
++        self.assertEqual(p.exitcode, 9)                        # A: delivered, its "sent" message missing
++        self.restart()
++        a = self.intents()[-1]
++        self.forge_consumption(a["nonce"], "chatgpt", "SYNTH-REPLY-1")    # C: then its reply consumed
++        self.restart()
++        c = self.final_for(a["nonce"])
++        self.assertEqual(self.recover(c, message_id="m-raw-c-first"), 0)
++        self.restart()
++        self.assertEqual(self.r._turn_number(PID), 0)
++        code, res = self.recover_cmd(c["seq"])
++        self.assertEqual((code, res.get("reason")), (1, "out_of_order"), res)
++        code, res = self.recover_cmd(a["seq"], T1)
++        self.assertEqual((code, res.get("status"), res.get("turn_number")), (0, "recovered", 1), res)
++        code, res = self.recover_cmd(c["seq"])
++        self.assertEqual((code, res.get("status"), res.get("turn_number")), (0, "recovered", 2), res)
++        self.assertEqual([(m["status"], m["turn_number"]) for m in self.r._messages(PID)], [("sent", 1), ("received", 2)])
++        self.assertEqual(call(self.r.resume, PID)[0], 0)
++        self.assert_clean()
++
++    def test_V11b_consumed_reply_then_confirmed_send(self):
++        self.send(T1, "chatgpt")
++        self.crash_consume()                                   # C: consumed first
++        b = self.confirmed_send("s-later", T2)                 # B: delivered later, message missing
++        c = self.final_for(self.intents()[0]["nonce"])
++        self.raw_sent(b, T2, "m-raw-b-first")                  # raw path, later item first
++        self.restart()
++        code, res = self.recover_cmd(b["seq"], T2)             # recover path, later item first
++        self.assertEqual((code, res.get("reason")), (1, "out_of_order"), res)
++        self.assertEqual(self.r._turn_number(PID), 1)
++        code, res = self.recover_cmd(c["seq"])
++        self.assertEqual((code, res.get("status"), res.get("turn_number")), (0, "recovered", 2), res)
++        code, res = self.recover_cmd(b["seq"], T2)
++        self.assertEqual((code, res.get("status"), res.get("turn_number")), (0, "recovered", 3), res)
++        self.assertEqual([(m["status"], m["content"]) for m in self.r._messages(PID)],
++                         [("sent", T1), ("received", "SYNTH-REPLY-1"), ("sent", T2)])
++        self.assertEqual(call(self.r.resume, PID)[0], 0)
++        self.assert_clean()
++
++    def test_V11c_event_order_not_send_intent_order(self):
++        fl = self.run.file_log
++        fl.send_intent(self.r.log_path, PID, "m-s-first", "s-first", _sha(T1), len(T1), extra={"site": "chatgpt"})
++        fl.send_intent(self.r.log_path, PID, "m-s-second", "s-second", _sha(T2), len(T2), extra={"site": "muse"})
++        fl.send_confirm(self.r.log_path, "m-s-second", "sent")     # the second intent is confirmed first
++        fl.send_confirm(self.r.log_path, "m-s-first", "sent")
++        self.restart()
++        first, second = self.intents()
++        code, res = self.recover_cmd(first["seq"], T1)
++        self.assertEqual((code, res.get("reason")), (1, "out_of_order"), res)
++        for intent, text, turn in ((second, T2, 1), (first, T1, 2)):
++            code, res = self.recover_cmd(intent["seq"], text)
++            self.assertEqual((code, res.get("status"), res.get("turn_number")), (0, "recovered", turn), res)
++        self.assertEqual(call(self.r.resume, PID)[0], 0)
++
++    def test_V12_order_cannot_be_established(self):
++        self.send(T1, "chatgpt")
++        self.crash_consume()
++        final = self.final_for(self.intents()[-1]["nonce"])
++        with open(self.r.log_path, encoding="utf-8") as handle:
++            lines = handle.read().splitlines()
++        rec = json.loads(lines[1])
++        rec["seq"] = 1                                         # a repeated sequence number
++        lines[1] = json.dumps(rec)
++        with open(self.r.log_path, "w", encoding="utf-8") as handle:
++            handle.write("\n".join(lines) + "\n")
++        self.restart()
++        code, res = call(self.r.resume, PID)
++        self.assertEqual((code, res.get("status")), (1, "manual_recovery_required"), res)
++        self.assertIn("recovery_order_unknown", [b["kind"] for b in res["recovery"]], res)
++        code, res = self.recover_cmd(final["seq"])
++        self.assertEqual((code, res.get("reason")), (1, "recovery_order_unknown"), res)
++        self.assertEqual(self.recover(final, message_id="m-raw-unknown-order"), 0)
++        self.restart()
++        self.assertNotIn("m-raw-unknown-order", [m["message_id"] for m in self.r._messages(PID)])
++        self.assertEqual(call(self.r.resume, PID)[0], 1)
++        self.assertEqual(self.host().commands, [])
++
++
+ class AdapterEntryTests(_Gate):
+     def test_E01_direct_adapter_calls_on_a_blocked_project(self):
+         self.send(T1, "chatgpt")
+@@ -977,6 +1086,17 @@ MUTATIONS = {
+          "                    conflict = by_mid is not None and by_mid.get(\"nonce\") != rec.get(\"send_nonce\")\n",
+          "                    conflict = False\n"),
+         "RecoveryReferenceTests.test_V10_conflicting_send_nonce_and_message_id", "!= []"],
++    "ordering_guard_removed": [
++        ("orchestrator/file_log.py",
++         "                elif key != next(iter(open_items)):  # ordering guard: only the earliest open item\n",
++         "                elif False:  # ordering guard: only the earliest open item\n"),
++        ("orchestrator/run.py", "        if view[\"next_recoverable\"] != ledger_seq:  # ordering guard (recover)\n",
++         "        if False:  # ordering guard (recover)\n"),
++        "RecoveryCommandTests.test_V08_several_items_in_sequence_and_round_limit", "no_open_item_at_ledger_seq"],
++    "recover_ordering_guard_only_removed": [
++        ("orchestrator/run.py", "        if view[\"next_recoverable\"] != ledger_seq:  # ordering guard (recover)\n",
++         "        if False:  # ordering guard (recover)\n"),
++        "RecoveryOrderTests.test_V11b_consumed_reply_then_confirmed_send", "written_record_not_accepted"],
+     "resume_guard_removed": [
+         ("orchestrator/run.py", "        blockers = self._recovery_blockers(project_id)  # gate: resume\n",
+          "        blockers = []  # gate: resume\n"),

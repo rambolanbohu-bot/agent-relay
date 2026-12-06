@@ -229,8 +229,8 @@ class LocalApprovalPage:
     def serve_forever(self):
         handler = self._make_handler()
         self.server = ThreadingHTTPServer(("127.0.0.1", self.port), handler)
-        print(f"Agent Relay 本地审批页：{self.url()}", flush=True)
-        print("只监听 127.0.0.1；用 Ctrl+C 停止。", flush=True)
+        _say(f"Agent Relay 本地审批页：{self.url()}")
+        _say("只监听 127.0.0.1；用 Ctrl+C 停止。")
         try:
             self.server.serve_forever()
         except KeyboardInterrupt:
@@ -456,6 +456,27 @@ class LocalApprovalPage:
         return Handler
 
 
+def _tolerate_console_encoding():
+    """A legacy Windows console code page (cp1252/cp437) cannot encode the
+    Chinese messages. Replace unencodable characters instead of crashing:
+    the install PIN is ASCII digits and must always be shown."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
+def _say(text):
+    """print() that survives a console code page that cannot encode ``text``
+    (a crash here used to kill the server thread before serve_forever)."""
+    try:
+        print(text, flush=True)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(text.encode(encoding, "replace").decode(encoding), flush=True)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Agent Relay local approval page (127.0.0.1 only)")
@@ -470,6 +491,7 @@ def main(argv=None):
     p_serve.add_argument("--port", type=int, default=0)
     p_serve.add_argument("--approver", default="leo")
     args = parser.parse_args(argv)
+    _tolerate_console_encoding()
     if args.command == "set-pin":
         pin = set_pin(args.pin_file, args.pin)
         # Shown ONCE: the installer shows this to Leo and never stores it.

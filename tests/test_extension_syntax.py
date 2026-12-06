@@ -56,9 +56,13 @@ class TestExtension(unittest.TestCase):
             manifest = json.load(f)
         self.assertEqual(manifest.get("manifest_version"), 3)
         # RC3: tabs added because background.js calls chrome.tabs.query().
-        # Nothing else: still no <all_urls>, no file access, no cookies.
+        # RC15 candidate 2: storage added for chrome.storage.session, which
+        # keeps the native-host reconnect budget across service-worker
+        # restarts (no install warning; session area only, cleared when the
+        # browser restarts). Nothing else: no <all_urls>, no file access,
+        # no cookies.
         self.assertEqual(sorted(manifest.get("permissions", [])),
-                         sorted(["nativeMessaging", "tabs"]))
+                         sorted(["nativeMessaging", "tabs", "storage"]))
         host_perms = manifest.get("host_permissions", [])
         self.assertEqual(sorted(host_perms), sorted([
             "https://chatgpt.com/*", "https://muse.ai/*"]))
@@ -72,6 +76,31 @@ class TestExtension(unittest.TestCase):
             matches.extend(cs.get("matches", []))
         self.assertEqual(sorted(matches), sorted([
             "https://chatgpt.com/*", "https://muse.ai/*"]))
+
+    def test_candidate_4_popup_and_no_new_permission(self):
+        """RC15 candidate 4: the popup is the only authorization entry; no
+        permission was added (no scripting, cookies, history, debugger,
+        webNavigation, activeTab), the extension id key is unchanged."""
+        with open(os.path.join(EXT, "manifest.json"), "r", encoding="utf-8") as f:
+            manifest = json.load(f)
+        self.assertEqual(manifest["version"], "1.0.8")  # candidate 8
+        self.assertEqual(manifest["action"]["default_popup"], "popup.html")
+        text = json.dumps(manifest)
+        for forbidden in ("debugger", "cookies", "history", "scripting", "webNavigation",
+                          "activeTab", "<all_urls>", "externally_connectable",
+                          "web_accessible_resources"):
+            self.assertNotIn(forbidden, text, forbidden)
+        self.assertEqual([cs["all_frames"] for cs in manifest["content_scripts"]], [False])
+        with open(os.path.join(EXT, "popup.html"), encoding="utf-8") as f:
+            html = f.read()
+        self.assertIn('<script src="popup.js"></script>', html)
+        self.assertEqual(html.count("<script"), 1)  # no inline script (MV3 CSP)
+        with open(os.path.join(EXT, "popup.js"), encoding="utf-8") as f:
+            popup = f.read()
+        # Nothing can be typed in: no input field, no prompt (no tab id, port,
+        # cookie, password or URL is ever asked for).
+        for field in ("<input", "<textarea", "contenteditable", "prompt(", "window.open"):
+            self.assertNotIn(field, (html + popup).lower(), field)
 
     def test_fixed_extension_id_matches_key(self):
         """The manifest carries a fixed public key; Chrome derives the
@@ -100,7 +129,7 @@ class TestExtension(unittest.TestCase):
         node = shutil.which("node")
         if not node:
             self.skipTest("node not available for JS syntax check")
-        for name in ("content.js", "background.js"):
+        for name in ("content.js", "background.js", "popup.js"):
             proc = subprocess.run([node, "--check",
                                    os.path.join(EXT, name)],
                                   capture_output=True, text=True, timeout=30)
@@ -108,7 +137,7 @@ class TestExtension(unittest.TestCase):
                              f"{name}: {proc.stderr}")
 
     def test_no_forbidden_capabilities(self):
-        for name in ("content.js", "background.js"):
+        for name in ("content.js", "background.js", "popup.js"):
             with open(os.path.join(EXT, name), "r",
                       encoding="utf-8") as f:
                 src = _strip_js_comments(f.read())
