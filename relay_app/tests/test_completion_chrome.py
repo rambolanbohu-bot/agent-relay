@@ -27,6 +27,7 @@ A06 ChatGPT-like sent message: the image sits next to the text bubble inside the
 A07 the thumbnail appears only after the wait: re-check finds it, nothing is added twice
 C01 AVIF converted for real by Chrome's decoder to a PNG (64x48, PNG bytes) before it reaches the page's file input
 B01 old Relay text in a new chat's box: recognised by its hash and emptied; B02 a user's draft: reported, never emptied
+J10 a real reply with Markdown code fences, quotes, Chinese and 30 000 characters is read through the real MCP
 
 Skipped when Chrome or the MCP server is not available (RELAY_TEST_CHROME=<chrome binary>).
 """
@@ -169,6 +170,8 @@ PAGES = {
                "const b=new Uint8Array(await f.slice(0,8).arrayBuffer());const c=document.createElement('span');"
                "c.setAttribute('data-testid','attachment-chip');c.textContent=f.name+'|'+f.type+'|'+(b[1]===0x50&&b[2]===0x4e&&b[3]===0x47?'PNGBYTES':'OTHER');"
                "document.getElementById('chipc').appendChild(c);}});</script>"),
+    "j_fence": (TURNS % ('<div data-response-body>' + 'Here is code:\n```python\nprint("hi")\n```\n“中文”\'q\'\n'.replace('<', '&lt;')
+                         + '长' * 30000 + '</div>'), FORM % "", ""),
     "busy": (TURNS % '<article><div data-response-body class="result-streaming">partial</div></article>', FORM % "", ""),
 }
 
@@ -506,6 +509,13 @@ class PageScript(unittest.TestCase):
         snap = u.composer_snapshot("a1")
         self.assertEqual(u.composer_clear("a1", "not-its-hash"), {"ok": False, "error": "changed"})   # hash must match
         self.assertEqual(self.read_box("b_user", "#prompt-textarea"), "我自己写了一半的草稿")              # untouched
+
+    def test_J10_fences_and_long_reply_through_real_mcp(self):
+        st = self.results["j_fence"]
+        self.assertIn('```python', st["reply"])
+        self.assertIn('print("hi")', st["reply"])
+        self.assertIn("“中文”'q'", st["reply"])
+        self.assertEqual(st["reply"].count("长"), 30000)
 
     def test_P10_identity_fields(self):
         st = self.results["hidden"]

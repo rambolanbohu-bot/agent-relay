@@ -314,6 +314,7 @@ class App:
             return {"focus_audit": b.focus_audit, "submit_mode": b.submit_mode, "focus_log": b.focus_log[-100:],
                     "last_submit": b.last_submit, "completion": b.last_completion,
                     "delivery_log": b.delivery_log[-100:], "build": self.build, "last_fill": b.last_fill,
+                    "parse_log": b.parse_log[-50:],
                     "drafts": [{k: d.get(k) for k in ("agent", "meeting", "nonce", "t")} for d in b.drafts],
                     "completion_log": b.completion_log[-100:], "errors": self.meetings.error_log[-20:],
                     "browser_events": b.events[-50:], "storage_error": self.meetings.storage_error,

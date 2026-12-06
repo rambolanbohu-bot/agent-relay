@@ -260,6 +260,91 @@ class SeqClient(FakeClient):
         return super().request(method, params)
 
 
+def mcp_answer(value, after=""):
+    """Exactly how chrome-devtools-mcp 1.15.0 prints an evaluate_script result (tools/script.js)."""
+    return "Script ran on page and returned:\n```json\n%s\n```%s" % (json.dumps(value, ensure_ascii=False), after)
+
+
+class Parse(unittest.TestCase):
+    """J01-J06 AR-FIX-004: page answers are decoded as one JSON value from the fence, so ``` inside
+    chat text no longer cuts them ("Unterminated string"); unreadable answers are content-free."""
+
+    TEXTS = ["普通中文回复，带“引号”和 'single' quotes",
+             "Markdown:\n```python\nprint(\"hi\")\n```\n结束",
+             "```\n```json\n{\"fake\": 1}\n```",
+             "多行\n\n- 列表\n> 引用\n\\ 反斜杠 \t tab",
+             "长" * 50000 + "```" + "尾"]
+
+    def test_J01_markdown_fences_quotes_chinese_long(self):
+        from relay_app.browser import _json_of
+        for t in self.TEXTS:
+            v = {"reply": t, "last_user": t, "user_turns": 3}
+            self.assertEqual(_json_of(mcp_answer(v)), v, t[:30])
+
+    def test_J02_other_sections_after_the_value(self):
+        from relay_app.browser import _json_of
+        v = {"reply": "a ``` b"}
+        self.assertEqual(_json_of(mcp_answer(v, "\n## Console messages\n```\nerror x\n```")), v)
+
+    def test_J03_incomplete_answer_is_reported_without_content(self):
+        from relay_app.browser import _json_of, PageAnswerError
+        broken = mcp_answer({"reply": "秘密内容 secret"})[:-12]                # cut inside the value
+        with self.assertRaises(PageAnswerError) as ctx:
+            _json_of(broken)
+        e = ctx.exception
+        self.assertEqual((e.kind, e.length), ("truncated", len(broken)))
+        self.assertNotIn("秘密", str(e))
+        self.assertNotIn("secret", str(e))
+        with self.assertRaises(PageAnswerError) as ctx:
+            _json_of("Script ran on page and returned:\n```json\nundefined\n```")
+        self.assertEqual(ctx.exception.kind, "undefined")
+
+    def test_J04_read_only_scripts_are_retried(self):
+        b = browser([URL])
+        good = {"user_turns": 1, "last_user": "x", "reply": None}
+        answers = [mcp_answer(good)[:-15], mcp_answer(good)]
+        orig = b.client.request
+
+        def req(method, params):
+            if params["name"] == "evaluate_script":
+                b.client.calls.append("evaluate_script")
+                return {"content": [{"type": "text", "text": answers.pop(0) if len(answers) > 1 else answers[0]}]}
+            return orig(method, params)
+        b.client.request = req
+        self.assertEqual(b.script("a1", P.state)[1], good)
+        self.assertEqual((b.parse_log[-1]["script"], b.parse_log[-1]["retried"]), ("state", True))
+
+    def test_J05_scripts_that_change_the_page_are_never_re_run(self):
+        from relay_app.browser import PageAnswerError
+        b = browser([URL])
+        n = {"insert": 0, "submit": 0}
+        orig = b.client.request
+
+        def req(method, params):
+            if params["name"] == "evaluate_script":
+                f = params["arguments"]["function"]
+                n["submit" if "best.el.click()" in f else "insert"] += 1
+                return {"content": [{"type": "text", "text": mcp_answer({"ok": True})[:-10]}]}
+            return orig(method, params)
+        b.client.request = req
+        for fn in (P.insert, P.submit):
+            with self.assertRaises(PageAnswerError):
+                b.script("a1", fn, {"text": "t", "own": [], "nonce": "n"})
+        self.assertEqual(n, {"insert": 1, "submit": 1})
+
+    def test_J06_unreadable_answer_during_send(self):
+        """Before submit -> definitely not sent; while the click may have happened -> uncertain."""
+        b = browser([URL])
+        orig = b.client.request
+        b.client.request = lambda m, p: {"content": [{"type": "text", "text": mcp_answer({"ok": True})[:-10]}]} \
+            if p["name"] == "evaluate_script" else orig(m, p)
+        b.write({"nonce": "j1", "type": "send", "site": "a1", "text": "hi", "session_id": "P"})
+        env = b.wait("j1", 1)["envelope"]
+        self.assertEqual((env["delivery"], env["error"]), ("not_sent", "relay_internal_error_before_submit"))
+        self.assertNotIn("press_key", b.client.calls)
+        self.assertIn("page_answer_unreadable:truncated", b.error_log[-1]["error"])
+
+
 class Completion(unittest.TestCase):
     """C01-C08 reply completion is judged from several signals (P0, Business evidence: every
     snapshot was 'still generating' although ChatGPT had finished)."""

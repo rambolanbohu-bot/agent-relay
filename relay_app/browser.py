@@ -38,6 +38,8 @@ ALLOWED_TOOLS = frozenset(("list_pages", "evaluate_script", "press_key", "type_t
 # Never used: they would raise or focus a window / tab the user is working in.
 FOREGROUND_TOOLS = frozenset(("select_page", "click", "hover", "drag", "fill", "fill_form", "navigate_page"))
 MCP_VERSION = "1.15.0"
+# page scripts that only read (safe to run again); everything else changes the page
+READ_ONLY_SCRIPTS = frozenset((P.state, P.probe, P.upload_state, P.composer_snapshot, P.inspect))
 
 
 class Refused(Exception):
@@ -135,9 +137,37 @@ def _text(result):
                      if isinstance(c, dict) and c.get("type") == "text")
 
 
+class PageAnswerError(ValueError):
+    """The page's answer could not be read as JSON. Carries only content-free facts."""
+
+    def __init__(self, kind, length, pos=None):
+        super().__init__("page_answer_unreadable:%s:len=%d:pos=%s" % (kind, length, pos))
+        self.kind, self.length, self.pos = kind, length, pos
+
+
+_EVAL_MARK = "Script ran on page and returned:"
+_FENCE = "```json"
+
+
 def _json_of(text):
-    m = re.search(r"```json\s*(.*?)\s*```", text, re.S)
-    return json.loads(m.group(1) if m else text)
+    """The value evaluate_script returned. chrome-devtools-mcp prints it as ONE line of
+    JSON.stringify output between ```json and ``` (tools/script.js performEvaluation), but that
+    JSON may itself contain ``` (Markdown code fences in chat text) and the response may continue
+    with other sections (console messages). So the value is decoded from the start of the fence
+    with raw_decode - exactly one JSON value, whatever follows - never by searching for the
+    closing fence (that cut answers holding ``` short: "Unterminated string")."""
+    text = text or ""
+    i = text.find(_EVAL_MARK)
+    j = text.find(_FENCE, i if i >= 0 else 0)
+    start = j + len(_FENCE) if j >= 0 else 0
+    body = text[start:].lstrip()
+    if body.startswith("undefined"):
+        raise PageAnswerError("undefined", len(text))
+    try:
+        value, _ = json.JSONDecoder().raw_decode(body)
+    except ValueError as error:
+        raise PageAnswerError("truncated" if j >= 0 else "no_fence", len(text), getattr(error, "pos", None)) from None
+    return value
 
 
 def find_entry(data_dir):
@@ -171,7 +201,7 @@ class Browser:
         self.submit_mode = os.environ.get("RELAY_SUBMIT_MODE") or "enter"
         self.last_submit, self.last_completion, self.completion_log = {}, {}, []
         self.delivery_log = []
-        self._stage, self.error_log = {}, []
+        self._stage, self.error_log, self.parse_log = {}, [], []
         self._stable, self.extra_stable_s = {}, 4.0
         self.last_fill, self.drafts, self.drafts_path = {}, [], None
         self.submit_wait_s = 15.0
@@ -503,10 +533,23 @@ class Browser:
         return sends[-1] if sends else None
 
     def script(self, agent_id, fn, arg=None, expect=None):
+        """Run one page script. A READ-ONLY script whose answer cannot be read is run again (at
+        most 2 more times); a script that types, clicks, uploads or clears is never re-run - its
+        unreadable answer is reported to the caller (send: stage-based not-sent / uncertain)."""
         _, cfg = self._agent(agent_id)
-        pid = self.page_id(agent_id, expect)
-        out = self._call("evaluate_script", {"pageId": pid, "function": fn(cfg, arg)}, agent_id)
-        return pid, _json_of(out)
+        tries = 3 if fn in READ_ONLY_SCRIPTS else 1
+        for n in range(tries):
+            pid = self.page_id(agent_id, expect)
+            out = self._call("evaluate_script", {"pageId": pid, "function": fn(cfg, arg)}, agent_id)
+            try:
+                return pid, _json_of(out)
+            except PageAnswerError as error:
+                self.parse_log = (self.parse_log + [{"t": time.time(), "agent": agent_id, "script": fn.__name__,
+                                                     "kind": error.kind, "length": error.length, "pos": error.pos,
+                                                     "try": n + 1, "retried": n + 1 < tries}])[-100:]
+                if n + 1 >= tries:
+                    raise
+                time.sleep(0.3)
 
     # -- Adapter hooks (same envelopes as the Candidate 8 extension) ------------------
     def write(self, cmd):
