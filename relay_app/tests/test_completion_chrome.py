@@ -25,6 +25,8 @@ A03 the page shows nothing: "upload_not_shown_on_page"   A04 a .png whose bytes 
 A05 Muse-like: only a thumbnail + remove button in a tray OUTSIDE the form, no file name; history images ignored
 A06 ChatGPT-like sent message: the image sits next to the text bubble inside the same message container
 A07 the thumbnail appears only after the wait: re-check finds it, nothing is added twice
+C01 AVIF converted for real by Chrome's decoder to a PNG (64x48, PNG bytes) before it reaches the page's file input
+B01 old Relay text in a new chat's box: recognised by its hash and emptied; B02 a user's draft: reported, never emptied
 
 Skipped when Chrome or the MCP server is not available (RELAY_TEST_CHROME=<chrome binary>).
 """
@@ -56,6 +58,7 @@ POST = ("<script>const e=document.getElementById('prompt-textarea');document.get
         "ev.preventDefault();const d=document.createElement('div');d.setAttribute('data-user-message-bubble','true');"
         "const t=document.createElement('div');t.setAttribute('data-search-result-target','');t.textContent=e.value;d.appendChild(t);"
         "document.querySelector('main').appendChild(d);e.value='';});</script>")
+AVIF = "AAAAIGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZk1BMUIAAADrbWV0YQAAAAAAAAAhaGRscgAAAAAAAAAAcGljdAAAAAAAAAAAAAAAAAAAAAAOcGl0bQAAAAAAAQAAAB5pbG9jAAAAAEQAAAEAAQAAAAEAAAETAAAAogAAAChpaW5mAAAAAAABAAAAGmluZmUCAAAAAAEAAGF2MDFDb2xvcgAAAABqaXBycAAAAEtpcGNvAAAAFGlzcGUAAAAAAAAAQAAAADAAAAAQcGl4aQAAAAADCAgIAAAADGF2MUOBAAwAAAAAE2NvbHJuY2x4AAEADQAGgAAAABdpcG1hAAAAAAAAAAEAAQQBAoMEAAAAqm1kYXQSAAoJGBV/vaICGg0IMpIBRTHh4ZlAgggnlAAAAtvTytbEwrcvS4TITg6vbkYLKGptURB7taix3YzNf4ouf5PrkXO3wGv2MBbWXFVLLIlK3kEmDIWCLJEeTCbPHMqmPmaxoflUg3ep4hR38FHAa4ZIA+u7h2d08DVCVsv3PRmUd0CmMgnJgcAfrNqDL/MY/CfceJuZJRZEl7Lu49/IpnhaZNA="
 UTURNS = "".join('<div data-message-author-role="user" data-message-id="u%d"><div data-user-message-bubble="true">'
                  '<div data-search-result-target>earlier %d</div></div></div><div data-response-body>answer %d</div>' % (i, i, i)
                  for i in range(3))
@@ -159,6 +162,13 @@ PAGES = {
                '<div data-search-result-target>我的问题</div></div></div><div class="imgs"><img width="120" height="90" '
                'src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></div></article><article><div data-response-body>回答</div></article>',
                '<form><textarea id="prompt-textarea"></textarea></form>', ""),
+    "b_old": ("", '<form><textarea id="prompt-textarea">旧会议里 Relay 没发出去的消息</textarea></form>', ""),
+    "b_user": ("", '<form><textarea id="prompt-textarea">我自己写了一半的草稿</textarea></form>', ""),
+    "a_conv": ("", '<form><div id="chipc"></div><input type="file" id="fc" style="display:none"><textarea id="prompt-textarea"></textarea></form>',
+               "<script>document.getElementById('fc').addEventListener('change',async(ev)=>{for(const f of ev.target.files){"
+               "const b=new Uint8Array(await f.slice(0,8).arrayBuffer());const c=document.createElement('span');"
+               "c.setAttribute('data-testid','attachment-chip');c.textContent=f.name+'|'+f.type+'|'+(b[1]===0x50&&b[2]===0x4e&&b[3]===0x47?'PNGBYTES':'OTHER');"
+               "document.getElementById('chipc').appendChild(c);}});</script>"),
     "busy": (TURNS % '<article><div data-response-body class="result-streaming">partial</div></article>', FORM % "", ""),
 }
 
@@ -177,7 +187,7 @@ class Site(http.server.BaseHTTPRequestHandler):
         turns, form, extra = PAGES[name]
         if name == "f_reuse":
             form = form % MD
-        late = name.startswith(("f_", "s_", "k_", "t_", "u_", "a_"))              # fixture scripts run after the form exists
+        late = name.startswith(("f_", "s_", "k_", "t_", "u_", "a_", "b_"))              # fixture scripts run after the form exists
         body = "<!doctype html><html><body>%s<main>%s</main>%s</body></html>" % ("" if late else extra, turns,
                                                                                   form + (extra if late else ""))
         self.send_response(200)
@@ -229,7 +239,7 @@ class PageScript(unittest.TestCase):
                 res = cls.cl.request("tools/call", {"name": "evaluate_script",
                                                     "arguments": {"pageId": pid, "function": P.state(cls.cfg)}})
                 cls.results[name] = _json_of(_text(res))
-                if name.startswith(("s_", "k_", "t_", "u_", "a_")):
+                if name.startswith(("s_", "k_", "t_", "u_", "a_", "b_")):
                     cls.pages_by_name[name] = (pid, url)
                 if name.startswith("f_"):
                     from relay_app.browser import fnv, loose
@@ -472,6 +482,30 @@ class PageScript(unittest.TestCase):
         n = _json_of(_text(self.cl.request("tools/call", {"name": "evaluate_script", "arguments": {
             "pageId": pid, "function": "() => ({n: document.querySelectorAll('#tray2 img').length})"}})))["n"]
         self.assertEqual(n, 1)                                          # not added twice
+
+    def test_C01_avif_converted(self):
+        import base64
+        b = self.browser_for("a_conv")
+        self.assertIsNone(b.attach("a1", self.file("F0000abd3_photo.avif", base64.b64decode(AVIF)), wait_s=6,
+                                   convert="image/png"))
+        self.assertEqual({k: b.last_attach["a1"]["converted"][k] for k in ("type", "width", "height")},
+                         {"type": "image/png", "width": 64, "height": 48})
+        pid, _ = self.pages_by_name["a_conv"]
+        chip = _json_of(_text(self.cl.request("tools/call", {"name": "evaluate_script", "arguments": {
+            "pageId": pid, "function": "() => ({t: document.getElementById('chipc').innerText})"}})))["t"]
+        self.assertEqual(chip, "photo.png|image/png|PNGBYTES")          # a real PNG, not a renamed AVIF
+
+    def test_B01_B02_old_text(self):
+        from relay_app.browser import P_loose_hash
+        b = self.browser_for("b_old")
+        b.drafts = [{"agent": "a1", "hash": P_loose_hash("旧会议里 Relay 没发出去的消息")}]
+        snap = b.composer_snapshot("a1")
+        self.assertEqual((snap["text_len"] > 0, snap["loose_hash"] in {d["hash"] for d in b.drafts}), (True, True))
+        self.assertEqual(b.composer_clear("a1", snap["loose_hash"])["text_len"], 0)
+        u = self.browser_for("b_user")
+        snap = u.composer_snapshot("a1")
+        self.assertEqual(u.composer_clear("a1", "not-its-hash"), {"ok": False, "error": "changed"})   # hash must match
+        self.assertEqual(self.read_box("b_user", "#prompt-textarea"), "我自己写了一半的草稿")              # untouched
 
     def test_P10_identity_fields(self):
         st = self.results["hidden"]

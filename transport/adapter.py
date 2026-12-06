@@ -87,6 +87,8 @@ DEFINITELY_NOT_SENT = {
     "composer_or_send_button_missing",
     # Agent Relay V2: the message box holds someone else's text; nothing was typed or submitted
     "composer_has_other_text",
+    # Agent Relay V2: an internal error before anything was submitted
+    "relay_internal_error_before_submit",
     "unsupported_chat_page",
     "send_button_disabled_streaming",
     "composer_input_not_accepted",

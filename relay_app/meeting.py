@@ -46,7 +46,7 @@ DEFAULT_BUDGET = {"chars": 500, "max_ai": 20, "minutes": 15, "chain": 10}
 LONG_FACTOR = 1.5
 CONTEXT_ITEMS = 10                     # originals a replacement member receives
 CMD_RE = re.compile(r"^[\s>*_`#]*/(final|summary|artifact|topic|close)\b[ \t:：]*([^\n]*)", re.I)
-MAX_FILE_BYTES = 50 * 1024 * 1024
+MAX_FILE_BYTES = 20 * 1024 * 1024          # application limit; the platform's own limit applies if stricter
 
 T = {
     "zh": {
@@ -259,7 +259,7 @@ class Meetings:
     def _elapsed_min(self, m):
         return (m.get("run_s", 0) + ((_now() - m["run_since"]) if m.get("run_since") else 0)) / 60.0
 
-    def _set_status(self, m, status, note=None):
+    def _set_status(self, m, status, note=None, reason=None):
         if m["status"] == "running" and status != "running" and m.get("run_since"):
             m["run_s"] = m.get("run_s", 0) + _now() - m["run_since"]
             m["run_since"] = None
@@ -268,6 +268,14 @@ class Meetings:
         if m["status"] != status:
             m["status"] = status
             self._event(m, note or status, show=True, status=status)
+        if status == "paused":                               # AR-FIX-001: who / what paused it
+            m["pause_reason"] = reason or {"kind": "user" if note == "paused by the user" else
+                                           "disconnected" if note == "paused: browser disconnected" else
+                                           "restart" if note == "paused: Agent Relay restarted" else
+                                           "other_meeting" if note == "paused: another meeting started" else "other",
+                                           "t": _now()}
+        elif status in ("running", "budget"):
+            m.pop("pause_reason", None)
 
     def _agent(self, m, aid):
         return m["agents"].setdefault(aid, {"state": "idle", "issue": None, "detail": None, "since": _now(),
@@ -403,15 +411,86 @@ class Meetings:
                     pin = b.pins.get(aid) if hasattr(b, "pins") else None
                     if url and pin is not None and dict(b.pages()).get(pin) == url:
                         self._mutate(mid, lambda x: x["sessions"][aid].update(state="ok"))
+                        self._composer_precheck(mid, aid)
                         continue
                     _, loaded = b.open_page(aid, new_chat_url(cfg, known[aid]["url"]))
                     kind = classify(cfg, loaded)
                     self._mutate(mid, lambda x: (x["bindings"].__setitem__(aid, loaded),
                                                  x["sessions"][aid].update(state="ok" if kind else "unknown")))
+                    self._composer_precheck(mid, aid)
                     continue
                 self._verify_session(mid, aid, url, cfg, first, last)
             except Exception as error:                      # the router reports a missing tab per agent
                 self._mutate(mid, lambda x, e=str(error): self._event(x, "open_page_failed: " + e[:160], agent=aid))
+
+    def _composer_precheck(self, mid, aid):
+        """AR-FIX-002: before a meeting sends anything to this AI, its message box must be empty.
+        Text Agent Relay itself left unsent (its hash is in the persisted draft list, any meeting)
+        is copied to relay_data/drafts_saved and removed, then the box is read again. Anything else
+        - text nobody can prove is Relay's (the user's draft), or attachments - is NOT touched: this
+        AI is held ("composer_not_clean") until the user confirms the clean-up."""
+        b = self.browser
+        if not hasattr(b, "composer_snapshot"):
+            return True
+        snap = {}
+        for _ in range(10):                                   # a new tab may still restore its draft
+            try:
+                snap = b.composer_snapshot(aid)
+            except Exception:
+                snap = {}
+            if snap.get("ok"):
+                break
+            time.sleep(1)
+        if not snap.get("ok"):
+            return True                                       # the page check reports an unusable page
+        own = {d["hash"] for d in getattr(b, "drafts", []) if d.get("agent") == aid}
+        if snap["text_len"] and snap["loose_hash"] in own and not snap["attachments"]:
+            self._save_draft_copy(mid, aid, "relay")
+            left = b.composer_clear(aid, snap["loose_hash"])
+            if left.get("ok") and not left.get("text_len"):
+                self._mutate(mid, lambda x: self._event(x, "old_relay_draft_cleared", show=True, agent=aid))
+                return True
+            snap = dict(snap, text_len=left.get("text_len", snap["text_len"]))
+        if snap["text_len"] or snap["attachments"]:
+            def hold(x):
+                st = self._agent(x, aid)
+                st.update(state="error", issue="composer_not_clean",
+                          detail="text" if snap["text_len"] and not snap["attachments"] else
+                          "attachments" if not snap["text_len"] else "text_and_attachments")
+                self._event(x, "composer_not_clean", show=True, agent=aid)
+            self._mutate(mid, hold)
+            return False
+        return True
+
+    def _save_draft_copy(self, mid, aid, who):
+        try:
+            snap = self.browser.composer_snapshot(aid, read_text=True)
+            if snap.get("text"):
+                folder = os.path.join(self.data_dir, "drafts_saved")
+                os.makedirs(folder, exist_ok=True)
+                with open(os.path.join(folder, "%s-%s-%s-%d.txt" % (mid, aid, who, int(_now()))), "w", encoding="utf-8") as f:
+                    f.write(snap["text"])
+        except Exception:
+            pass
+
+    def clear_composer(self, mid, aid):
+        """The user confirmed: copy what is in this AI's message box to relay_data/drafts_saved, then
+        empty it and remove its attachments; read it again. The conversation is not touched."""
+        m = self.get(mid)
+        if aid not in m["members"]:
+            raise UserError("not_participant", "not a member")
+        self._save_draft_copy(mid, aid, "user")
+        snap = self.browser.composer_snapshot(aid)
+        left = self.browser.composer_clear(aid, snap.get("loose_hash"), attachments=True)
+        if not left.get("ok") or left.get("text_len") or left.get("attachments"):
+            raise UserError("composer_not_cleared", "the message box could not be emptied; please empty it in the chat")
+
+        def ok(x):
+            st = self._agent(x, aid)
+            if st.get("issue") == "composer_not_clean":
+                st.update(state="idle", issue=None, detail=None)
+            self._event(x, "composer_cleared_by_user", show=True, agent=aid)
+        self._mutate(mid, ok)
 
     def _verify_session(self, mid, aid, url, cfg, first, last):
         from .platforms import classify
@@ -546,6 +625,11 @@ class Meetings:
             self.active = mid
         self._ensure_sessions(mid)
         self._page_check(mid)
+        dirty = [a for a, st in self.get(mid)["agents"].items() if st.get("issue") == "composer_not_clean"]
+        if dirty:
+            self._mutate(mid, lambda x: self._set_status(x, "paused", "paused: message box not empty", reason={
+                "kind": "precheck", "agents": dirty, "t": _now()}))
+            return
 
         def go(x):
             if not x.get("started"):
@@ -610,7 +694,7 @@ class Meetings:
         if not data:
             raise UserError("empty_file", "the file is empty")
         if len(data) > MAX_FILE_BYTES:
-            raise UserError("file_too_large", "files up to 50 MB")
+            raise UserError("file_too_large", "files up to 20 MB")
         fid = "F" + secrets.token_hex(4)
         folder = os.path.join(self.data_dir, "attachments", m["id"])
         os.makedirs(folder, exist_ok=True)
@@ -621,13 +705,22 @@ class Meetings:
         self._mutate(mid, lambda x: x.setdefault("files", {}).__setitem__(
             fid, dict(info, path=os.path.relpath(path, self.data_dir))))
         self._record(dict(info, kind="attachment", project_id=mid, file_id=fid))
-        return info
+        from .platforms import compat
+        return dict(info, compat={a: compat(m["people"][a]["platform"], name, len(data)) for a in m["members"]})
 
     def say(self, mid, text, targets=None, files=None):
         """The human speaks: to every member, or to the @-named / chosen members only."""
         text = (text or "").strip()
         m = self.get(mid)
-        files = [f for f in (files or []) if f in m.get("files", {})]
+        ftargets = {}
+        norm_files = []
+        for f in (files or []):
+            fid, to = (f.get("id"), f.get("targets")) if isinstance(f, dict) else (f, None)
+            if fid in m.get("files", {}):
+                norm_files.append(fid)
+                if to:
+                    ftargets[fid] = [a for a in to if a in m["members"]]
+        files = norm_files
         if not text and files:
             text = "请查看附件。" if m["lang"] == "zh" else "Please see the attachment."
         if not text:
@@ -647,13 +740,15 @@ class Meetings:
             if files:
                 it = x["items"][str(no)]
                 it["files"] = files
-                it["fstat"] = {a: {f: "pending" for f in files} for a in recips}
+                # an AI that is not a target of a file never receives it (nor a note about it)
+                it["fstat"] = {a: {f: "pending" for f in files if a in ftargets.get(f, recips)} for a in recips}
+                it["ftargets"] = {f: ftargets.get(f, list(recips)) for f in files}
             x["chain"] = 0                                  # the human breaks the AI-to-AI chain
             return no
         with self._lock:                                    # ledger first: a lost state save is repaired
             no = self._reserve_no(mid)
             self._record({"kind": "user_input", "project_id": mid, "sender": USER, "no": no,
-                          "targets": targets, "content": text, "files": files})
+                          "targets": targets, "content": text, "files": files, "file_targets": ftargets or None})
             try:
                 self._mutate(mid, fn)
             except storage.StorageError as error:          # recorded: the router queues it (_reconcile)
@@ -814,8 +909,11 @@ class Meetings:
                     for f, v in fs.items():
                         if v == "failed":
                             fs[f] = "pending"
-            st.update(state="generating" if st.get("issue") == "no_reply" else "idle", issue=None, detail=None,
-                      since=_now(), retries=0, next_try=0)
+            if st.get("issue") == "internal_error":         # back to what the ledger says it was doing
+                state = self._resume_state(mid, aid)
+            else:
+                state = "generating" if st.get("issue") == "no_reply" else "idle"
+            st.update(state=state, issue=None, detail=None, since=_now(), retries=0, next_try=0)
         self._mutate(mid, fn)
         if self.active == mid and self.connected():
             self._ensure_sessions(mid, only=[aid])
@@ -963,15 +1061,16 @@ class Meetings:
                         return
                 if not self.connected():
                     if live:
-                        self._mutate(mid, lambda x: self._set_status(x, "paused", "paused: browser disconnected"))
+                        self._mutate(mid, lambda x: self._set_status(x, "paused", "paused: browser disconnected",
+                                                                     reason={"kind": "disconnected", "t": _now()}))
                     return
                 for aid in verifying:
                     if gen == self._gen and _now() >= (m["agents"][aid].get("next_verify") or 0):
-                        self._auto_verify(mid, aid)
+                        self._isolated(mid, aid, "verify", self._auto_verify, mid, aid)
                 for aid in busy:
                     if gen != self._gen:
                         return
-                    if self._poll(mid, aid):                 # a reply: forward it before reading the others
+                    if self._isolated(mid, aid, "read_reply", self._poll, mid, aid):   # a reply: forward it now
                         self._deliver_all(mid, gen)
                 self._deliver_all(mid, gen)
                 self.storage_error = None
@@ -991,11 +1090,33 @@ class Meetings:
             except Exception as error:                       # never die silently
                 self._log_error(mid, error)
                 try:
-                    self._mutate(mid, lambda x, e=str(error): (self._event(x, "router error: " + e, show=True),
-                                                                self._set_status(x, "paused", "paused: error")))
+                    self._mutate(mid, lambda x, e=error: (self._event(x, "router error: " + str(e)[:160], show=True),
+                                                           self._set_status(x, "paused", "paused: error", reason={
+                                                               "kind": "error", "stage": "router",
+                                                               "error": type(e).__name__, "t": _now()})))
                 except OSError as e2:
                     self.storage_error = {"mid": mid, "error": str(e2)[:200], "t": _now()}
                 return
+
+    def _isolated(self, mid, aid, stage, fn, *args):
+        """Run one AI's step; an unexpected error is logged (sanitized traceback) and becomes THAT AI's
+        issue with the platform, the stage and the error type - the meeting and the other AI go on.
+        An AI caught mid-send is settled from the ledger by _reconcile (never re-sent blindly)."""
+        try:
+            return fn(*args)
+        except (_Blocked, OSError):
+            raise
+        except Exception as error:
+            self._log_error(mid, error)
+
+            def mark(x):
+                st = self._agent(x, aid)
+                if st["state"] in ("idle", "generating", "error"):
+                    st.update(state="error", issue="internal_error",
+                              detail="%s:%s" % (stage, type(error).__name__), since=_now())
+                self._event(x, "internal_error", show=True, agent=aid, stage=stage, error=type(error).__name__)
+            self._mutate(mid, mark)
+            return None
             time.sleep(self.poll_s)
 
     def _log_error(self, mid, error):
@@ -1085,7 +1206,7 @@ class Meetings:
         if m["status"] in ("running", "budget"):
             for aid in list(m["members"]):
                 if gen == self._gen:
-                    self._deliver(mid, aid)
+                    self._isolated(mid, aid, "send", self._deliver, mid, aid)
 
     def _budget_hit(self, m):
         b = m["budget"]
@@ -1227,7 +1348,7 @@ class Meetings:
                    if f in m["items"][str(no)].get("fstat", {}).get(aid, {})]
         if not carried:
             return inf
-        from .platforms import accepts
+        from .platforms import compat
         L, plat = self._L(m), m["people"][aid]["platform"]
         notes, result, why_of, blocked, base_of = [], {}, {}, None, {}
         for no, fid in carried:
@@ -1248,8 +1369,9 @@ class Meetings:
                 result[(no, fid)] = "attached"
                 notes.append(L["file_ok"].format(name=info["name"]))
             elif cur == "pending":
-                if not accepts(plat, self.platforms.get(plat, {}), info["name"]):
-                    result[(no, fid)], blocked = "unsupported", blocked or "unsupported"
+                cp = compat(plat, info["name"], info["size"])
+                if cp["action"] == "reject":
+                    result[(no, fid)], why_of[(no, fid)], blocked = "unsupported", cp["reason"], blocked or cp["reason"]
                     continue
                 base = m["items"][str(no)].get("fbase", {}).get(aid, {}).get(fid)
                 recheck = getattr(self.browser, "attach_recheck", None)
@@ -1258,7 +1380,23 @@ class Meetings:
                     notes.append(L["file_ok"].format(name=info["name"]))
                     continue
                 attach = getattr(self.browser, "attach", None)
-                why = attach(aid, os.path.join(self.data_dir, info["path"])) if attach else "upload_not_available"
+                path, convert = os.path.join(self.data_dir, info["path"]), None
+                if cp["action"] == "convert":
+                    self._mutate(mid, lambda x: x["items"][str(no)]["fstat"][aid].__setitem__(fid, "converting"))
+                    if cp["to"] == "image/jpeg" and info["name"].lower().endswith((".heic", ".heif")):
+                        path = self._convert_heic(path)          # Pillow + pillow-heif; the original is kept
+                        if path is None:
+                            result[(no, fid)], why_of[(no, fid)], blocked = "failed", "convert_failed", blocked or "convert_failed"
+                            continue
+                    else:
+                        convert = cp["to"]                       # decoded + re-encoded in the page by Chrome
+                self._mutate(mid, lambda x: x["items"][str(no)]["fstat"][aid].__setitem__(fid, "uploading"))
+                if attach is None:
+                    why = "upload_not_available"
+                elif convert:
+                    why = attach(aid, path, convert=convert)
+                else:
+                    why = attach(aid, path)
                 if why is None:
                     result[(no, fid)] = "attached"
                     notes.append(L["file_ok"].format(name=info["name"]))
@@ -1290,6 +1428,21 @@ class Meetings:
             self._record({"kind": "attachment_status", "project_id": mid, "file_id": fid, "agent": aid, "no": no,
                           "status": v, "reason": why_of.get((no, fid))})
         return out
+
+    def _convert_heic(self, path):
+        """HEIC / HEIF -> JPEG (quality 95, full size) with Pillow + pillow-heif; a new file next to
+        the original, which is kept. None if the converter is missing or the image cannot be read."""
+        try:
+            import pillow_heif
+            from PIL import Image
+            pillow_heif.register_heif_opener()
+            out = os.path.splitext(path)[0] + ".converted.jpg"
+            if not os.path.isfile(out):
+                with Image.open(path) as im:
+                    im.convert("RGB").save(out, "JPEG", quality=95)
+            return out
+        except Exception:
+            return None
 
     def skip_files(self, mid, aid):
         """The user chose to send to this AI without the files that failed / are not accepted."""
@@ -1573,6 +1726,7 @@ class Meetings:
                 "chat": chat, "notices": notices[-200:], "artifacts": m["artifacts"],
                 "blocked": m["status"] == "blocked" or bool(self.blockers(mid)), "active": self.active == mid,
                 "storage_error": self.storage_error if (self.storage_error or {}).get("mid") == mid else None,
+                "pause_reason": m.get("pause_reason"),
                 "latency": {"forwards": n, "p95_s": start95, "max_s": start_max,          # forward start
                             "delivered_p95_s": del95, "delivered_max_s": del_max}}
 

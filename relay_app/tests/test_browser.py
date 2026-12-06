@@ -398,6 +398,15 @@ class Delivery(unittest.TestCase):
         b3.load_drafts(path)
         self.assertEqual(b3.drafts, [])
 
+    def test_D08_internal_error_before_submit_is_not_sent(self):
+        b = browser([URL], "not an object")                 # an unexpected page answer
+        b.write({"nonce": "e1", "type": "send", "site": "a1", "text": "hi", "session_id": "P"})
+        env = b.wait("e1", 1)["envelope"]
+        self.assertEqual((env["delivery"], env["error"]), ("not_sent", "relay_internal_error_before_submit"))
+        self.assertEqual((b.error_log[-1]["stage"], b.error_log[-1]["op"]), ("before_submit", "send"))
+        from transport.adapter import DEFINITELY_NOT_SENT
+        self.assertIn("relay_internal_error_before_submit", DEFINITELY_NOT_SENT)
+
     def test_D05_other_new_message_is_not_ours(self):
         b = self.b({"user_turns": 4, "last_user": "the user typed something else", "composer_empty": True})
         self.assertEqual(b.verify_delivery("a1", "our text", before=3), (None, "newest_user_message_differs"))

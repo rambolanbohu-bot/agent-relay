@@ -211,7 +211,8 @@ class App:
                 "agents": list(self.registry.all().values()),
                 "platforms": {k: {"name": v["name"], "verified": v.get("verified", False), "hosts": v["hosts"]}
                               for k, v in self.platforms.items()},
-                "modes": list(MODES), "meetings": ms, "active": self.meetings.active}
+                "modes": list(MODES), "meetings": ms, "active": self.meetings.active,
+                "capabilities": {k: P.caps_summary(k) for k in self.platforms}}
 
     def find(self, q):
         q = (q or "").strip()
@@ -277,6 +278,10 @@ class App:
                 M.resolve_uncertain(mid, body["agent"], bool(body.get("arrived")))
             elif action == "retry":
                 M.retry(mid, body["agent"])
+            elif action == "clear_composer":
+                if not body.get("confirmed"):
+                    raise UserError("confirm_needed", "confirm the clean-up of this message box")
+                M.clear_composer(mid, body["agent"])
             elif action == "skip_files":
                 M.skip_files(mid, body["agent"])
             elif action == "bind":

@@ -591,6 +591,122 @@ class TestsV2B(Base):
         self.assertIsNone(M.view(mid)["agents"]["a-gpt"]["attention"])
 
 
+class PrecheckFake(FakeBrowser):
+    def __init__(self, registry, boxes, **kw):
+        super().__init__(registry, **kw)
+        self.boxes, self.drafts, self.cleared = dict(boxes), [], []
+
+    def composer_snapshot(self, aid, read_text=False):
+        t = self.boxes.get(aid, "")
+        from relay_app.browser import P_loose_hash
+        return {"ok": True, "text_len": len(t), "loose_hash": P_loose_hash(t) if t else None,
+                "text": t if read_text else None, "attachments": 0, "removes": 0}
+
+    def composer_clear(self, aid, h, attachments=False):
+        self.cleared.append(aid)
+        self.boxes[aid] = ""
+        return {"ok": True, "text_len": 0, "attachments": 0}
+
+
+class TestsRC15(Base):
+    def test_x01_new_meeting_clears_old_relay_text(self):
+        from relay_app.browser import P_loose_hash
+        fb = PrecheckFake(self.reg, {"a-gpt": "旧会议未发出的消息"})
+        fb.drafts = [{"agent": "a-gpt", "hash": P_loose_hash("旧会议未发出的消息")}]
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        M.start(mid)
+        self.assertEqual(fb.cleared, ["a-gpt"])
+        self.assertEqual(M.get(mid)["status"], "running")
+        self.until(lambda: any(a == "a-gpt" for a, _ in fb.sends))
+        saved = os.listdir(os.path.join(self.dir, "drafts_saved"))
+        self.assertEqual(len(saved), 1)                                         # a copy was kept
+
+    def test_x02_user_draft_blocks_start_until_confirmed(self):
+        fb = PrecheckFake(self.reg, {"a-muse": "我自己的草稿"})
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        M.start(mid)
+        m = M.get(mid)
+        self.assertEqual((m["status"], m["pause_reason"]["kind"], m["agents"]["a-muse"]["issue"]),
+                         ("paused", "precheck", "composer_not_clean"))
+        self.assertEqual((fb.cleared, fb.sends), ([], []))                     # nothing deleted, nothing sent
+        M.clear_composer(mid, "a-muse")                                          # the user confirmed
+        self.assertTrue(os.listdir(os.path.join(self.dir, "drafts_saved")))
+        M.start(mid)
+        self.until(lambda: any(a == "a-gpt" for a, _ in fb.sends))
+
+    def test_x03_one_ai_error_does_not_pause_the_meeting(self):
+        fb = FakeBrowser(self.reg)
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        orig = M._poll
+
+        def poll(m_, aid):
+            if aid == "a-gpt":
+                raise ValueError("unreadable page answer")
+            return orig(m_, aid)
+        M._poll = poll
+        M.start(mid)
+        self.until(lambda: M.get(mid)["agents"]["a-gpt"].get("issue") == "internal_error")
+        m = M.get(mid)
+        self.assertEqual((m["status"], m["agents"]["a-gpt"]["detail"]), ("running", "read_reply:ValueError"))
+        self.assertTrue(M.error_log and M.error_log[-1]["frames"])
+        M._poll = orig
+        M.retry(mid, "a-gpt")                                                    # back to "replying" from the ledger
+        self.until(lambda: any(c["from"] == "a-gpt" for c in M.view(mid)["chat"]))
+
+    def test_x04_user_pause_vs_automatic(self):
+        fb = FakeBrowser(self.reg, stream={"a-gpt": 10 ** 6})
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        M.start(mid)
+        M.pause(mid)
+        self.assertEqual(M.view(mid)["pause_reason"]["kind"], "user")
+        M.start(mid)
+        fb.up = False
+        self.until(lambda: M.get(mid)["status"] == "paused")
+        self.assertEqual(M.view(mid)["pause_reason"]["kind"], "disconnected")
+
+    def test_x05_attachment_only_to_the_named_ai(self):
+        fb = FakeBrowser(self.reg, stream={"a-gpt": 10 ** 6, "a-muse": 10 ** 6})
+        fb.attached, fb.attach_fail = [], {}
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        M.start(mid)
+        self.until(lambda: M.get(mid)["agents"]["a-gpt"]["state"] == "generating")
+        img = M.save_file(mid, "marker.png", b"\x89PNG....")
+        self.assertEqual({a: c["action"] for a, c in img["compat"].items()}, {"a-gpt": "send", "a-muse": "send"})
+        no = M.say(mid, "大家看看", files=[{"id": img["id"], "targets": ["a-muse"]}])
+        self.until(lambda: any(a == "a-muse" and "大家看看" in t for a, t in fb.sends))
+        self.assertEqual([a for a, f in fb.attached], ["a-muse"])
+        it = M.get(mid)["items"][str(no)]
+        self.assertEqual((it["fstat"]["a-gpt"], list(it["fstat"]["a-muse"])), ({}, [img["id"]]))
+        fb.stream["a-gpt"] = 0
+        self.until(lambda: any(a == "a-gpt" and "大家看看" in t for a, t in fb.sends))
+        to_gpt = next(t for a, t in fb.sends if a == "a-gpt" and "大家看看" in t)
+        self.assertNotIn("marker.png", to_gpt)                                   # no file and no note for ChatGPT
+
+    def test_x06_rejected_before_upload(self):
+        from relay_app import platforms as P
+        self.assertEqual(P.compat("muse", "a.docx", 10)["reason"], "unsupported_type")
+        self.assertEqual(P.compat("chatgpt", "a.png", 21 * 1024 * 1024)["reason"], "too_large")
+        self.assertEqual(P.compat("chatgpt", "a.avif", 10)["action"], "convert")
+        fb = FakeBrowser(self.reg, stream={"a-gpt": 10 ** 6, "a-muse": 10 ** 6})
+        fb.attached, fb.attach_fail = [], {}
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        M.start(mid)
+        self.until(lambda: M.get(mid)["agents"]["a-gpt"]["state"] == "generating")
+        doc = M.save_file(mid, "plan.docx", b"PK\x03\x04 docx")
+        M.say(mid, "附件", files=[doc["id"]])
+        self.until(lambda: M.get(mid)["agents"]["a-muse"].get("issue") == "attachment_failed")
+        self.assertEqual(M.get(mid)["agents"]["a-muse"]["detail"], "unsupported_type")
+        self.assertEqual(fb.attached, [])                                       # never uploaded to Muse
+        with self.assertRaises(MT.UserError):
+            M.save_file(mid, "big.png", b"\x89PNG" + b"0" * (20 * 1024 * 1024))
+
+
 class WinError5(PermissionError):
     winerror = 5
 

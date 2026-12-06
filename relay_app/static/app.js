@@ -188,7 +188,7 @@ function drawMeeting() {
     `<option value="${esc(o)}|${esc(n.id)}">${esc(t("replace_with", {old: nm(o), new: n.name}))}</option>`)).join("");
   const topic = (m.topics || []).filter((x) => x.status === "open").pop();
   $("#m-topic").textContent = topic ? t("topic_now", {t: topic.title}) : "";
-  drawAlerts(); drawChat(); drawOutcomes();
+  drawAlerts(); drawChat(); drawOutcomes(); drawHint();
   $$("#at [data-at]").forEach((x) => x.remove());
   $("#at").insertAdjacentHTML("afterbegin", m.members.map((a) => `<button class="s outline" data-at="${esc(nm(a))}">@${esc(nm(a))}</button>`).join(""));
   $$("[data-at]").forEach((x) => x.onclick = () => { const v = $("#say").value.replace(/^@\S+\s*/, ""); $("#say").value = "@" + x.dataset.at + " " + v; $("#say").focus(); });
@@ -197,6 +197,10 @@ function drawMeeting() {
 function drawAlerts() {
   const m = V.m, out = [];
   const btn = (label, attrs, cls = "") => `<button class="s ${cls}" ${attrs}>${esc(label)}</button>`;
+  if (m.status === "paused" && V.pause_reason && V.pause_reason.kind !== "user")
+    out.push(`<div class="note warn">${t("pr." + V.pause_reason.kind, {who: esc((V.pause_reason.agents || []).map(nm).join("、")),
+      stage: esc(V.pause_reason.stage || ""), err: esc(V.pause_reason.error || "")})} ${V.pause_reason.kind === "precheck" ? "" : btn(t("resume"), 'data-x="resume"')}</div>`);
+  else if (m.status === "paused" && V.pause_reason && V.pause_reason.kind === "user") out.push(`<div class="muted" style="margin:.3rem 1rem 0">${t("pr.user")}</div>`);
   if (!S.browser.connected && m.status !== "ended") out.push(`<div class="note warn">${t("a_offline")} ${btn(t("connect"), 'data-x="connect"')}</div>`);
   if (V.storage_error) out.push(`<div class="note warn">${t("a_storage")}</div>`);
   if (V.blocked) out.push(`<div class="note warn">${t("a_blocked")} ${btn(t("recover"), 'data-x="recover"')}</div>`);
@@ -207,6 +211,8 @@ function drawAlerts() {
     else if (s.state === "error" && s.issue === "session_choose") out.push(`<div class="note warn">${t("a_session_choose", {who})} ${(s.session.candidates || []).map((c) =>
       btn(t("bind_this", {p: c.path}), `data-bind="${esc(a)}" data-page="${c.page}"`)).join(" ")} ${btn(t("rebuild"), `data-rebuild="${esc(a)}"`, "secondary")}</div>`);
     else if (s.state === "error") out.push(`<div class="note bad">${t(has("a_" + s.issue) ? "a_" + s.issue : "a_not_sent", {who, d: esc(has("err." + s.detail) ? t("err." + s.detail) : s.detail || "")})} ${btn(t("retry"), `data-retry="${esc(a)}"`)}</div>`);
+    if (s.state === "error" && s.issue === "composer_not_clean") out.push(`<div class="note warn">${t("a_composer_not_clean", {who, d: t("cnc." + s.detail)})} ${btn(t("clear_box"), `data-clear="${esc(a)}"`)}</div>`);
+    if (s.state === "error" && s.issue === "internal_error") out.push(`<div class="note bad">${t("a_internal_error", {who, d: esc(s.detail || "")})} ${btn(t("retry"), `data-retry="${esc(a)}"`)}</div>`);
     if (s.state === "error" && s.issue === "attachment_failed") out.push(`<div class="note bad">${t("a_attachment_failed", {who, d: esc(s.detail || "")})} ${btn(t("retry"), `data-retry="${esc(a)}"`)} ${btn(t("skip_files"), `data-skip="${esc(a)}"`, "secondary")}</div>`);
     if (s.attention === "choice") out.push(`<div class="note warn">${t("a_choice", {who})}</div>`);
   }
@@ -219,9 +225,12 @@ function drawAlerts() {
   $$("[data-unc]").forEach((x) => x.onclick = () => act("uncertain", {agent: x.dataset.unc, arrived: !!x.dataset.arr}));
   $$("[data-retry]").forEach((x) => x.onclick = () => act("retry", {agent: x.dataset.retry}));
   $$("[data-skip]").forEach((x) => x.onclick = () => act("skip_files", {agent: x.dataset.skip}));
+  $$("[data-clear]").forEach((x) => x.onclick = () => confirm(t("clear_box_q", {who: nm(x.dataset.clear)})) &&
+    act("clear_composer", {agent: x.dataset.clear, confirmed: true}));
   $$("[data-bind]").forEach((x) => x.onclick = () => confirm(t("bind_confirm")) && act("bind", {agent: x.dataset.bind, page: +x.dataset.page}));
   $$("[data-rebuild]").forEach((x) => x.onclick = () => act("rebuild", {agent: x.dataset.rebuild}));
   $$("[data-x]").forEach((x) => x.onclick = () => ({connect: () => connect(x), recover: () => act("recover"), continue: () => act("continue", {}),
+    resume: () => act("resume"),
     summary: () => act("request", {what: "summary"}), final: () => act("request", {what: "final"})})[x.dataset.x]());
 }
 
@@ -286,20 +295,50 @@ $("#btn-goal").onclick = () => { const v = prompt(t("goal_q"), V.m.goal); if (v 
 $("#btn-outcomes").onclick = () => $("#outcomes").classList.toggle("show");
 $("#sel-host").onchange = () => { const v = $("#sel-host").value; if (v) act("host", {agent: v}); };
 $("#sel-replace").onchange = () => { const v = $("#sel-replace").value; if (v) { const [o, n] = v.split("|"); act("replace", {old: o, new: n}); } };
+// -- attachments: image / file, per-AI target and compatibility shown BEFORE sending -------
 let FILES = [];
-function drawFiles() { $("#pending-files").innerHTML = FILES.map((f, i) => `<span class="file">📎 ${esc(f.name)} <span class="x" data-rm="${i}">×</span></span>`).join("");
-  $$("[data-rm]").forEach((x) => x.onclick = () => { FILES.splice(+x.dataset.rm, 1); drawFiles(); }); }
-$("#btn-attach").onclick = () => $("#file").click();
+const IMG_EXT = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".heic", ".heif"];
+const mb = (n) => (n / 1048576).toFixed(n < 1048576 ? 2 : 1) + " MB";
+function capsOf(a) { return (S.capabilities || {})[plat(a)] || {images: [], files: [], max_mb: 20}; }
+function drawHint() {
+  if (!V) return;
+  $("#attach-hint").innerHTML = V.m.members.map((a) => { const c = capsOf(a);
+    const imgs = c.images.filter((e) => !(/heic|heif/.test(e)) || c.heic).map((e) => e.slice(1).toUpperCase() + (c.convert.includes(e) ? "*" : ""));
+    return `${esc(nm(a))}：${t("hint_images")} ${imgs.join("/")} · ${t("hint_files")} ${c.files.map((e) => e.slice(1).toUpperCase()).join("/")} · ≤${c.max_mb} MB`; }).join("<br>") +
+    `<br>${t("hint_convert")}`;
+}
+function compatLine(f) {
+  return V.m.members.filter((a) => f.targets === "all" || f.targets === a).map((a) => { const c = (f.compat || {})[a] || {};
+    const txt = c.action === "send" ? "✓" : c.action === "convert" ? t("will_convert", {to: (c.to || "").split("/")[1]}) : "✗ " + t("why_reject." + (c.reason || "unsupported_type"));
+    return `<span class="${c.action === "reject" ? "bad" : c.action === "convert" ? "conv" : ""}">${esc(nm(a))} ${esc(txt)}</span>`; }).join(" · ");
+}
+function drawFiles() {
+  $("#pending-files").innerHTML = FILES.map((f, i) => `<span class="pf">${f.preview ? `<img src="${f.preview}" alt="">` : "📄"}
+      <span><b>${esc(f.name)}</b> · ${mb(f.size)}<br>${compatLine(f)}</span>
+      <select data-tg="${i}"><option value="all">${t("to_all_ai")}</option>${V.m.members.map((a) => `<option value="${esc(a)}" ${f.targets === a ? "selected" : ""}>@${esc(nm(a))}</option>`).join("")}</select>
+      <span class="x" data-rm="${i}" title="${t("remove_file")}">×</span></span>`).join("");
+  $$("[data-rm]").forEach((x) => x.onclick = () => { FILES.splice(+x.dataset.rm, 1); drawFiles(); });
+  $$("[data-tg]").forEach((x) => x.onchange = () => { FILES[+x.dataset.tg].targets = x.value; drawFiles(); });
+}
+let PICK = "image";
+$("#btn-img").onclick = () => { PICK = "image"; $("#file").accept = IMG_EXT.join(","); $("#file").click(); };
+$("#btn-doc").onclick = () => { PICK = "file"; $("#file").accept = ".pdf,.docx,.txt,.csv,.xlsx,.md"; $("#file").click(); };
 $("#file").onchange = async () => {
   for (const f of $("#file").files) {
+    if (f.size > 20 * 1048576) { alert(f.name + ": " + t("err.file_too_large")); continue; }
     try { const r = await fetch(`/api/meetings/${current}/upload`, {method: "POST", headers: {"X-Relay-Token": window.RELAY_TOKEN, "X-File-Name": encodeURIComponent(f.name)}, body: f});
-      const j = await r.json(); if (!r.ok) throw new Error(has("err." + j.code) ? t("err." + j.code) : j.error); FILES.push(j); }
+      const j = await r.json(); if (!r.ok) throw new Error(has("err." + j.code) ? t("err." + j.code) : j.error);
+      j.targets = "all"; if (f.type.startsWith("image/")) j.preview = URL.createObjectURL(f);
+      FILES.push(j); }
     catch (e) { alert(f.name + ": " + e.message); }
   }
   $("#file").value = ""; drawFiles();
 };
 $("#btn-say").onclick = async () => { const v = $("#say").value.trim(); if (!v && !FILES.length) return;
-  if (await act("say", {text: v, files: FILES.map((f) => f.id)})) { $("#say").value = ""; FILES = []; drawFiles(); chatSig = ""; } };
+  const targetsOf = (f) => f.targets === "all" ? null : [f.targets];
+  const blocked = FILES.filter((f) => V.m.members.filter((a) => f.targets === "all" || f.targets === a).every((a) => ((f.compat || {})[a] || {}).action === "reject"));
+  if (blocked.length && !confirm(t("all_rejected", {names: blocked.map((f) => f.name).join(", ")}))) return;
+  if (await act("say", {text: v, files: FILES.map((f) => ({id: f.id, targets: targetsOf(f)}))})) { $("#say").value = ""; FILES = []; drawFiles(); chatSig = ""; } };
 $("#say").onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("#btn-say").click(); } };
 
 // -- settings -------------------------------------------------------------------------

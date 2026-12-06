@@ -339,10 +339,10 @@ _COMMON = r"""
 """
 
 
-def _fn(cfg, body, arg=None):
+def _fn(cfg, body, arg=None, is_async=False):
     """The relay's own text is embedded as a JSON string literal (evaluate_script's args are
     element uids, not values)."""
-    return ("() => {\n  const arg = %s, COMPOSER = %s, STOP = %s, USER = %s, ASSISTANT = %s, MODEL = %s, UNAV = %s, STRIP_USER_LABEL = %s, STRICT = %s, REQUIRE_TURNS = %s, MULTIPLE_ANSWERS = %s, FILE_INPUT = %s, UPLOAD_BUSY = %s, UPLOAD_ERROR = %s, LOGIN = %s, SEND = %s, MODEL_HINT = %s, BUSY = %s, USER_DEDUPE = %s;%s%s\n}"
+    return (("async () => {" if is_async else "() => {") + "\n  const arg = %s, COMPOSER = %s, STOP = %s, USER = %s, ASSISTANT = %s, MODEL = %s, UNAV = %s, STRIP_USER_LABEL = %s, STRICT = %s, REQUIRE_TURNS = %s, MULTIPLE_ANSWERS = %s, FILE_INPUT = %s, UPLOAD_BUSY = %s, UPLOAD_ERROR = %s, LOGIN = %s, SEND = %s, MODEL_HINT = %s, BUSY = %s, USER_DEDUPE = %s;%s%s\n}"
             % (json.dumps(arg), json.dumps(cfg["composer"]), json.dumps(cfg["stop"]), json.dumps(cfg["user"]),
                json.dumps(cfg["assistant"]), json.dumps(cfg.get("model", [])),
                json.dumps(cfg.get("unavailable", UNAVAILABLE)), json.dumps(cfg.get("strip_user_label", False)),
@@ -458,6 +458,71 @@ FILE_TYPES = {   # what each site's own uploader accepts (best known; unverified
 }
 
 
+# Per-platform attachment capabilities (AR-FIX-003). "verified" = seen working on the real site;
+# everything else is the platform's documented / expected behaviour and must be confirmed in the
+# Windows acceptance. Images Relay converts are converted for real (decoded + re-encoded), never by
+# renaming: AVIF / WebP in the target page with Chrome's own image decoder (canvas -> PNG), HEIC /
+# HEIF with Pillow + pillow-heif when installed. The original file is always kept.
+APP_MAX_MB = 20
+CAPS = {
+    "chatgpt": {"max_mb": 20, "max_count": 10,
+                "images": {".png": "send", ".jpg": "send", ".jpeg": "send", ".webp": "send", ".gif": "send",
+                           ".avif": "convert:image/png", ".heic": "convert:heic", ".heif": "convert:heic"},
+                "files": {".pdf": "send", ".docx": "send", ".txt": "send", ".csv": "send", ".xlsx": "send", ".md": "send"},
+                "verified": [".png"]},
+    "muse": {"max_mb": 20, "max_count": 5,
+             "images": {".png": "send", ".jpg": "send", ".jpeg": "send", ".webp": "convert:image/png",
+                        ".avif": "convert:image/png", ".heic": "convert:heic", ".heif": "convert:heic"},
+             "files": {".pdf": "send", ".txt": "send", ".md": "send"},
+             "verified": [".png"]},
+}
+CAPS_DEFAULT = {"max_mb": 20, "max_count": 5,
+                "images": {".png": "send", ".jpg": "send", ".jpeg": "send", ".avif": "convert:image/png"},
+                "files": {".pdf": "send", ".txt": "send"}, "verified": []}
+
+
+def caps(platform_key):
+    return CAPS.get(platform_key, CAPS_DEFAULT)
+
+
+def heic_converter():
+    try:
+        import pillow_heif  # noqa: F401
+        from PIL import Image  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def compat(platform_key, filename, size):
+    """What happens to this file for this platform: action "send", "convert" (to: a MIME type, or
+    "heic") or "reject" (reason: unsupported_type / too_large / heic_converter_missing)."""
+    c = caps(platform_key)
+    ext = os.path.splitext((filename or "").lower())[1]
+    rule = c["images"].get(ext) or c["files"].get(ext)
+    limit = min(APP_MAX_MB, c.get("max_mb", APP_MAX_MB))
+    out = {"ext": ext, "limit_mb": limit, "verified": ext in c.get("verified", []),
+           "kind": "image" if ext in c["images"] else "file"}
+    if not rule:
+        return dict(out, action="reject", reason="unsupported_type")
+    if size > limit * 1024 * 1024:
+        return dict(out, action="reject", reason="too_large")
+    if rule.startswith("convert:"):
+        to = rule.split(":", 1)[1]
+        if to == "heic" and not heic_converter():
+            return dict(out, action="reject", reason="heic_converter_missing")
+        return dict(out, action="convert", to="image/jpeg" if to == "heic" else to)
+    return dict(out, action="send")
+
+
+def caps_summary(platform_key):
+    c = caps(platform_key)
+    return {"images": sorted(k for k, v in c["images"].items() if v == "send" or v.startswith("convert")),
+            "convert": sorted(k for k, v in c["images"].items() if v.startswith("convert")),
+            "files": sorted(c["files"]), "max_mb": min(APP_MAX_MB, c.get("max_mb", APP_MAX_MB)),
+            "max_count": c.get("max_count"), "verified": c.get("verified", []), "heic": heic_converter()}
+
+
 def accepts(platform_key, cfg, filename):
     ext = os.path.splitext(filename.lower())[1]
     own = cfg.get("file_types") or FILE_TYPES.get(platform_key)
@@ -478,7 +543,20 @@ def attach_file(cfg, arg):
   const region = composerRegion() || area;
   const bin = atob(arg.data), bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  const file = new File([bytes], arg.name, {type: arg.type});
+  let file = new File([bytes], arg.name, {type: arg.type});
+  let converted = null;
+  if (arg.convert) {        // real conversion: Chrome decodes the image, a canvas re-encodes it (full size)
+    try {
+      const bmp = await createImageBitmap(file);
+      const cv = document.createElement('canvas'); cv.width = bmp.width; cv.height = bmp.height;
+      cv.getContext('2d').drawImage(bmp, 0, 0);
+      const blob = await new Promise((res) => cv.toBlob(res, arg.convert, 0.95));
+      if (!blob) return {ok: false, error: 'convert_failed'};
+      const ext = arg.convert === 'image/png' ? '.png' : '.jpg';
+      file = new File([blob], arg.name.replace(/\\.[^.]+$/, '') + ext, {type: arg.convert});
+      converted = {name: file.name, type: file.type, size: file.size, width: bmp.width, height: bmp.height};
+    } catch (e) { return {ok: false, error: 'convert_failed'}; }
+  }
   const dt = new DataTransfer(); dt.items.add(file);
   const base = {previews: attachNodes(region).length, removes: removeButtons(region).length};
   let inp = null;
@@ -487,12 +565,12 @@ def attach_file(cfg, arg):
     try { inp.files = dt.files; } catch (e) { return {ok: false, error: 'file_input_rejected'}; }
     inp.dispatchEvent(new Event('input', {bubbles: true}));
     inp.dispatchEvent(new Event('change', {bubbles: true}));
-    return {ok: true, via: 'file_input', base};
+    return {ok: true, via: 'file_input', base, converted};
   }
   const target = c;
   for (const type of ['dragenter', 'dragover', 'drop'])
     target.dispatchEvent(new DragEvent(type, {dataTransfer: dt, bubbles: true, cancelable: true}));
-  return {ok: true, via: 'drop', base};""", arg)
+  return {ok: true, via: 'drop', base, converted};""", arg, is_async=True)
 
 
 def expose_file_input(cfg, arg):
@@ -564,6 +642,42 @@ def inspect(cfg, arg=None):
                                                          testid: e.getAttribute('data-testid'), aria_label: e.getAttribute('aria-label'),
                                                          type: e.getAttribute('type'), visible: shown(e), enabled: usable(e)})),
           stop: stopInfo(), visibility: document.visibilityState, ready_state: document.readyState};""")
+
+
+def composer_snapshot(cfg, arg=None):
+    """What the message box holds before a meeting uses it: text length + loose hash (the text only
+    with arg.read_text, to keep a copy before an approved clean-up), attachments and remove buttons
+    in the message-box area. Read only."""
+    return _fn(cfg, """
+  const c = composer();
+  if (!c) return {ok: false, error: 'composer_not_found'};
+  const v = (c.value !== undefined ? c.value : text(c)) || '';
+  const region = composerRegion() || c;
+  return {ok: true, text_len: v.trim().length, loose_hash: v.trim() ? fnv(loose(v)) : null,
+          text: arg && arg.read_text ? v : null, attachments: attachNodes(region).length,
+          removes: removeButtons(region).length};""", arg)
+
+
+def composer_clear(cfg, arg):
+    """Empty the message box (only if it still holds the text with arg.hash) and, with
+    arg.attachments, remove the attachments in the message-box area with the page's own remove
+    buttons. Returns what is left. Never touches the conversation or a reply being generated."""
+    return _fn(cfg, """
+  const c = composer();
+  if (!c) return {ok: false, error: 'composer_not_found'};
+  const val = () => (c.value !== undefined ? c.value : text(c)) || '';
+  if (arg.hash && val().trim() && fnv(loose(val())) !== arg.hash) return {ok: false, error: 'changed'};
+  if (val().trim()) {
+    c.focus();
+    try { document.execCommand('selectAll', false, null); document.execCommand('delete', false, null); } catch (e) {}
+    if (val().trim() && c.value !== undefined) {
+      const set = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(c), 'value').set;
+      set.call(c, ''); c.dispatchEvent(new Event('input', {bubbles: true}));
+    }
+  }
+  const region = composerRegion() || c;
+  if (arg.attachments) for (const b of removeButtons(region)) b.click();
+  return {ok: true, text_len: val().trim().length, attachments: attachNodes(region).length};""", arg)
 
 
 def submit(cfg, arg=None):

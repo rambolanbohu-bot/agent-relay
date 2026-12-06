@@ -44,6 +44,15 @@ class Refused(Exception):
     pass
 
 
+def _trace(error):
+    """Sanitized traceback: type, message (home folder shortened), last frames as file:line in function."""
+    import traceback
+    home = os.path.expanduser("~")
+    frames = ["%s:%d in %s" % (os.path.basename(f.filename), f.lineno, f.name)
+              for f in traceback.extract_tb(error.__traceback__)[-8:]]
+    return {"error": ("%s: %s" % (type(error).__name__, error)).replace(home, "~")[:300], "frames": frames}
+
+
 def norm(text):
     return re.sub(r"\s+", " ", text or "").strip()
 
@@ -162,6 +171,7 @@ class Browser:
         self.submit_mode = os.environ.get("RELAY_SUBMIT_MODE") or "enter"
         self.last_submit, self.last_completion, self.completion_log = {}, {}, []
         self.delivery_log = []
+        self._stage, self.error_log = {}, []
         self._stable, self.extra_stable_s = {}, 4.0
         self.last_fill, self.drafts, self.drafts_path = {}, [], None
         self.submit_wait_s = 15.0
@@ -316,7 +326,7 @@ class Browser:
     def probe(self, agent_id):
         return self.script(agent_id, P.probe)[1]
 
-    def attach(self, agent_id, path, wait_s=60):
+    def attach(self, agent_id, path, wait_s=60, convert=None):
         """Upload one local file into the bound chat's message box. Checked first: the file exists,
         is not empty, and its content matches its type (PNG / JPG / GIF / WEBP / PDF signatures).
         Files up to JS_ATTACH_MAX are given to the page like a user's choice or drop (attach_file);
@@ -336,23 +346,35 @@ class Browser:
         mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
         with open(path, "rb") as f:
             head = f.read(16)
+        ext = os.path.splitext(name.lower())[1]
+        mime = {".avif": "image/avif", ".heic": "image/heic", ".heif": "image/heif"}.get(ext, mime)
         sig = {"image/png": b"\x89PNG", "image/jpeg": b"\xff\xd8\xff", "image/gif": b"GIF8", "application/pdf": b"%PDF"}
         if mime in sig and not head.startswith(sig[mime]):
             return "file_content_does_not_match_type"
         if mime == "image/webp" and not (head[:4] == b"RIFF" and head[8:12] == b"WEBP"):
             return "file_content_does_not_match_type"
+        if mime == "image/avif" and head[4:12] not in (b"ftypavif", b"ftypavis"):
+            return "file_content_does_not_match_type"
+        if size > self.js_attach_max and convert:
+            return "too_large_to_convert"
         if size <= self.js_attach_max:
             with open(path, "rb") as f:
                 data = base64.b64encode(f.read()).decode("ascii")
             with self._lock:
                 try:
-                    _, st = self.script(agent_id, P.attach_file, {"name": name, "type": mime, "data": data})
+                    _, st = self.script(agent_id, P.attach_file, {"name": name, "type": mime, "data": data,
+                                                                  "convert": convert})
                 except Refused as error:
                     return "chat_tab_not_found:" + str(error)[:60]
             del data
             if not st.get("ok"):
                 return st.get("error") or "attach_failed"
-            return self._upload_evidence(agent_id, name, st.get("base"), wait_s, st.get("via"))
+            shown_name = (st.get("converted") or {}).get("name") or name
+            why = self._upload_evidence(agent_id, shown_name, st.get("base"), wait_s, st.get("via"))
+            if st.get("converted"):
+                self.last_attach.setdefault(agent_id, {})["converted"] = {k: st["converted"].get(k)
+                                                                          for k in ("type", "size", "width", "height")}
+            return why
         label = "agent-relay-upload-" + os.urandom(4).hex()
         with self._lock:
             pid, st = self.script(agent_id, P.expose_file_input, label)
@@ -492,10 +514,24 @@ class Browser:
 
     def wait(self, nonce, timeout):
         cmd = self.pending.pop(nonce)
+        self._stage[nonce] = "before_submit"
         try:
             env = getattr(self, "_" + cmd["type"])(cmd)
         except Refused as error:
             env = {"ok": False, "found": False, "error": str(error)}
+        except Exception as error:                 # AR-FIX-001: e.g. an unreadable page answer
+            stage = self._stage.get(nonce, "before_submit")
+            self.error_log = (self.error_log + [dict(_trace(error), op=cmd["type"], stage=stage, agent=cmd["site"],
+                                                     t=time.time())])[-50:]
+            if cmd["type"] != "send":
+                env = {"ok": False, "found": False, "error": "relay_internal_error:" + type(error).__name__}
+            elif stage == "before_submit":         # nothing was submitted: definitely not sent
+                env = {"ok": False, "delivery": "not_sent", "error": "relay_internal_error_before_submit",
+                       "detail": type(error).__name__}
+            else:                                  # submitted: only the background check may decide
+                env = {"ok": True, "delivery": "uncertain", "error": "relay_internal_error_after_submit"}
+        finally:
+            self._stage.pop(nonce, None)
         env.update(type=cmd["type"] + "_result", nonce=nonce)
         a = self.agents().get(cmd["site"]) or {}
         m = re.match(r"^(https?://[^/]+)", a.get("url", ""))
@@ -544,6 +580,7 @@ class Browser:
             if self.submit_mode != "click":    # stage 4 (Enter mode): one CDP key event to this tab
                 self.last_submit[agent_id] = {"nonce": cmd["nonce"], "method": "enter", "page": pid,
                                               "t": time.time(), "before": before}
+                self._stage[cmd["nonce"]] = "submitted"
                 try:
                     self._call("press_key", {"pageId": pid, "key": "Enter"}, agent_id)
                 except Refused:
@@ -667,6 +704,15 @@ class Browser:
         if len(self.drafts) != n:
             self._save_drafts()
 
+    def composer_snapshot(self, agent_id, read_text=False):
+        return self.script(agent_id, P.composer_snapshot, {"read_text": read_text})[1]
+
+    def composer_clear(self, agent_id, h, attachments=False):
+        st = self.script(agent_id, P.composer_clear, {"hash": h, "attachments": attachments})[1]
+        if st.get("ok") and h:
+            self._forget_draft(agent_id, h)
+        return st
+
     def inspect(self, agent_id):
         """Read-only diagnostics of the agent's bound chat page over the EXISTING connection:
         binding (page id, URL match, duplicate tabs) and the page structure (P.inspect)."""
@@ -695,6 +741,7 @@ class Browser:
         start, sub, polls = time.monotonic(), {}, 0
         while True:
             polls += 1
+            self._stage[cmd["nonce"]] = "submit_attempt"    # a click may happen inside this call
             try:
                 _, sub = self.script(agent_id, P.submit, {"text": text, "nonce": cmd["nonce"]})
             except Refused as error:
@@ -710,11 +757,14 @@ class Browser:
                 "polls": polls, "selector": sub.get("selector"), "candidates": sub.get("candidates"),
                 "reason": None if sub.get("clicked") else sub.get("reason")}
         if sub.get("clicked"):
+            self._stage[cmd["nonce"]] = "submitted"
             self.last_submit[agent_id] = dict(info, method="click", pre=sub.get("pre"), events=sub.get("events"))
             self._delivery(agent_id, cmd["nonce"], "submit:click", dict({k: info[k] for k in ("selector", "wait_ms", "polls")},
                                                                        events=sub.get("events")))
             return None
         reason = sub.get("reason") or "unknown"
+        if not str(reason).startswith("tab:"):
+            self._stage[cmd["nonce"]] = "before_submit"     # the page said it did not click
         if cfg.get("submit_fallback") == "enter" and reason.startswith("button_"):
             self.last_submit[agent_id] = dict(info, method="enter_fallback")
             self._delivery(agent_id, cmd["nonce"], "submit:enter_fallback", reason)
