@@ -12,11 +12,14 @@ checklist has not been signed off item by item. Read the
 
 ## Download
 
-- [Agent-Relay-v2.0.0-Windows.zip](https://github.com/rambolanbohu-bot/agent-relay/releases/download/v2.0.0/Agent-Relay-v2.0.0-Windows.zip)
-- [SHA256SUMS.txt](https://github.com/rambolanbohu-bot/agent-relay/releases/download/v2.0.0/SHA256SUMS.txt)
+- [Agent-Relay-v2.0.0-Windows.zip](https://github.com/rambolanbohu-bot/agent-relay/raw/release-assets-v2.0.0/Agent-Relay-v2.0.0-Windows.zip)
+- [SHA256SUMS.txt](https://github.com/rambolanbohu-bot/agent-relay/raw/release-assets-v2.0.0/SHA256SUMS.txt)
 
+The files are hosted on the `release-assets-v2.0.0` branch.
+
+SHA-256 of the ZIP: `e8b1ec2abc175cae990661938c91096ef1f4154b61cf16adc3b81168946441f0`.
 Check the download in PowerShell:
-`Get-FileHash .\Agent-Relay-v2.0.0-Windows.zip -Algorithm SHA256` must match `SHA256SUMS.txt`.
+`Get-FileHash .\Agent-Relay-v2.0.0-Windows.zip -Algorithm SHA256` must show this value.
 
 ## Install and use (Windows)
 
