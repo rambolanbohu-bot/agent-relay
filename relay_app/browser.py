@@ -80,6 +80,13 @@ class Browser:
         self.client, self.mode, self.error = None, None, None
         self.pending, self.calls = {}, []
         self._lock = threading.RLock()
+        # P0-03 diagnostics: record when one of OUR tool calls makes a tab visible (= the tab
+        # became the active tab of a visible window). Off by default; RELAY_FOCUS_AUDIT=1.
+        self.focus_audit = os.environ.get("RELAY_FOCUS_AUDIT") == "1"
+        self.focus_log, self._vis = [], {}
+        # how a message is submitted: "enter" (CDP key event, RC14-validated default) or
+        # "click" (the page's own send button clicked from page JavaScript: no CDP input at all)
+        self.submit_mode = os.environ.get("RELAY_SUBMIT_MODE") or "enter"
 
     # -- connection ------------------------------------------------------------------
     def connect(self, node, entry, connect):
@@ -125,9 +132,40 @@ class Browser:
         return self.client is not None and self.client.alive()
 
     # -- allowlisted MCP calls -------------------------------------------------------
+    _VIS = "() => ({v: document.visibilityState, f: document.hasFocus()})"
+
+    def _visibility(self, pid):
+        try:
+            res = self.client.request("tools/call", {"name": "evaluate_script",
+                                                     "arguments": {"pageId": pid, "function": self._VIS}})
+            return _json_of(_text(res)).get("v")
+        except Exception:
+            return None
+
     def _call(self, tool, args, agent_id):
         if tool not in ALLOWED_TOOLS:
             raise Refused("tool_not_allowed:" + tool)
+        pid = args.get("pageId")
+        if self.focus_audit and pid is not None and self.connected():
+            with self._lock:
+                before = self._vis.get(pid) or self._visibility(pid)
+                out = self._call_raw(tool, args, agent_id)
+                after = self._visibility(pid)
+                self._vis[pid] = after
+                if before != after:
+                    self.focus_log.append({"t": time.time(), "tool": tool, "agent": agent_id, "page": pid,
+                                           "from": before, "to": after})
+                    self.focus_log = self.focus_log[-200:]
+                return out
+        if self.focus_audit and tool == "new_page":
+            with self._lock:
+                out = self._call_raw(tool, args, agent_id)
+                self.focus_log.append({"t": time.time(), "tool": tool, "agent": agent_id, "page": None,
+                                       "note": "new tab opened (background=%s)" % args.get("background")})
+                return out
+        return self._call_raw(tool, args, agent_id)
+
+    def _call_raw(self, tool, args, agent_id):
         with self._lock:
             if not self.connected():
                 raise Refused("browser_not_connected")
@@ -190,6 +228,9 @@ class Browser:
                 self.pins.pop(other)
         self.first_transitions.pop(agent_id, None)
         self.pins[agent_id] = new[0]
+        if self.focus_audit:
+            self.focus_log.append({"t": time.time(), "tool": "new_page", "agent": agent_id, "page": new[0],
+                                   "to": self._visibility(new[0])})
         return new[0], after[new[0]]
 
     def probe(self, agent_id):
@@ -341,10 +382,18 @@ class Browser:
                     "send_button_disabled_streaming" if err == "reply_in_progress" else "composer_or_send_button_missing"
                 return {"ok": False, "delivery": "not_sent", "detail": err, "error": code}   # nothing typed
             before = st["user_turns"]
-            try:
-                self._call("press_key", {"pageId": pid, "key": "Enter"}, agent_id)
-            except Refused:
-                return {"ok": True, "delivery": "uncertain", "error": "submit_unconfirmed"}
+            clicked = False
+            if self.submit_mode == "click":
+                try:                           # page JavaScript clicks the site's own send button
+                    _, sub = self.script(agent_id, P.submit)
+                    clicked = bool(sub.get("clicked"))
+                except Refused:
+                    return {"ok": True, "delivery": "uncertain", "error": "submit_unconfirmed"}
+            if not clicked:
+                try:
+                    self._call("press_key", {"pageId": pid, "key": "Enter"}, agent_id)
+                except Refused:
+                    return {"ok": True, "delivery": "uncertain", "error": "submit_unconfirmed"}
         deadline = time.monotonic() + self.send_confirm_s
         while time.monotonic() < deadline:
             try:                               # the page may be navigating (new chat -> conversation)

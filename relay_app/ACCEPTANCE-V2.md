@@ -50,7 +50,18 @@
 | C7 | Chrome 窗口被其他窗口完全遮挡 | 同上 |
 | C8 | 如浏览器安全机制要求人工操作（如允许连接） | 界面明确提示，不绕过 |
 
+| C9 | P0-03 定位：设置 → 诊断 → 勾选“记录标签页是否被激活”，重现标签页被切换，然后点“显示诊断信息”并把 JSON 发回 | `focus_log` 中 `from: hidden → to: visible` 的条目指出是哪一个 MCP 调用（new_page / evaluate_script / press_key / upload_file）激活了标签页 |
+| C10 | 若 C9 指向 `press_key`：设置 → 诊断 → 提交方式改为 “JS click”，重复 C1–C5 | 提交改由页面脚本点击网站自己的发送按钮，不再发送 CDP 键盘事件 |
+
 实现说明：只使用 MCP 的 `list_pages`、`evaluate_script`、`press_key`（CDP 键盘事件，只发到该标签页）、`new_page`（`background: true`）、`take_snapshot` + `upload_file`（附件）。不使用 `select_page`、点击、窗口激活或任何桌面级输入（PyAutoGUI、AutoHotkey 等）；MCP 服务器对后台标签页模拟焦点。
+
+## P0 复测（原故障现场，7c82eaa 之后）
+
+| # | 步骤 | 期望 |
+|---|---|---|
+| P1 | 用原故障现场的 `relay_data` 直接启动新版本（不要删除） | 启动时从账本修复：已记录但未路由的 ChatGPT 回复出现在群聊中（事件“repaired from the ledger”），ai_count 增加，Muse 只收到一次 |
+| P2 | 会议进行中让杀毒软件 / 资源管理器预览窗格打开 `relay_data\meetings` | 若出现文件占用：界面提示“正在自动重试”，消息不丢失、不重复发送；占用解除后自动继续 |
+| P3 | ChatGPT 显示“即时” | 会议提醒中显示“已识别模型 即时” |
 
 ## D. 历史、模式与成果
 

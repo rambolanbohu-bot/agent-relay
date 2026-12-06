@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from . import platforms as P
+from . import storage
 from .browser import Browser, Refused, _json_of, find_entry
 from .engine import UserError, file_log
 from .meeting import DEFAULT_BUDGET, MODES, Meetings
@@ -31,7 +32,7 @@ DEFAULT_PROFILES = (("agent-chatgpt", "chatgpt", "https://chatgpt.com/", "ChatGP
                     ("agent-muse", "muse", "https://muse.ai/", "Muse"))
 SETTINGS = {"members": ["agent-chatgpt", "agent-muse"], "host": "agent-chatgpt", "mode": "free",
             "budget": dict(DEFAULT_BUDGET), "lang": "zh", "auto_connect": False, "connect": "autoConnect",
-            "launch_chrome": True, "chrome_path": ""}
+            "launch_chrome": True, "chrome_path": "", "focus_audit": False, "submit_mode": "enter"}
 CHROME_PATHS = [r"%ProgramFiles%\Google\Chrome\Application\chrome.exe",
                 r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe",
                 r"%LocalAppData%\Google\Chrome\Application\chrome.exe",
@@ -59,6 +60,7 @@ class App:
         self.browser = Browser(self.meetings.agent_views, self.platforms, self.meetings.log_path, file_log,
                                rebind=self.meetings.rebind)
         self.search = Search(data_dir, self.meetings.log_path, file_log)
+        self._apply_browser_settings()
         self.token = secrets.token_urlsafe(24)
         self.connecting = False
         self._platform_lock = threading.Lock()
@@ -71,6 +73,12 @@ class App:
                 s.update(json.load(f))
         return s
 
+    def _apply_browser_settings(self):
+        b = getattr(self, "browser", None)
+        if b is not None:
+            b.focus_audit = bool(self.settings.get("focus_audit")) or os.environ.get("RELAY_FOCUS_AUDIT") == "1"
+            b.submit_mode = os.environ.get("RELAY_SUBMIT_MODE") or self.settings.get("submit_mode") or "enter"
+
     def save_settings(self, data):
         allowed = set(SETTINGS) | {"profiles_seeded"}
         for k, v in (data or {}).items():
@@ -80,11 +88,11 @@ class App:
                 v = {b: max(1, min(int(v.get(b, DEFAULT_BUDGET[b])), 100000)) for b in DEFAULT_BUDGET}
             if k == "mode" and v not in MODES:
                 continue
+            if k == "submit_mode" and v not in ("enter", "click"):
+                continue
             self.settings[k] = v
-        tmp = self.settings_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.settings, f, ensure_ascii=False, indent=1)
-        os.replace(tmp, self.settings_path)
+        storage.write_json(self.settings_path, self.settings)
+        self._apply_browser_settings()
         return self.settings
 
     # -- browser ---------------------------------------------------------------------
@@ -183,9 +191,7 @@ class App:
                 with open(path, encoding="utf-8") as f:
                     overrides = json.load(f)
             overrides[key] = cfg
-            with open(path + ".tmp", "w", encoding="utf-8") as f:
-                json.dump(overrides, f, ensure_ascii=False, indent=2)
-            os.replace(path + ".tmp", path)
+            storage.write_json(path, overrides, indent=2)
             self.platforms[key] = cfg
             agent = self.registry.upsert({"platform": key, "url": url, "name": body.get("name") or cfg["name"]})
             return {"platform": key, "agent": agent}
@@ -281,6 +287,11 @@ class App:
             return self.state()
         if path == "/api/tabs":
             return self.discover()
+        if path == "/api/diagnostics":            # technical; shown only under Settings → Diagnostics
+            b = self.browser
+            return {"focus_audit": b.focus_audit, "submit_mode": b.submit_mode, "focus_log": b.focus_log[-100:],
+                    "browser_events": b.events[-50:], "storage_error": self.meetings.storage_error,
+                    "connected": b.connected()}
         if path == "/api/search":
             return {"results": self.find((query.get("q") or [""])[0])}
         parts = path.strip("/").split("/")[1:]

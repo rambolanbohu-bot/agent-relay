@@ -30,6 +30,7 @@ import threading
 import time
 
 from . import engine as E
+from . import storage
 from .engine import UserError, detect_lang, parse_mentions
 
 file_log, FileLock = E.file_log, E.FileLock
@@ -147,7 +148,7 @@ class Meetings:
         os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
         self.mdir = os.path.join(data_dir, "meetings")
         os.makedirs(self.mdir, exist_ok=True)
-        self.browser, self.active = None, None
+        self.browser, self.active, self.storage_error = None, None, None
         self._lock = threading.RLock()
         self._thread, self._gen = None, 0
         self.set_browser(None)
@@ -193,17 +194,17 @@ class Meetings:
 
     def get(self, mid):
         try:     # under the lock: Windows cannot replace a file another thread has open
-            with self._lock, open(self._path(mid), encoding="utf-8") as f:
-                return json.load(f)
+            with self._lock:
+                return storage.read_json(self._path(mid))
         except FileNotFoundError:
             raise UserError("not_found", "meeting not found") from None
 
     def _save(self, m):
+        """Unique temporary file + bounded retry of the rename (storage.py). On a final failure
+        the previous state file is intact and StorageError is raised; the ledger (written
+        first for every message) lets _reconcile repair the state later."""
         m["updated"] = _now()
-        tmp = self._path(m["id"]) + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(m, f, ensure_ascii=False, indent=1)
-        os.replace(tmp, self._path(m["id"]))
+        storage.write_json(self._path(m["id"]), m)
 
     def _mutate(self, mid, fn):
         with self._lock:
@@ -263,11 +264,22 @@ class Meetings:
         return m["agents"].setdefault(aid, {"state": "idle", "issue": None, "detail": None, "since": _now(),
                                             "inflight": None, "retries": 0, "next_try": 0})
 
-    def _add_item(self, m, frm, kind, text, recipients, label=None, priority=False):
+    def _ledger_max_no(self, mid, records=None):
+        records = records if records is not None else file_log.read_records(self.log_path)
+        return max([r["no"] for r in records if r.get("project_id") == mid and isinstance(r.get("no"), int)] or [0])
+
+    def _reserve_no(self, mid, records=None):
+        """The next meeting number: above both the state's counter and every number already
+        in the ledger (a lost state save can never make two messages share a number)."""
+        return max(self.get(mid)["next_no"], self._ledger_max_no(mid, records) + 1)
+
+    def _add_item(self, m, frm, kind, text, recipients, label=None, priority=False, no=None):
         """A numbered public message, queued for `recipients`. The ledger record (the
-        authoritative copy) is written by the caller."""
-        no = m["next_no"]
-        m["next_no"] += 1
+        authoritative copy) is written by the caller, before this state change."""
+        no = no if no is not None else m["next_no"]
+        if str(no) in m["items"]:
+            raise UserError("number_taken", "meeting number %s already used" % no)
+        m["next_no"] = max(m["next_no"], no) + 1
         m["items"][str(no)] = {"no": no, "from": frm, "kind": kind, "t": _now(), "text": text, "label": label,
                                "priority": priority, "to": {}, "sent_at": {}}
         for aid in recipients:
@@ -385,12 +397,12 @@ class Meetings:
                 continue
             cfg = self.platforms.get(m["people"][aid]["platform"], {})
             st = {}
-            for _ in range(20):                               # a new tab may still be loading
+            for i in range(20):                               # a new tab may still be loading
                 try:
                     st = b.probe(aid)
                 except Exception as error:
                     st = {"error": str(error)}
-                if st.get("ok") and (st.get("model") or not cfg.get("preferred_model")):
+                if st.get("ok") and (st.get("model") or not cfg.get("preferred_model") or i >= 4):
                     break
                 time.sleep(1)
             problem = "login" if st.get("login") else "unavailable" if st.get("unavailable") else \
@@ -523,17 +535,21 @@ class Meetings:
         recips = targets or list(m["members"])
 
         def fn(x):
-            no = self._add_item(x, USER, "human", text, recips, priority=True)
+            self._add_item(x, USER, "human", text, recips, priority=True, no=no)
             if files:
                 it = x["items"][str(no)]
                 it["files"] = files
                 it["fstat"] = {a: {f: "pending" for f in files} for a in recips}
             x["chain"] = 0                                  # the human breaks the AI-to-AI chain
             return no
-        with self._lock:
-            no = self._mutate(mid, fn)
+        with self._lock:                                    # ledger first: a lost state save is repaired
+            no = self._reserve_no(mid)
             self._record({"kind": "user_input", "project_id": mid, "sender": USER, "no": no,
                           "targets": targets, "content": text, "files": files})
+            try:
+                self._mutate(mid, fn)
+            except storage.StorageError as error:          # recorded: the router queues it (_reconcile)
+                self.storage_error = {"mid": mid, "error": str(error)[:200], "t": _now()}
         return no
 
     def set_goal(self, mid, goal):
@@ -801,6 +817,7 @@ class Meetings:
     def _run(self, mid, gen):
         while gen == self._gen and self.active == mid:
             try:
+                self._reconcile(mid)                         # a lost state save is repaired first
                 with self._lock:                             # exit decision is atomic with _start_thread
                     m = self.get(mid)
                     live = m["status"] in ("running", "budget")
@@ -819,12 +836,25 @@ class Meetings:
                     if self._poll(mid, aid):                 # a reply: forward it before reading the others
                         self._deliver_all(mid, gen)
                 self._deliver_all(mid, gen)
+                self.storage_error = None
             except _Blocked:
-                self._mutate(mid, lambda x: self._set_status(x, "blocked", "unrecorded step: click Recover"))
+                try:
+                    self._mutate(mid, lambda x: self._set_status(x, "blocked", "unrecorded step: click Recover"))
+                except OSError:
+                    pass
                 return
+            except OSError as error:                         # e.g. Windows refused a file replace (WinError 5)
+                # the state on disk is the last good one; the ledger has every message. Wait and
+                # repair (_reconcile) on the next pass. No send is retried because of this.
+                self.storage_error = {"mid": mid, "error": str(error)[:200], "t": _now()}
+                time.sleep(2)
+                continue
             except Exception as error:                       # never die silently
-                self._mutate(mid, lambda x, e=str(error): (self._event(x, "router error: " + e, show=True),
-                                                            self._set_status(x, "paused", "paused: error")))
+                try:
+                    self._mutate(mid, lambda x, e=str(error): (self._event(x, "router error: " + e, show=True),
+                                                                self._set_status(x, "paused", "paused: error")))
+                except OSError as e2:
+                    self.storage_error = {"mid": mid, "error": str(e2)[:200], "t": _now()}
                 return
             time.sleep(self.poll_s)
 
@@ -1010,7 +1040,7 @@ class Meetings:
     def _store_reply(self, mid, aid, read_nonce, reply_to, origin, content, records, recovered_from=None):
         with self._lock:
             m = self.get(mid)
-            no = m["next_no"]
+            no = self._reserve_no(mid, records)
             rec = {"kind": "message", "project_id": mid, "message_id": "m-" + read_nonce, "read_nonce": read_nonce,
                    "reply_to_nonce": reply_to, "origin": origin, "sender": aid,
                    "sender_name": m["people"].get(aid, {}).get("name"), "host": aid == m["host"], "no": no,
@@ -1018,10 +1048,10 @@ class Meetings:
                    "status": "received"}
             if recovered_from:
                 rec["recovered_from_seq"] = recovered_from
-            self._record(rec)
-            self._mutate(mid, lambda x: self._route(x, aid, content))
+            self._record(rec)                               # authoritative; the state follows
+            self._mutate(mid, lambda x: self._route(x, aid, content, no=no, read_nonce=read_nonce))
 
-    def _route(self, x, aid, content):
+    def _route(self, x, aid, content, no=None, read_nonce=None):
         is_member = aid in x["members"]
         cmd = parse_command(content)
         if cmd and (not is_member or aid != x["host"]):
@@ -1031,8 +1061,9 @@ class Meetings:
         kind = "reply"
         if cmd and cmd[0] == "final":
             others, kind = [], "final"
-        no = self._add_item(x, aid, kind, content, others)
+        no = self._add_item(x, aid, kind, content, others, no=no)
         it = x["items"][str(no)]
+        it["read_nonce"] = read_nonce
         st = self._agent(x, aid)
         st.update(state="idle", since=_now(), retries=0, next_try=0, issue=None, detail=None, last_error=None,
                   attention=None)
@@ -1091,11 +1122,52 @@ class Meetings:
         """Running meetings become paused. An agent caught in 'sending' is settled from the
         ledger: delivered if the sent message is recorded, uncertain if the outcome is unknown,
         back to its queue if it was definitely not sent or never started."""
+        self._reconcile(mid, restart=True)
+
+    def _reconcile(self, mid, restart=False):
+        """Bring the meeting state in line with the ledger (the authoritative record) after a
+        state save was lost (e.g. Windows refused a file replace) or a restart:
+        - a recorded AI reply that the state does not know is routed now (once: matched by
+          its read nonce), so it is shown and forwarded;
+        - a recorded human message the state does not know is queued now;
+        - an agent left in 'sending' is settled from the ledger: delivered if the sent
+          message is recorded, uncertain if the outcome is unknown, back to its queue if it
+          was definitely not sent or never started. Nothing is ever sent from here.
+        Called only when no send is in progress for this meeting (router loop start / restart)."""
         recs = file_log.read_records(self.log_path)
+        pv = file_log.project_view(recs, mid)
+        replies = [r for r in pv["effective"] if r.get("status") == "received"]
+        humans = [r for r in recs if r.get("kind") == "user_input" and r.get("project_id") == mid
+                  and isinstance(r.get("no"), int)]
+        m = self.get(mid)
+        known = {it.get("read_nonce") for it in m["items"].values()}
+        missing_r = [r for r in replies if r.get("read_nonce") not in known]
+        missing_h = [r for r in humans if str(r["no"]) not in m["items"]]
+        sending = [a for a, st in m["agents"].items() if st.get("state") == "sending" and st.get("inflight")]
+        if not (restart or missing_r or missing_h or sending):
+            return False
 
         def fn(x):
-            if x["status"] in ("running", "budget"):
+            if restart and x["status"] in ("running", "budget"):
                 self._set_status(x, "paused", "paused: Agent Relay restarted")
+            for r in missing_h:
+                if str(r["no"]) in x["items"]:
+                    continue
+                to = r.get("targets") or [a for a in x["members"]]
+                self._add_item(x, USER, {"goal": "goal"}.get(r.get("type"), "request" if str(r.get("type", "")).startswith(
+                    "request") else "human"), r["content"], [a for a in to if a in x["members"]], priority=True, no=r["no"])
+                if r.get("files"):
+                    it = x["items"][str(r["no"])]
+                    it["files"] = [f for f in r["files"] if f in x.get("files", {})]
+                    it["fstat"] = {a: {f: "pending" for f in it["files"]} for a in it["to"]}
+                self._event(x, "repaired from the ledger: #%s" % r["no"])
+            for r in sorted(missing_r, key=lambda r: r.get("seq", 0)):
+                if any(it.get("read_nonce") == r.get("read_nonce") for it in x["items"].values()):
+                    continue
+                no = r.get("no") if isinstance(r.get("no"), int) and str(r.get("no")) not in x["items"] else \
+                    max(x["next_no"], self._ledger_max_no(mid, recs) + 1)
+                self._route(x, r["sender"], r["content"], no=no, read_nonce=r.get("read_nonce"))
+                self._event(x, "repaired from the ledger: #%s" % no)
             for aid, st in x["agents"].items():
                 inf = st.get("inflight")
                 if st["state"] != "sending" or not inf:
@@ -1110,9 +1182,10 @@ class Meetings:
                     self._settle(x, aid, "requeue")
                 else:
                     if "send_uncertain" not in kinds:
-                        file_log.mark_uncertain(self.log_path, msg_id, reason="restart during send")
-                    self._settle(x, aid, "uncertain", detail="restart during send")
+                        file_log.mark_uncertain(self.log_path, msg_id, reason="interrupted during send")
+                    self._settle(x, aid, "uncertain", detail="interrupted during send")
         self._mutate(mid, fn)
+        return True
 
     def blockers(self, mid):
         return file_log.project_view(file_log.read_records(self.log_path), mid)["blockers"]
@@ -1180,6 +1253,7 @@ class Meetings:
                 "agents": {a: self.agent_state(m, a) for a in m["members"]},
                 "chat": chat, "notices": notices[-200:], "artifacts": m["artifacts"],
                 "blocked": m["status"] == "blocked" or bool(self.blockers(mid)), "active": self.active == mid,
+                "storage_error": self.storage_error if (self.storage_error or {}).get("mid") == mid else None,
                 "latency": {"forwards": n, "p95_s": start95, "max_s": start_max,          # forward start
                             "delivered_p95_s": del95, "delivered_max_s": del_max}}
 

@@ -6,6 +6,8 @@ B9 background-only: no foreground tools are allowed, new_page always opens in th
    no desktop-input library is used anywhere in relay_app
 B10 attach: upload_file goes to the chat's own file input via a one-time label; snapshot text is
    not kept
+B11 submit_mode "click": the site's own send button is clicked from page JavaScript; no CDP key
+   event is sent (P0-03 option)
 B8 V2 open_page: new_page only for the agent's own platform's new-chat / conversation URLs, in a
    background tab, and the new tab is pinned to that agent
 B3 a reply is bound to our send only if the page's last user turn is our sent text
@@ -125,6 +127,17 @@ class Tests(unittest.TestCase):
         b.client.request = req
         self.assertIsNone(b.attach("a1", f.name, wait_s=5))
         self.assertEqual((seen["uid"], seen["filePaths"]), ("1_9", [f.name]))
+
+    def test_B11_submit_click(self):
+        b = browser([URL], {"ok": True, "user_turns": 0, "clicked": True, "last_user": None})
+        b.submit_mode = "click"
+        b.write({"nonce": "s1", "type": "send", "site": "a1", "text": "hi", "session_id": "P"})
+        b.wait("s1", 1)
+        self.assertNotIn("press_key", b.client.calls)
+        b2 = browser([URL], {"ok": True, "user_turns": 0, "last_user": None})
+        b2.write({"nonce": "s2", "type": "send", "site": "a1", "text": "hi", "session_id": "P"})
+        b2.wait("s2", 1)
+        self.assertIn("press_key", b2.client.calls)              # default unchanged: Enter
 
     def test_B3_reply_binding(self):
         log = os.path.join(tempfile.mkdtemp(), "d.jsonl")

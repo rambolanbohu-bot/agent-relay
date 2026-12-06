@@ -193,6 +193,7 @@ function drawAlerts() {
   const m = V.m, out = [];
   const btn = (label, attrs, cls = "") => `<button class="s ${cls}" ${attrs}>${esc(label)}</button>`;
   if (!S.browser.connected && m.status !== "ended") out.push(`<div class="note warn">${t("a_offline")} ${btn(t("connect"), 'data-x="connect"')}</div>`);
+  if (V.storage_error) out.push(`<div class="note warn">${t("a_storage")}</div>`);
   if (V.blocked) out.push(`<div class="note warn">${t("a_blocked")} ${btn(t("recover"), 'data-x="recover"')}</div>`);
   for (const a of m.members) {
     const s = V.agents[a], who = esc(nm(a));
@@ -297,6 +298,10 @@ $("#close-settings").onclick = () => $("#dlg-settings").close();
 $("#s-connect").onclick = () => connect($("#s-connect"));
 $("#s-disconnect").onclick = async () => { await api("/api/disconnect", {}); await refresh(); drawSettings(); };
 $("#s-auto").onchange = () => api("/api/settings", {auto_connect: $("#s-auto").checked}).then(refresh);
+$("#s-audit").onchange = () => api("/api/settings", {focus_audit: $("#s-audit").checked}).then(refresh);
+$("#s-submit").onchange = () => api("/api/settings", {submit_mode: $("#s-submit").value}).then(refresh);
+$("#s-diag").onclick = async () => { const d = await api("/api/diagnostics"); $("#s-diag-out").classList.remove("hidden");
+  $("#s-diag-out").textContent = JSON.stringify(d, null, 1); };
 $("#s-launch").onchange = () => api("/api/settings", {launch_chrome: $("#s-launch").checked}).then(refresh);
 $("#c-add").onclick = async () => { try { await api("/api/platforms", {url: $("#c-url").value.trim(), template: $("#c-tpl").value, name: $("#c-name").value.trim()});
   await refresh(); drawSettings(); } catch (e) { alert(e.message); } };
@@ -304,6 +309,7 @@ async function drawSettings() {
   if (!S) return;
   $("#s-conn").innerHTML = $("#conn").innerHTML;
   $("#s-auto").checked = !!S.settings.auto_connect; $("#s-launch").checked = !!S.settings.launch_chrome;
+  $("#s-audit").checked = !!S.settings.focus_audit; $("#s-submit").value = S.settings.submit_mode || "enter";
   $("#c-tpl").innerHTML = ["chatgpt", "muse", "claude", "gemini"].map((k) => `<option value="${k}">${esc(t("tpl") + " " + S.platforms[k].name)}</option>`).join("");
   const opts = (sel) => Object.entries(S.platforms).map(([k, p]) => `<option value="${k}" ${k === sel ? "selected" : ""}>${esc(p.name)}</option>`).join("");
   $("#s-profiles").innerHTML = S.agents.map((a) => `<div class="prof" data-prof="${esc(a.id)}">${av(a.id)}

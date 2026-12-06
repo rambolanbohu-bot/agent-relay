@@ -28,7 +28,7 @@ from relay_app import server  # noqa: E402
 PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>%(title)s</title>
 <style>.turn{white-space:pre-wrap}</style></head><body>
 <nav>PRIVATE-SIDEBAR-TITLE-DO-NOT-READ</nav><main id="t">%(seed)s</main>
-<button data-testid="model-switcher-dropdown-button" aria-label="Model: GPT Instant">GPT Instant</button>
+<header><button aria-haspopup="menu" type="button">即时</button></header>
 <form id="f"><div id="chips"></div><input type="file" id="up" multiple style="display:none"><textarea id="prompt-textarea"></textarea></form>
 <script>
 // GPT: the live ChatGPT structure from the Business patch; MUSE: role attributes and a "You:" label
@@ -211,6 +211,7 @@ def main():
                 break
             except OSError:
                 time.sleep(0.2)
+        os.environ["RELAY_FOCUS_AUDIT"] = "1"           # P0-03 diagnostics on
         c = Console(data)
         rep["post_without_token"] = c.post("/api/connect", {}, token=False).get("http")
         rep["start_before_connect"] = c.post("/api/meetings", {"goal": "x"}).get("code")
@@ -295,6 +296,11 @@ def main():
         rep["privacy_markers_in_ledger"] = [m for m in ("PRIVATE-OTHER-CHAT-CONTENT", "PRIVATE-SIDEBAR", "PRIVATE-TAB-TITLE")
                                             if m in ledger]
         rep["mcp_tools_used"] = sorted({t for t, _ in c.app.browser.calls})
+        rep["model_read"] = {v["m"]["people"][k]["name"]: w for k, w in v["m"]["warnings"].items()}
+        fl = c.get("/api/diagnostics")["focus_log"]
+        rep["focus_audit"] = {"entries": len(fl), "became_visible_after": sorted({e["tool"] for e in fl if e.get("to") == "visible"
+                                                                                  and e.get("from") != "visible"}),
+                              "new_tabs": [e.get("to") for e in fl if e["tool"] == "new_page"]}
         rep["discover"] = {c.app.registry.all()[k]["name"]: v for k, v in c.get("/api/tabs")["profiles"].items()}
         rep["search"] = len(c.get("/api/search?q=" + urllib.request.quote("试点"))["results"]) > 0
         if args.out:

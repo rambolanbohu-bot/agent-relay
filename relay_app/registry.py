@@ -26,10 +26,8 @@ class Registry:
                 self._agents = json.load(f)
 
     def _save(self):
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self._agents, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, self.path)
+        from .storage import write_json      # unique temp file + bounded Windows retry
+        write_json(self.path, self._agents, indent=2)
 
     def all(self):
         with self._lock:

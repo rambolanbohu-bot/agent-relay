@@ -23,6 +23,10 @@ M15 host /topic and /close; a member's /topic is ignored
 M16 a 30 000-character final plan survives the ledger, restart, Recover, search and export in full
 M17 a page that is not signed in is shown before anything is sent; Retry clears it
 M18 ChatGPT's two-answer choice is shown and waited for, never guessed
+M19 P0-01/02 (field failure): the state save fails (WinError 5) right after a reply is recorded:
+    the router survives, and once saving works the reply is shown and forwarded exactly once
+M20 a human message whose state save fails is in the ledger and is delivered once later
+M21 restart after a lost save: the recorded reply is repaired from the ledger, no resend
 """
 import json
 import os
@@ -33,6 +37,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
@@ -518,6 +523,89 @@ class TestsV2B(Base):
         state["choice"] = False
         self.until(lambda: any(c["from"] == "a-gpt" for c in M.view(mid)["chat"]))
         self.assertIsNone(M.view(mid)["agents"]["a-gpt"]["attention"])
+
+
+class WinError5(PermissionError):
+    winerror = 5
+
+
+class TestsP0(Base):
+    def _break_saves(self, M, when):
+        """Make state saves fail (like WinError 5 on Windows) while when() is true."""
+        real = MT.storage.write_json
+
+        def flaky(path, obj, indent=1):
+            if when():
+                raise MT.storage.StorageError("could not save: [WinError 5] Access is denied")
+            return real(path, obj, indent)
+        return mock.patch.object(MT.storage, "write_json", flaky)
+
+    def test_m19_reply_survives_failed_save(self):
+        fb = FakeBrowser(self.reg, stream={"a-gpt": 3, "a-muse": 10 ** 6})
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        M.start(mid)
+        self.until(lambda: M.get(mid)["agents"]["a-gpt"]["state"] == "generating")
+        broken = {"on": False}
+        orig = M._record
+
+        def record(rec):                                   # saves break right after the reply is recorded
+            out = orig(rec)
+            if rec.get("kind") == "message" and rec.get("status") == "received":
+                broken["on"] = True
+            return out
+        M._record = record
+        with self._break_saves(M, lambda: broken["on"]):
+            self.until(lambda: broken["on"])
+            time.sleep(0.5)
+            self.assertEqual(M.get(mid)["ai_count"], 0)    # the failure mode seen on Windows
+            self.assertIsNotNone(M.storage_error)
+            self.assertTrue(M._thread and M._thread.is_alive())   # the router did not die
+            broken["on"] = False
+        self.until(lambda: M.get(mid)["ai_count"] == 1)
+        self.until(lambda: any(a == "a-muse" for a, _ in fb.sends))
+        time.sleep(0.5)
+        self.assertEqual(len([1 for a, _ in fb.sends if a == "a-gpt"]), 1)     # never re-sent
+        self.assertEqual(len([1 for a, t in fb.sends if a == "a-muse" and "a-gpt 的发言 1" in t]), 1)
+        nos = [c["no"] for c in M.view(mid)["chat"]]
+        self.assertEqual(len(nos), len(set(nos)))
+
+    def test_m20_human_message_failed_save(self):
+        fb = FakeBrowser(self.reg, stream={"a-gpt": 10 ** 6, "a-muse": 10 ** 6})
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        M.start(mid)
+        self.until(lambda: M.get(mid)["agents"]["a-gpt"]["state"] == "generating")
+        broken = {"on": True}
+        with self._break_saves(M, lambda: broken["on"]):
+            no = M.say(mid, "请注意预算")
+        self.assertTrue(any(r.get("kind") == "user_input" and r["no"] == no for r in self.records()))
+        self.until(lambda: str(no) in M.get(mid)["items"])
+        self.until(lambda: any(a == "a-muse" and "请注意预算" in t for a, t in fb.sends))
+        time.sleep(0.4)
+        self.assertEqual(len([1 for a, t in fb.sends if a == "a-muse" and "请注意预算" in t]), 1)
+
+    def test_m21_restart_repairs(self):
+        fb = FakeBrowser(self.reg, stream={"a-gpt": 10 ** 6})
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        M.start(mid)
+        self.until(lambda: M.get(mid)["agents"]["a-gpt"]["state"] == "generating")
+        M._stop_thread()
+        fb.stream = {}
+        with self._break_saves(M, lambda: True):
+            try:
+                M._poll(mid, "a-gpt")                      # reply recorded, state save lost; process "dies"
+            except OSError:
+                pass
+        self.assertEqual(M.get(mid)["ai_count"], 0)
+        M2 = self.make(fb)
+        m = M2.get(mid)
+        self.assertEqual((m["ai_count"], m["status"]), (1, "paused"))
+        self.assertTrue(any(c["from"] == "a-gpt" and c["to"] == {"a-muse": "queued"} for c in M2.view(mid)["chat"]))
+        M2.start(mid)
+        self.until(lambda: any(a == "a-muse" for a, _ in fb.sends))
+        self.assertEqual(len([1 for a, _ in fb.sends if a == "a-gpt"]), 1)
 
 
 if __name__ == "__main__":

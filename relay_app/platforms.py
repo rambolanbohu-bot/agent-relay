@@ -37,7 +37,10 @@ BUILTIN = {
                 "assistant": ["div[data-response-body]"],
                 "multiple_answers": True,
                 # the model of the bound chat is only READ (never changed); Instant is expected
-                "model": ["button[data-testid='model-switcher-dropdown-button']", "[data-testid='model-switcher']"],
+                "model": ["button[data-testid='model-switcher-dropdown-button']", "[data-testid='model-switcher']",
+                          "[data-testid*='model-switcher']", "button[aria-label*='model' i]", "button[aria-label*='模型']"],
+                # read-only fallback: a visible button labelled with a model name (zh "即时" included)
+                "model_hint": r"\b(instant|thinking|auto|pro|gpt[- ]?[\d.o]+\w*)\b|即时|思考|自动|专业",
                 "preferred_model": r"instant|即时", "preferred_model_label": "Instant", "new_chat_path": "/",
                 "login": ["button[data-testid='login-button']", "a[data-testid='login-button']"]},
     "muse": {"name": "Muse", "hosts": ["muse.ai"], "verified": False, "strip_user_label": True,
@@ -162,14 +165,27 @@ _COMMON = r"""
     for (const [k, re] of UNAV) if (new RegExp(re, 'i').test(s)) return k;
     return null;
   };
-  const model = () => { const m = q(MODEL); return m ? (m.getAttribute('aria-label') || text(m)).replace(/\s+/g, ' ').slice(0, 60) : null; };
+  const label = (m) => [m.getAttribute('aria-label'), text(m), m.getAttribute('title')].filter(Boolean).join(' ')
+    .replace(/\s+/g, ' ').trim().slice(0, 60);
+  const model = () => {
+    for (const s of MODEL) for (const m of document.querySelectorAll(s)) { const l = label(m); if (l) return l; }
+    if (!MODEL_HINT) return null;            // fallback: a visible button whose own label names a model
+    const re = new RegExp(MODEL_HINT, 'i');
+    for (const m of document.querySelectorAll('button, [role="button"], [role="combobox"]')) {
+      if (m.closest('nav, aside, [data-message-author-role], [data-response-body], [data-user-message-bubble]')) continue;
+      if (!m.getClientRects().length) continue;
+      const l = label(m);
+      if (l && l.length <= 40 && re.test(l)) return l;
+    }
+    return null;
+  };
 """
 
 
 def _fn(cfg, body, arg=None):
     """The relay's own text is embedded as a JSON string literal (evaluate_script's args are
     element uids, not values)."""
-    return ("() => {\n  const arg = %s, COMPOSER = %s, STOP = %s, USER = %s, ASSISTANT = %s, MODEL = %s, UNAV = %s, STRIP_USER_LABEL = %s, STRICT = %s, REQUIRE_TURNS = %s, MULTIPLE_ANSWERS = %s, FILE_INPUT = %s, UPLOAD_BUSY = %s, UPLOAD_ERROR = %s, LOGIN = %s;%s%s\n}"
+    return ("() => {\n  const arg = %s, COMPOSER = %s, STOP = %s, USER = %s, ASSISTANT = %s, MODEL = %s, UNAV = %s, STRIP_USER_LABEL = %s, STRICT = %s, REQUIRE_TURNS = %s, MULTIPLE_ANSWERS = %s, FILE_INPUT = %s, UPLOAD_BUSY = %s, UPLOAD_ERROR = %s, LOGIN = %s, SEND = %s, MODEL_HINT = %s;%s%s\n}"
             % (json.dumps(arg), json.dumps(cfg["composer"]), json.dumps(cfg["stop"]), json.dumps(cfg["user"]),
                json.dumps(cfg["assistant"]), json.dumps(cfg.get("model", [])),
                json.dumps(cfg.get("unavailable", UNAVAILABLE)), json.dumps(cfg.get("strip_user_label", False)),
@@ -177,7 +193,11 @@ def _fn(cfg, body, arg=None):
                json.dumps(cfg.get("file_input", ["input[type='file']"])),
                json.dumps(cfg.get("upload_busy", ["[role='progressbar']", "[aria-busy='true']", "[data-testid*='upload'][data-state='loading']"])),
                json.dumps(cfg.get("upload_error", ["[data-testid*='upload-error']"])),
-               json.dumps(cfg.get("login", [])), _COMMON, body))
+               json.dumps(cfg.get("login", [])),
+               json.dumps(cfg.get("send", ["button[data-testid='send-button']", "#composer-submit-button",
+                                           "button[aria-label='Send message']", "button[aria-label='发送消息']",
+                                           "button[aria-label='发送']"])),
+               json.dumps(cfg.get("model_hint", "")), _COMMON, body))
 
 
 def probe(cfg, arg=None):
@@ -252,6 +272,16 @@ def hide_file_input(cfg, arg):
   if (inp) { inp.setAttribute('style', inp.dataset.relayStyle || ''); inp.setAttribute('aria-label', inp.dataset.relayLabel || '');
     if (!inp.getAttribute('aria-label')) inp.removeAttribute('aria-label'); delete inp.dataset.relayStyle; delete inp.dataset.relayLabel; }
   return {ok: true};""", arg)
+
+
+def submit(cfg, arg=None):
+    """Click the site's own send button from page JavaScript (submit_mode "click"). Returns
+    clicked: false when no enabled button is found (the caller then uses Enter)."""
+    return _fn(cfg, """
+  const b = SEND.map((s) => document.querySelector(s)).find((e) => e && !e.disabled && e.getAttribute('aria-disabled') !== 'true');
+  if (!b) return {clicked: false};
+  b.click();
+  return {clicked: true};""")
 
 
 def upload_state(cfg, arg=None):
