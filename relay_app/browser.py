@@ -11,6 +11,11 @@ Scope (enforced here; the MCP connection itself can reach every tab):
 - only the tools in ALLOWED_TOOLS, and evaluate_script only with platforms.py scripts;
 - new_page only through open_page(): a background tab with the agent's own platform's
   new-chat URL or a conversation URL of that platform (V2 meeting sessions);
+- take_snapshot / upload_file only through attach(): the bound chat's file input, made
+  reachable for one upload; the snapshot text is parsed in memory and never stored;
+- background by design: no page selection or bring-to-front calls, no OS input. press_key and
+  upload_file are CDP events to one tab; the MCP server emulates focus for that tab, so
+  the user's mouse, keyboard, foreground window and active tab are not touched;
 - the tab list is filtered to known AI platform hosts before it is shown; titles and
   other URLs are never stored.
 """
@@ -28,7 +33,10 @@ from devtools_diagnostics import parse_pages  # noqa: E402
 
 from . import platforms as P  # noqa: E402
 
-ALLOWED_TOOLS = frozenset(("list_pages", "evaluate_script", "press_key", "type_text", "new_page"))
+ALLOWED_TOOLS = frozenset(("list_pages", "evaluate_script", "press_key", "type_text", "new_page", "take_snapshot",
+                           "upload_file"))
+# Never used: they would raise or focus a window / tab the user is working in.
+FOREGROUND_TOOLS = frozenset(("select_page", "click", "hover", "drag", "fill", "fill_form", "navigate_page"))
 MCP_VERSION = "1.15.0"
 
 
@@ -65,6 +73,7 @@ class Browser:
         """agents(): {agent_id: agent dict with 'url' and 'platform'} (live view of the registry);
         rebind(agent_id, new_url): persists a verified new-chat -> conversation URL change."""
         self.agents, self.platforms, self.rebind = agents, platforms, rebind
+        self.first_transitions = {}
         self.pins, self.events = {}, []          # agent_id -> MCP page id of its tab (this connection)
         self.ledger_path, self.file_log = ledger_path, file_log
         self.send_confirm_s, self.stable_s = send_confirm_s, stable_s
@@ -109,6 +118,7 @@ class Browser:
                 except Exception:
                     pass
             self.client, self.mode = None, None
+            self.first_transitions.clear()
             self.pins = {}                       # page ids belong to one MCP connection
 
     def connected(self):
@@ -141,7 +151,7 @@ class Browser:
         out = []
         for pid, url in self.pages():
             key = P.platform_for_url(self.platforms, url)
-            if key:
+            if key and P.classify(self.platforms[key], url):
                 out.append({"page": pid, "url": url, "platform": key, "new_chat": P.classify(self.platforms[key], url) == "new",
                             "bound_to": pinned.get(pid) or bound.get(url)})
         return out
@@ -154,10 +164,12 @@ class Browser:
         for other, pid in list(self.pins.items()):
             if pid == page and other != agent_id:
                 raise Refused("tab_bound_to_another_agent")
+        self.first_transitions.pop(agent_id, None)
         self.pins[agent_id] = page
 
     def unpin(self, agent_id):
         self.pins.pop(agent_id, None)
+        self.first_transitions.pop(agent_id, None)
 
     def open_page(self, agent_id, url):
         """Open one background tab for an agent (a fresh chat, or a meeting's saved chat) and
@@ -176,11 +188,55 @@ class Browser:
         for other, pid in list(self.pins.items()):
             if pid == new[0] and other != agent_id:
                 self.pins.pop(other)
+        self.first_transitions.pop(agent_id, None)
         self.pins[agent_id] = new[0]
         return new[0], after[new[0]]
 
     def probe(self, agent_id):
         return self.script(agent_id, P.probe)[1]
+
+    def attach(self, agent_id, path, wait_s=60):
+        """Upload one local file into the bound chat's composer (MCP upload_file on the chat's own
+        file input; no file dialog, no OS input). Returns None on success, else the reason."""
+        _, cfg = self._agent(agent_id)
+        if not os.path.isfile(path):
+            return "file_missing"
+        label = "agent-relay-upload-" + os.urandom(4).hex()
+        with self._lock:
+            pid, st = self.script(agent_id, P.expose_file_input, label)
+            if not st.get("ok"):
+                return st.get("error") or "file_input_not_found"
+            try:
+                snap = self._call("take_snapshot", {"pageId": pid}, agent_id)
+                m = re.search(r"uid=(\S+)[^\n]*\"%s\"" % re.escape(label), snap)
+                del snap                                     # page text is never kept
+                if not m:
+                    return "file_input_not_reachable"
+                self._call("upload_file", {"pageId": pid, "uid": m.group(1), "filePaths": [os.path.abspath(path)]}, agent_id)
+            except Refused as error:
+                return "upload_failed:" + str(error)[:120]
+            finally:
+                try:
+                    self.script(agent_id, P.hide_file_input, label)
+                except Refused:
+                    pass
+        deadline, seen = time.monotonic() + wait_s, 0
+        time.sleep(1.5)
+        while time.monotonic() < deadline:                   # the site finishes its own upload
+            try:
+                _, st = self.script(agent_id, P.upload_state)
+            except Refused:
+                return "chat_tab_not_found"
+            if st.get("error"):
+                return "upload_rejected"
+            if not st.get("busy"):
+                seen += 1
+                if seen >= 2:
+                    return None
+            else:
+                seen = 0
+            time.sleep(1)
+        return "upload_timeout"
 
     def _agent(self, agent_id):
         a = self.agents().get(agent_id)
@@ -204,17 +260,24 @@ class Browser:
             url = pages[pin]
             if url == a["url"]:
                 return pin
-            if self._transition_ok(agent_id, a, cfg, url):
+            same_first_tab = self.first_transitions.get(agent_id) == pin
+            if self._transition_ok(agent_id, a, cfg, url, same_first_tab):
                 if expect is not None:
                     st = _json_of(self._call("evaluate_script", {"pageId": pin, "function": P.state(cfg)}, agent_id))
-                    if st.get("last_user") and norm(st["last_user"]) == norm(expect):
+                    if (st.get("last_user") and norm(st["last_user"]) == norm(expect)
+                            and (not same_first_tab or st.get("user_turns") == 1)):
                         old = a["url"]
+                        if a["platform"] == "chatgpt" and P.classify(cfg, old) == "new":
+                            self.first_transitions[agent_id] = pin
+                        else:
+                            self.first_transitions.pop(agent_id, None)
                         if self.rebind:
                             self.rebind(agent_id, url)
                         self.events.append({"t": time.time(), "agent": agent_id, "event": "chat_url_followed",
                                             "from": P.split_url(old)[1], "to": P.split_url(url)[1]})
                         return pin
                 raise Refused("chat_url_changed_unverified")
+            self.first_transitions.pop(agent_id, None)
             self.pins.pop(agent_id, None)        # this tab now shows another chat: never used
         ids = [pid for pid, url in pages.items() if url == a["url"]]
         if len(ids) != 1:
@@ -224,10 +287,12 @@ class Browser:
         self.pins[agent_id] = ids[0]
         return ids[0]
 
-    def _transition_ok(self, agent_id, a, cfg, url):
+    def _transition_ok(self, agent_id, a, cfg, url, same_first_tab=False):
         old_origin, _ = P.split_url(a["url"])
         new_origin, _ = P.split_url(url)
-        if old_origin != new_origin or P.classify(cfg, a["url"]) != "new" or P.classify(cfg, url) != "chat":
+        old_kind = P.classify(cfg, a["url"])
+        if (old_origin != new_origin or P.classify(cfg, url) != "chat"
+                or not (old_kind == "new" or same_first_tab and old_kind == "chat")):
             return False
         return not any(o["url"] == url for aid, o in self.agents().items() if aid != agent_id)
 
@@ -272,7 +337,7 @@ class Browser:
                 return {"ok": False, "error": "no_tab_for_site:" + str(error), "delivery": "not_sent"}
             if not st.get("ok"):
                 err = st.get("error") or ""
-                code = err if err.startswith("agent_unavailable:") else \
+                code = err if err.startswith("agent_unavailable:") or err == "unsupported_chat_page" else \
                     "send_button_disabled_streaming" if err == "reply_in_progress" else "composer_or_send_button_missing"
                 return {"ok": False, "delivery": "not_sent", "detail": err, "error": code}   # nothing typed
             before = st["user_turns"]
@@ -298,6 +363,8 @@ class Browser:
         expect = last and last.get("content")
         _, a = self.script(agent_id, P.state, expect=expect)
         ours = bool(last) and norm(a.get("last_user")) == norm(expect)
+        if a.get("choice_required") and ours:
+            return {"ok": False, "found": False, "error": "answer_choice_required"}
         if a.get("unavailable") and not a.get("streaming") and (not a.get("reply") or not ours):
             # quota used up / error banner and no reply to our message: report, do not keep guessing
             return {"ok": False, "found": False, "error": "agent_unavailable:" + a["unavailable"]}
@@ -305,6 +372,8 @@ class Browser:
             return {"found": False}
         time.sleep(self.stable_s)
         _, b = self.script(agent_id, P.state, expect=expect)
+        if b.get("choice_required"):
+            return {"ok": False, "found": False, "error": "answer_choice_required"}
         if not b.get("reply"):
             return {"found": False}
         # bound to our send only if the page's last user turn is exactly the text we sent

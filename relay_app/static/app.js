@@ -61,8 +61,11 @@ function renderSide() {
   if (SEARCH) return;
   const arch = $("#show-arch").checked;
   const ms = S.meetings.filter((m) => arch || !m.archived);
-  $("#list").innerHTML = ms.map((m) => `<a class="mt ${m.id === current ? "on" : ""}" data-open="${esc(m.id)}"><b>${esc(m.title)}</b>
-     <small>${day(m.updated)} ${hm(m.updated)} · <span class="pill ${stCls(m.status)}">${esc(t("st." + m.status))}</span>${m.archived ? " · " + t("archive") : ""}</small></a>`).join("")
+  const now = Date.now() / 1000, grp = (u) => now - u < 86400 ? "today" : now - u < 7 * 86400 ? "week" : "older";
+  let last = null;
+  $("#list").innerHTML = ms.map((m) => { const g = grp(m.updated), head = g !== last ? `<div class="grp">${t("grp." + g)}</div>` : ""; last = g;
+    return head + `<a class="mt ${m.id === current ? "on" : ""}" data-open="${esc(m.id)}"><b>${esc(m.title)}</b>
+     <small>${day(m.updated)} ${hm(m.updated)} · <span class="pill ${stCls(m.status)}">${esc(t("st." + m.status))}</span>${m.archived ? " · " + t("archive") : ""}</small></a>`; }).join("")
     || `<p class="muted pad">${t("none_yet")}</p>`;
   $$("[data-open]").forEach((x) => x.onclick = () => openMeeting(x.dataset.open));
 }
@@ -90,17 +93,28 @@ function fillForm(force) {
   const modeV = $("#n-mode").value || st.mode || "free";
   $("#n-mode").innerHTML = S.modes.map((k) => `<option value="${k}">${esc(t("modes." + k))}</option>`).join("");
   $("#n-mode").value = modeV; modeHelp();
-  const pick = [0, 1].map((i) => $("#m" + i)?.value || st.members[i] || agents[i]?.id);
+  const known = (id) => agents.some((x) => x.id === id) ? id : null;
+  const pick = [];
+  for (const i of [0, 1]) pick.push(known($("#m" + i)?.value) || (known(st.members[i]) !== pick[0] && known(st.members[i]))
+    || agents.map((x) => x.id).find((id) => !pick.includes(id)) || agents[0]?.id);
   const host = $$("[name=host]").find((x) => x.checked)?.value ?? String(Math.max(0, pick.indexOf(st.host)));
   $("#n-members").innerHTML = [0, 1].map((i) => `<div><label><span>${t("member_n", {n: i + 1})}</span>
       <select id="m${i}">${agents.map((x) => `<option value="${esc(x.id)}" ${x.id === pick[i] ? "selected" : ""}>${esc(x.name)}</option>`).join("")}</select></label>
       <label><input type="radio" name="host" value="${i}" ${String(i) === host ? "checked" : ""}> ${t("host")}</label>
       <input id="d${i}" placeholder="${esc(t("duty_ph"))}" value="${esc($("#d" + i)?.value || "")}"></div>`).join("");
+  drawStatus();
   const b = st.budget || {};
   if (!$("#b-chars").value) { $("#b-chars").value = b.chars; $("#b-ai").value = b.max_ai; $("#b-min").value = b.minutes; $("#b-chain").value = b.chain; }
   formFilled = true;
 }
-function modeHelp() { $("#mode-help").textContent = t("modes_help." + $("#n-mode").value); $("#rules-box").classList.toggle("hidden", $("#n-mode").value !== "custom"); }
+let DISC = null;
+async function discover() { if (!S?.browser.connected) { DISC = null; return; } try { DISC = await api("/api/tabs"); } catch (e) { DISC = null; } drawStatus(); }
+function drawStatus() {
+  if (!S) return;
+  $("#n-status").innerHTML = S.agents.map((a) => { const s = DISC ? DISC.profiles[a.id] : (S.browser.connected ? "checking" : "offline");
+    return `<span class="pill ${{ready: "ok", login: "bad", quota: "bad", missing: "warn", unsupported: "warn"}[s] || "gray"}">${esc(a.name)}：${t("ps." + s)}</span>`; }).join(" ");
+}
+function modeHelp() { $("#mode-help").textContent = t("modes_help." + $("#n-mode").value); if ($("#n-mode").value === "custom") $("#rules-box").open = true; }
 $("#n-mode").onchange = modeHelp;
 $("#btn-start").onclick = async () => {
   const members = [$("#m0").value, $("#m1").value];
@@ -167,8 +181,11 @@ function drawMeeting() {
   $("#sel-host").innerHTML = `<option value="">${t("change_host")}</option>` + m.members.filter((a) => a !== m.host).map((a) => `<option value="${esc(a)}">${esc(nm(a))}</option>`).join("");
   $("#sel-replace").innerHTML = `<option value="">${t("replace")}</option>` + m.members.flatMap((o) => spare.map((n) =>
     `<option value="${esc(o)}|${esc(n.id)}">${esc(t("replace_with", {old: nm(o), new: n.name}))}</option>`)).join("");
+  const topic = (m.topics || []).filter((x) => x.status === "open").pop();
+  $("#m-topic").textContent = topic ? t("topic_now", {t: topic.title}) : "";
   drawAlerts(); drawChat(); drawOutcomes();
-  $("#at").innerHTML = m.members.map((a) => `<button class="s outline" data-at="${esc(nm(a))}">@${esc(nm(a))}</button>`).join("");
+  $$("#at [data-at]").forEach((x) => x.remove());
+  $("#at").insertAdjacentHTML("afterbegin", m.members.map((a) => `<button class="s outline" data-at="${esc(nm(a))}">@${esc(nm(a))}</button>`).join(""));
   $$("[data-at]").forEach((x) => x.onclick = () => { const v = $("#say").value.replace(/^@\S+\s*/, ""); $("#say").value = "@" + x.dataset.at + " " + v; $("#say").focus(); });
 }
 
@@ -181,11 +198,13 @@ function drawAlerts() {
     const s = V.agents[a], who = esc(nm(a));
     if (s.state === "uncertain") out.push(`<div class="note bad">${t("a_uncertain", {who})} ${btn(t("arrived"), `data-unc="${esc(a)}" data-arr="1"`)} ${btn(t("not_arrived"), `data-unc="${esc(a)}" data-arr=""`, "secondary")}</div>`);
     else if (s.state === "error" && s.issue === "session_unavailable") out.push(`<div class="note warn">${t("a_session", {who})} ${btn(t("rebuild"), `data-rebuild="${esc(a)}"`)}</div>`);
-    else if (s.state === "error") out.push(`<div class="note bad">${t(s.issue === "unavailable" ? "a_unavailable" : s.issue === "no_reply" ? "a_no_reply" : "a_not_sent", {who, d: esc(s.detail || "")})} ${btn(t("retry"), `data-retry="${esc(a)}"`)}</div>`);
+    else if (s.state === "error") out.push(`<div class="note bad">${t(has("a_" + s.issue) ? "a_" + s.issue : "a_not_sent", {who, d: esc(has("err." + s.detail) ? t("err." + s.detail) : s.detail || "")})} ${btn(t("retry"), `data-retry="${esc(a)}"`)}</div>`);
+    if (s.attention === "choice") out.push(`<div class="note warn">${t("a_choice", {who})}</div>`);
   }
   if (m.status === "budget") out.push(`<div class="note warn">${t("a_budget")} ${btn(t("cont"), 'data-x="continue"')} ${btn(t("req_summary"), 'data-x="summary"', "secondary")} ${btn(t("req_final"), 'data-x="final"', "contrast")}</div>`);
   for (const [a, w] of Object.entries(m.warnings || {})) if (m.members.includes(a))
-    out.push(`<div class="note warn">${w.model ? t("a_model", {who: esc(nm(a)), model: esc(w.model), want: esc(w.expected)}) : t("a_model_unknown", {who: esc(nm(a)), want: esc(w.expected)})}</div>`);
+    out.push(w.ok ? `<div class="muted" style="margin:.3rem 1rem 0">${t("a_mode", {who: esc(nm(a)), model: esc(w.model)})}</div>`
+      : `<div class="note warn">${w.model ? t("a_model", {who: esc(nm(a)), model: esc(w.model), want: esc(w.expected)}) : t("a_model_unknown", {who: esc(nm(a)), want: esc(w.expected)})}</div>`);
   if (m.status === "ended") out.push(`<div class="note gray">${t("ended_note")}</div>`);
   $("#alerts").innerHTML = out.join("");
   $$("[data-unc]").forEach((x) => x.onclick = () => act("uncertain", {agent: x.dataset.unc, arrived: !!x.dataset.arr}));
@@ -196,12 +215,18 @@ function drawAlerts() {
 }
 
 const hl = (html) => { for (const a of V.m.members) { const n = esc(nm(a)); html = html.replaceAll("@" + n, `<span class="mention">@${n}</span>`); } return html; };
+function files(c) {
+  if (!(c.files || []).length) return "";
+  return `<div>${c.files.map((f) => { const info = V.files[f] || {name: f};
+    const st = Object.entries(c.fstat || {}).map(([a, s]) => `${esc(nm(a))} ${t("fs." + s)}${(c.fwhy?.[a]?.[f]) ? "（" + esc(c.fwhy[a][f]) + "）" : ""}`).join(" · ");
+    return `<span class="file" title="${esc(st)}">📎 ${esc(info.name)} <span class="muted">${esc(st)}</span></span>`; }).join("")}</div>`;
+}
 function deliveries(c) {
   const parts = Object.entries(c.to || {}).map(([a, s]) => `<span class="${{queued: "q", uncertain: "u", cancelled: "c"}[s] || ""}">→ ${esc(nm(a))} ${t("dl." + s)}</span>`);
   return parts.length ? `<div class="dl">${parts.join(" · ")}</div>` : "";
 }
 function drawChat() {
-  const sig = JSON.stringify([V.chat.length, V.chat.map((c) => c.to), V.notices.length, LANG, V.m.host]);
+  const sig = JSON.stringify([V.chat.length, V.chat.map((c) => [c.to, c.fstat]), V.notices.length, LANG, V.m.host]);
   if (sig === chatSig) return;
   chatSig = sig;
   const box = $("#chat"), atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 120;
@@ -218,7 +243,7 @@ function drawChat() {
     const tags = (c.cmd ? ` <span class="pill ok">${t("cmd." + c.cmd)}</span>` : "") + (c.long ? ` <span class="pill warn">${t("long")}</span>` : "");
     return `<div class="msg ${me ? "me" : ""}" id="no-${c.no}">${av(c.from)}<div class="bub">
       <div class="who"><b>${esc(nm(c.from))}</b>${me ? "" : roleOf(c.from)}${c.former ? t("former") : ""} · #${c.no} · ${hm(c.t)}${tags}</div>
-      <div class="txt ${c.kind === "final" ? "final" : ""}">${hl(md(c.text))}</div>${deliveries(c)}</div></div>`;
+      <div class="txt ${c.kind === "final" ? "final" : ""}">${hl(md(c.text))}</div>${files(c)}${deliveries(c)}</div></div>`;
   }).join("");
   if (jumpTo && $("#no-" + jumpTo)) { $("#no-" + jumpTo).scrollIntoView({block: "center"}); jumpTo = null; }
   else if (atEnd) box.scrollTop = box.scrollHeight;
@@ -250,7 +275,20 @@ $("#btn-goal").onclick = () => { const v = prompt(t("goal_q"), V.m.goal); if (v 
 $("#btn-outcomes").onclick = () => $("#outcomes").classList.toggle("show");
 $("#sel-host").onchange = () => { const v = $("#sel-host").value; if (v) act("host", {agent: v}); };
 $("#sel-replace").onchange = () => { const v = $("#sel-replace").value; if (v) { const [o, n] = v.split("|"); act("replace", {old: o, new: n}); } };
-$("#btn-say").onclick = async () => { const v = $("#say").value.trim(); if (!v) return; if (await act("say", {text: v})) { $("#say").value = ""; chatSig = ""; } };
+let FILES = [];
+function drawFiles() { $("#pending-files").innerHTML = FILES.map((f, i) => `<span class="file">📎 ${esc(f.name)} <span class="x" data-rm="${i}">×</span></span>`).join("");
+  $$("[data-rm]").forEach((x) => x.onclick = () => { FILES.splice(+x.dataset.rm, 1); drawFiles(); }); }
+$("#btn-attach").onclick = () => $("#file").click();
+$("#file").onchange = async () => {
+  for (const f of $("#file").files) {
+    try { const r = await fetch(`/api/meetings/${current}/upload`, {method: "POST", headers: {"X-Relay-Token": window.RELAY_TOKEN, "X-File-Name": encodeURIComponent(f.name)}, body: f});
+      const j = await r.json(); if (!r.ok) throw new Error(has("err." + j.code) ? t("err." + j.code) : j.error); FILES.push(j); }
+    catch (e) { alert(f.name + ": " + e.message); }
+  }
+  $("#file").value = ""; drawFiles();
+};
+$("#btn-say").onclick = async () => { const v = $("#say").value.trim(); if (!v && !FILES.length) return;
+  if (await act("say", {text: v, files: FILES.map((f) => f.id)})) { $("#say").value = ""; FILES = []; drawFiles(); chatSig = ""; } };
 $("#say").onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("#btn-say").click(); } };
 
 // -- settings -------------------------------------------------------------------------
@@ -259,10 +297,14 @@ $("#close-settings").onclick = () => $("#dlg-settings").close();
 $("#s-connect").onclick = () => connect($("#s-connect"));
 $("#s-disconnect").onclick = async () => { await api("/api/disconnect", {}); await refresh(); drawSettings(); };
 $("#s-auto").onchange = () => api("/api/settings", {auto_connect: $("#s-auto").checked}).then(refresh);
+$("#s-launch").onchange = () => api("/api/settings", {launch_chrome: $("#s-launch").checked}).then(refresh);
+$("#c-add").onclick = async () => { try { await api("/api/platforms", {url: $("#c-url").value.trim(), template: $("#c-tpl").value, name: $("#c-name").value.trim()});
+  await refresh(); drawSettings(); } catch (e) { alert(e.message); } };
 async function drawSettings() {
   if (!S) return;
   $("#s-conn").innerHTML = $("#conn").innerHTML;
-  $("#s-auto").checked = !!S.settings.auto_connect;
+  $("#s-auto").checked = !!S.settings.auto_connect; $("#s-launch").checked = !!S.settings.launch_chrome;
+  $("#c-tpl").innerHTML = ["chatgpt", "muse", "claude", "gemini"].map((k) => `<option value="${k}">${esc(t("tpl") + " " + S.platforms[k].name)}</option>`).join("");
   const opts = (sel) => Object.entries(S.platforms).map(([k, p]) => `<option value="${k}" ${k === sel ? "selected" : ""}>${esc(p.name)}</option>`).join("");
   $("#s-profiles").innerHTML = S.agents.map((a) => `<div class="prof" data-prof="${esc(a.id)}">${av(a.id)}
       <input data-f="name" value="${esc(a.name)}"><input data-f="url" value="${esc(a.url)}"><select data-f="platform">${opts(a.platform)}</select>
@@ -272,8 +314,8 @@ async function drawSettings() {
     row.querySelector("[data-save]").onclick = async () => { try { await api("/api/agents", {id, name: f("name"), url: f("url"), platform: f("platform")}); await refresh(); drawSettings(); } catch (e) { alert(e.message); } };
     row.querySelector("[data-del]").onclick = async () => { if (confirm(t("del") + "?")) { await api("/api/agents/" + id, {delete: true}); await refresh(); drawSettings(); } };
   });
-  let tabs = [];
-  if (S.browser.connected) { try { tabs = (await api("/api/tabs")).tabs; } catch (e) { tabs = []; } }
+  await discover();
+  const tabs = DISC ? DISC.tabs : [];
   $("#s-tabs").innerHTML = tabs.map((x, i) => `<div class="row">${esc(S.platforms[x.platform].name)} · <span class="grow">${esc(x.url)}</span>
       ${S.agents.some((a) => a.platform === x.platform) ? "" : `<button class="s outline" data-tab="${i}">${t("add_profile")}</button>`}</div>`).join("") || t("no_tabs");
   $$("[data-tab]").forEach((x) => x.onclick = async () => { const tab = tabs[+x.dataset.tab];
@@ -288,3 +330,5 @@ $("#s-add").onclick = async () => {
 applyLang();
 refresh().then(() => { fillForm(true); if (current) openMeeting(current); else showHome(); });
 setInterval(() => { if (!document.hidden) refresh(); }, 3000);
+setInterval(() => { if (!document.hidden && !$("#home").classList.contains("hidden")) discover(); }, 10000);
+setTimeout(discover, 800);

@@ -17,6 +17,12 @@ M10 over-long reply: kept in full, the host is told to control length
 M11 Chinese full-text search over the meeting records
 M12 definitely-not-sent goes back to the queue and is retried; the chat being busy is waited for
 M13 crash between the consumption and its record: blocked, Recover records it from the ledger
+M14 one upload in the public chat reaches each AI separately with its own status; an unsupported
+    type or a failed upload is stated in the message; a not-sent retry does not upload twice
+M15 host /topic and /close; a member's /topic is ignored
+M16 a 30 000-character final plan survives the ledger, restart, Recover, search and export in full
+M17 a page that is not signed in is shown before anything is sent; Retry clears it
+M18 ChatGPT's two-answer choice is shown and waited for, never guessed
 """
 import json
 import os
@@ -66,6 +72,13 @@ class FakeBrowser:
 
     def write(self, cmd):
         self.pending[cmd["nonce"]] = cmd
+
+    attach_fail = {}
+    attached = []
+
+    def attach(self, aid, path):
+        self.attached.append((aid, os.path.basename(path)))
+        return self.attach_fail.get(aid)
 
     def wait(self, nonce, timeout):
         cmd = self.pending.pop(nonce)
@@ -385,6 +398,126 @@ class Tests(Base):
         self.assertEqual(len(c), 1)
         self.assertEqual(c[0]["to"], {"a-muse": "queued"})
         self.assertEqual(len([1 for a, _ in fb.sends if a == "a-gpt"]), 1)
+
+
+class TestsV2B(Base):
+    def test_m14_attachments(self):
+        fb = FakeBrowser(self.reg, stream={"a-gpt": 10 ** 6, "a-muse": 10 ** 6})
+        fb.attached, fb.attach_fail = [], {}
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        M.start(mid)
+        self.until(lambda: M.get(mid)["agents"]["a-gpt"]["state"] == "generating")
+        pdf = M.save_file(mid, "方案.pdf", b"%PDF-1.4 test")
+        z = M.save_file(mid, "data.zip", b"PK..")
+        fb.attach_fail = {"a-gpt": "file_input_not_found"}
+        fb.not_sent["a-muse"] = 1
+        no = M.say(mid, "请看附件", files=[pdf["id"], z["id"]])
+        self.until(lambda: any(a == "a-muse" and "请看附件" in t for a, t in fb.sends))
+        to_muse = next(t for a, t in fb.sends if a == "a-muse" and "请看附件" in t)
+        self.assertIn("【附件】方案.pdf（已随本消息上传）", to_muse)
+        self.assertIn("data.zip：该平台不支持此文件类型", to_muse)
+        self.assertEqual([x for x in fb.attached if x[0] == "a-muse"], [("a-muse", pdf["id"] + "_方案.pdf")])  # once
+        self.until(lambda: M.get(mid)["items"][str(no)]["fstat"]["a-muse"] == {pdf["id"]: "sent", z["id"]: "unsupported"})
+        fb.stream["a-gpt"] = 0
+        self.until(lambda: any(a == "a-gpt" and "请看附件" in t for a, t in fb.sends))
+        to_gpt = next(t for a, t in fb.sends if a == "a-gpt" and "请看附件" in t)
+        self.assertIn("方案.pdf 未能上传（file_input_not_found）", to_gpt)
+        self.until(lambda: M.get(mid)["items"][str(no)]["fstat"]["a-gpt"] == {pdf["id"]: "failed", z["id"]: "failed"})
+        self.assertEqual(sum(1 for r in self.records() if r.get("kind") == "attachment_status"), 5)  # 1 per try
+
+    def test_m15_topics(self):
+        def reply(aid, text, n):
+            if aid == "a-gpt" and n == 1:
+                return "/topic 定价策略\n先讨论定价。"
+            if aid == "a-muse" and n == 1:
+                return "/topic 我来改议题"
+            if aid == "a-gpt" and n == 2:
+                return "/close\n定价议题结束。"
+            return "%s %d" % (aid, n)
+        fb = FakeBrowser(self.reg, reply=reply)
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt", budget={"max_ai": 4})
+        M.start(mid)
+        self.until(lambda: M.get(mid)["status"] == "budget")
+        topics = M.get(mid)["topics"]
+        self.assertEqual([(t["title"], t["status"]) for t in topics], [("定价策略", "closed")])
+        self.assertTrue(any("ignored command /topic" in e["text"] for e in M.get(mid)["events"]))
+
+    def test_m16_long_final_plan(self):
+        long = "/final 完整方案\n" + "".join("第%05d段：执行细节。" % i for i in range(3000)) + "结尾标记XYZ"
+        self.assertGreater(len(long), 30000)
+        fb = FakeBrowser(self.reg, reply=lambda aid, t, n: long if "用户请求结束" in t else "%s %d" % (aid, n),
+                         stream={"a-muse": 10 ** 6})
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        M.start(mid)
+        self.until(lambda: M.get(mid)["agents"]["a-gpt"]["state"] == "generating")
+        M.request(mid, "final")
+        self.until(lambda: M.get(mid)["status"] == "ended")
+        M._stop_thread()
+        M2 = self.make(fb)                                          # restart
+        art = M2.get(mid)["artifacts"][0]
+        self.assertTrue(art["content"].endswith("结尾标记XYZ"))
+        rec = [r for r in self.records() if r.get("kind") == "message" and r.get("status") == "received"
+               and r["content"] == long]
+        self.assertEqual(len(rec), 1)
+        self.assertIn("结尾标记XYZ", M2.export_markdown(mid))
+        self.assertTrue(Search(self.dir, M2.log_path, file_log).query("结尾标记XYZ"))
+        # a long reply consumed but not recorded (crash) is recovered in full
+        mid2 = M2.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        fb.stream = {"a-gpt": 10 ** 6}
+        M2.start(mid2)
+        self.until(lambda: M2.get(mid2)["agents"]["a-gpt"]["state"] == "generating")
+        M2._stop_thread()
+        fb.last["a-gpt"]["reply"] = long
+        fb.stream = {}
+        orig, M2._store_reply = M2._store_reply, lambda *a, **k: (_ for _ in ()).throw(RuntimeError("crash"))
+        try:
+            M2._poll(mid2, "a-gpt")
+        except RuntimeError:
+            pass
+        M2._store_reply = orig
+        M2.recover(mid2)
+        self.assertTrue(any(c["text"] == long for c in M2.view(mid2)["chat"]))
+
+    def test_m17_page_check(self):
+        fb = FakeBrowser(self.reg)
+        fb.probe = lambda aid: {"ok": True, "login": aid == "a-muse", "model": "GPT Instant"}
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        t0 = time.time()
+        M.start(mid)
+        self.assertLess(time.time() - t0, 5)
+        st = M.get(mid)["agents"]["a-muse"]
+        self.assertEqual((st["state"], st["issue"]), ("error", "page_login"))
+        self.assertEqual(M.get(mid)["warnings"]["a-gpt"]["ok"], True)
+        self.until(lambda: any(a == "a-gpt" for a, _ in fb.sends))
+        time.sleep(0.5)
+        self.assertFalse(any(a == "a-muse" for a, _ in fb.sends))
+        M.retry(mid, "a-muse")
+        self.until(lambda: any(a == "a-muse" for a, _ in fb.sends))
+
+    def test_m18_choice(self):
+        fb = FakeBrowser(self.reg)
+        orig = fb.wait
+        state = {"choice": True}
+
+        def wait(nonce, timeout):
+            cmd = fb.pending.get(nonce)
+            if cmd and cmd["type"] == "read_latest" and cmd["site"] == "a-gpt" and state["choice"] and cmd["site"] in fb.last:
+                fb.pending.pop(nonce)
+                return {"envelope": {"ok": False, "found": False, "error": "answer_choice_required"}}
+            return orig(nonce, timeout)
+        fb.wait = wait
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        M.start(mid)
+        self.until(lambda: M.view(mid)["agents"]["a-gpt"]["attention"] == "choice")
+        self.assertEqual(M.view(mid)["agents"]["a-gpt"]["state"], "generating")
+        state["choice"] = False
+        self.until(lambda: any(c["from"] == "a-gpt" for c in M.view(mid)["chat"]))
+        self.assertIsNone(M.view(mid)["agents"]["a-gpt"]["attention"])
 
 
 if __name__ == "__main__":

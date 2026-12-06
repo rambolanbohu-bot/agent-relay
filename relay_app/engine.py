@@ -257,7 +257,8 @@ class Engine:
         return os.path.join(self.ddir, did + ".json")
 
     def get(self, did):
-        with open(self._path(did), encoding="utf-8") as f:
+        # Windows cannot replace this file while another thread holds it open.
+        with self._lock, open(self._path(did), encoding="utf-8") as f:
             return json.load(f)
 
     def list(self):

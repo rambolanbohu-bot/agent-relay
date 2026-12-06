@@ -2,6 +2,10 @@
 
 B1 only the bound agent's exact chat URL; missing or duplicate tabs are refused
 B2 tools outside the allowlist are refused before any call
+B9 background-only: no foreground tools are allowed, new_page always opens in the background, and
+   no desktop-input library is used anywhere in relay_app
+B10 attach: upload_file goes to the chat's own file input via a one-time label; snapshot text is
+   not kept
 B8 V2 open_page: new_page only for the agent's own platform's new-chat / conversation URLs, in a
    background tab, and the new tab is pinned to that agent
 B3 a reply is bound to our send only if the page's last user turn is our sent text
@@ -14,6 +18,7 @@ B7 new chat (https://chatgpt.com/) -> conversation URL after the first message: 
 """
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -65,7 +70,7 @@ class Tests(unittest.TestCase):
 
     def test_B2_tool_allowlist(self):
         b = browser([URL])
-        for tool in ("take_snapshot", "take_screenshot", "navigate_page", "list_network_requests", "close_page"):
+        for tool in ("select_page", "take_screenshot", "navigate_page", "list_network_requests", "close_page"):
             with self.assertRaises(Refused):
                 b._call(tool, {}, "a1")
         self.assertEqual(b.client.calls, [])
@@ -79,6 +84,47 @@ class Tests(unittest.TestCase):
         pid, loaded = b.open_page("a1", "https://chatgpt.com/")
         self.assertEqual((pid, loaded, b.pins["a1"]), (2, "https://chatgpt.com/", 2))
         self.assertEqual(b.client.opened, {"url": "https://chatgpt.com/", "background": True})
+
+    def test_B9_background_only(self):
+        from relay_app import browser as BR
+        self.assertFalse(BR.ALLOWED_TOOLS & BR.FOREGROUND_TOOLS)
+        root = os.path.dirname(HERE)
+        for dirpath, _, names in os.walk(root):
+            if "node_modules" in dirpath:
+                continue
+            for n in names:
+                if n.endswith((".py", ".js")) and n not in ("test_browser.py",):
+                    with open(os.path.join(dirpath, n), encoding="utf-8") as fh:
+                        src = fh.read()
+                    bad = re.findall(r"import\s+(?:pyautogui|pynput|keyboard|mouse|win32api|autohotkey)|bringToFront\(|"
+                                     r"SetForegroundWindow|keybd_event|_call\(\s*\"(?:select_page|click|hover|drag|fill|"
+                                     r"fill_form|navigate_page)\"", src)
+                    self.assertEqual(bad, [], n)
+        b = browser(["https://chatgpt.com/c/other"])
+        b.open_page("a1", "https://chatgpt.com/")
+        self.assertIs(b.client.opened["background"], True)
+
+    def test_B10_attach(self):
+        import tempfile as tf
+        f = tf.NamedTemporaryFile(delete=False, suffix=".pdf")
+        f.write(b"x")
+        f.close()
+        b = browser([URL], {"ok": True, "busy": False})
+        seen = {}
+        orig = b.client.request
+
+        def req(method, params):
+            if params["name"] == "take_snapshot":
+                label = re.search(r'"(agent-relay-upload-[0-9a-f]+)"', b.client.last_script).group(1)
+                return {"content": [{"type": "text", "text": 'uid=1_1 RootWebArea "secret title"\n  uid=1_9 textbox "%s"' % label}]}
+            if params["name"] == "upload_file":
+                seen.update(params["arguments"])
+            if params["name"] == "evaluate_script":
+                b.client.last_script = params["arguments"]["function"]
+            return orig(method, params)
+        b.client.request = req
+        self.assertIsNone(b.attach("a1", f.name, wait_s=5))
+        self.assertEqual((seen["uid"], seen["filePaths"]), ("1_9", [f.name]))
 
     def test_B3_reply_binding(self):
         log = os.path.join(tempfile.mkdtemp(), "d.jsonl")
@@ -142,6 +188,23 @@ class Transition(unittest.TestCase):
         self.assertEqual(b.page_id("a1", expect="our task"), 1)
         self.assertEqual((agents["a1"]["url"], moved), (self.CONV, [self.CONV]))
         self.assertEqual(b.page_id("a1"), 1)               # now an exact match
+
+    def test_first_turn_can_follow_one_verified_canonical_redirect(self):
+        b, agents, moved = self.make(self.CONV, "our task")
+        self.assertEqual(b.page_id("a1", expect="our task"), 1)
+        canonical = "https://chatgpt.com/c/canonical"
+        b.client.pages[0] = canonical
+        self.assertEqual(b.page_id("a1", expect="our task"), 1)
+        self.assertEqual(agents["a1"]["url"], canonical)
+        b.client.pages[0] = "https://chatgpt.com/c/third"
+        with self.assertRaises(Refused):
+            b.page_id("a1", expect="our task")
+        self.assertEqual(moved, [self.CONV, canonical])
+
+    def test_gemini_page_refusal_is_definitely_not_sent(self):
+        from transport.adapter import DEFINITELY_NOT_SENT
+        self.assertIn("unsupported_chat_page", DEFINITELY_NOT_SENT)
+        self.assertEqual(P.BUILTIN["gemini"]["composer"], ["rich-textarea [role='textbox'][contenteditable='true']"])
 
     def test_B7_refused_cases(self):
         for after, last, bound, others, why in (

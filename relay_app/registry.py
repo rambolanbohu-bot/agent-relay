@@ -49,7 +49,10 @@ class Registry:
         with self._lock:
             aid = data.get("id") or "agent-" + secrets.token_hex(3)
             from .platforms import classify
-            new_chat = classify(self.platforms[platform], url) == "new"   # several new chats may share "/"
+            page_kind = classify(self.platforms[platform], url)
+            if page_kind is None:
+                raise UserError("unsupported_chat_page", "the URL is not a recognized chat")
+            new_chat = page_kind == "new"   # several new chats may share "/"
             if not new_chat and any(a["url"] == url and k != aid for k, a in self._agents.items()):
                 raise UserError("url_taken", "this chat is already bound to another agent")
             agent = dict(self._agents.get(aid, {}), id=aid)

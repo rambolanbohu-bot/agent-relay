@@ -26,32 +26,42 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 from relay_app import server  # noqa: E402
 
 PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>%(title)s</title>
-<style>[data-message-author-role]{white-space:pre-wrap}</style></head><body>
+<style>.turn{white-space:pre-wrap}</style></head><body>
 <nav>PRIVATE-SIDEBAR-TITLE-DO-NOT-READ</nav><main id="t">%(seed)s</main>
 <button data-testid="model-switcher-dropdown-button" aria-label="Model: GPT Instant">GPT Instant</button>
-<form id="f"><textarea id="prompt-textarea"></textarea></form>
+<form id="f"><div id="chips"></div><input type="file" id="up" multiple style="display:none"><textarea id="prompt-textarea"></textarea></form>
 <script>
-const NAME = %(name)r, CHAT = %(chat)r, t = document.getElementById('t'), box = document.getElementById('prompt-textarea');
-let k = 0;
-function turn(role, text) { const d = document.createElement('div'); d.setAttribute('data-message-author-role', role);
-  d.textContent = text; t.appendChild(d); return d; }
-function answer(p) {
+// GPT: the live ChatGPT structure from the Business patch; MUSE: role attributes and a "You:" label
+const NAME = %(name)r, CHAT = %(chat)r, GPT = %(gpt)s, t = document.getElementById('t'), box = document.getElementById('prompt-textarea');
+let k = 0, files = [];
+function turn(role, text) {
+  const d = document.createElement('div'); d.className = 'turn';
+  if (GPT && role === 'user') { d.setAttribute('data-user-message-bubble', 'true'); const s = document.createElement('div');
+    s.setAttribute('data-search-result-target', ''); s.textContent = text; d.appendChild(s); t.appendChild(d); return s; }
+  if (GPT) { d.setAttribute('data-response-body', ''); d.textContent = text; t.appendChild(d); return d; }
+  d.setAttribute('data-message-author-role', role); d.textContent = role === 'user' ? 'You: ' + text : text; t.appendChild(d); return d; }
+document.getElementById('up').addEventListener('change', (e) => {
+  for (const f of e.target.files) { const c = document.createElement('span'); c.setAttribute('role', 'progressbar'); c.textContent = f.name;
+    document.getElementById('chips').appendChild(c); files.push(f.name); setTimeout(() => c.removeAttribute('role'), 1200); } });
+function answer(p, att) {
   k++;
   const heads = [...p.matchAll(/【#(\\d+) ([^·】]+)/g)];
   const last = heads.length ? heads[heads.length - 1] : null;
   let full;
   if (p.includes('用户请求结束')) full = '/final 上线方案\\n## 方案\\n先做小范围试点（' + NAME + '）。\\n## 验收标准\\n两周内 100 名用户。';
-  else full = NAME + ' 第' + k + '次发言：回应 #' + (last ? last[1] + ' ' + last[2].trim() : '?') + '。建议先试点，再扩大范围。';
+  else full = NAME + ' 第' + k + '次发言：回应 #' + (last ? last[1] + ' ' + last[2].trim() : '?') + '。建议先试点，再扩大范围。' +
+    (att.length ? '我收到了附件：' + att.join('、') + '。' : '');
   const stop = document.createElement('button'); stop.setAttribute('data-testid', 'stop-button'); stop.setAttribute('aria-label', 'Stop');
   stop.textContent = 'Stop'; document.getElementById('f').appendChild(stop);
   const out = turn('assistant', ''); const w = full.split(''); let i = 0;
   const iv = setInterval(() => { i += 4; out.textContent = w.slice(0, i).join(''); if (i >= w.length) { clearInterval(iv); stop.remove(); } }, 1200 / (w.length / 4));
 }
 box.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault();
-  const v = box.value.trim(); if (!v) return; box.value = ''; turn('user', v);
+  const v = box.value.trim(); if (!v) return; box.value = ''; turn('user', v); const att = files; files = [];
+  document.getElementById('chips').textContent = '';
   // like ChatGPT: a new chat at "/" gets its conversation URL after the first message
   if (location.pathname === '/') setTimeout(() => history.pushState({}, '', CHAT + Math.random().toString(36).slice(2, 8)), 150);
-  setTimeout(() => answer(v), 300); } });
+  setTimeout(() => answer(v, att), 300); } });
 </script></body></html>"""
 
 
@@ -61,10 +71,11 @@ class Site(http.server.BaseHTTPRequestHandler):
         gpt = host.startswith("chatgpt")
         name, chat = ("ChatGPT-Syn", "/c/conv-") if gpt else ("Muse-Syn", "/chat/conv-")
         if self.path == "/c/private":
-            page = PAGE % dict(title="PRIVATE-TAB-TITLE", name="x", chat=chat,
-                               seed='<div data-message-author-role="user">PRIVATE-OTHER-CHAT-CONTENT-DO-NOT-READ</div>')
+            page = PAGE % dict(title="PRIVATE-TAB-TITLE", name="x", chat=chat, gpt="true" if gpt else "false",
+                               seed='<div data-user-message-bubble="true"><div data-search-result-target>'
+                                    'PRIVATE-OTHER-CHAT-CONTENT-DO-NOT-READ</div></div>')
         elif self.path == "/":
-            page = PAGE % dict(title="chat", name=name, chat=chat, seed="")
+            page = PAGE % dict(title="chat", name=name, chat=chat, seed="", gpt="true" if gpt else "false")
         else:                                            # an old conversation is gone: the site shows its home page
             self.send_response(302)
             self.send_header("Location", "/")
@@ -135,8 +146,10 @@ def page_turns(dbg):
         pages, _ = parse_pages(_text(cl.request("tools/call", {"name": "list_pages", "arguments": {}})))
         for pid, url in pages:
             if re.search(r"/(c|chat)/conv-", url):
-                fn = ("() => [...document.querySelectorAll('[data-message-author-role]')].map((e) => "
-                      "[e.getAttribute('data-message-author-role'), e.textContent])")
+                fn = ("() => [...document.querySelectorAll('[data-search-result-target], [data-response-body], "
+                      "[data-message-author-role]')].map((e) => [e.hasAttribute('data-response-body') || "
+                      "e.getAttribute('data-message-author-role') === 'assistant' ? 'assistant' : 'user', "
+                      "e.textContent.replace(/^You: /, '')])")
                 res = cl.request("tools/call", {"name": "evaluate_script", "arguments": {"pageId": pid, "function": fn}})
                 out[url.split("/", 3)[3]] = _json_of(_text(res))
     finally:
@@ -222,6 +235,18 @@ def main():
                     what="human messages delivered")
         rep["human_broadcast_to"] = next(x["to"] for x in v["chat"] if x["no"] == n1)
         rep["human_mention_to"] = next(x["to"] for x in v["chat"] if x["no"] == n2)
+        # one upload in the public chat reaches both AIs, each with its own status
+        req = urllib.request.Request(c.base + "/api/meetings/%s/upload" % mid, b"Budget plan v1\n", method="POST",
+                                     headers={"X-Relay-Token": c.app.token, "X-File-Name": urllib.request.quote("预算.txt")})
+        f = json.load(urllib.request.urlopen(req, timeout=30))
+        n4 = c.post("/api/meetings/%s/say" % mid, {"text": "请阅读附件中的预算", "files": [f["id"]]})["no"]
+        v = c.until(mid, lambda v: all(s in ("sent", "failed", "unsupported") for x in v["chat"] if x["no"] == n4
+                                       for s in x["fstat"].values() for s in s.values()), what="attachment")
+        rep["attachment_status"] = {v["m"]["people"][k]["name"]: s for k, s in next(x for x in v["chat"] if x["no"] == n4)["fstat"].items()}
+        v = c.until(mid, lambda v: sum(1 for x in v["chat"] if x["kind"] == "reply" and "我收到了附件" in x["text"]) >= 2,
+                    what="replies mention the attachment")
+        rep["ais_saw_attachment"] = sorted({v["m"]["people"][x["from"]]["name"] for x in v["chat"]
+                                            if x["kind"] == "reply" and f["id"] + "_预算.txt" in x["text"]})
         # pause: nothing new is submitted; a reply being generated is still recorded
         c.post("/api/meetings/%s/pause" % mid)
         time.sleep(1)
@@ -270,6 +295,7 @@ def main():
         rep["privacy_markers_in_ledger"] = [m for m in ("PRIVATE-OTHER-CHAT-CONTENT", "PRIVATE-SIDEBAR", "PRIVATE-TAB-TITLE")
                                             if m in ledger]
         rep["mcp_tools_used"] = sorted({t for t, _ in c.app.browser.calls})
+        rep["discover"] = {c.app.registry.all()[k]["name"]: v for k, v in c.get("/api/tabs")["profiles"].items()}
         rep["search"] = len(c.get("/api/search?q=" + urllib.request.quote("试点"))["results"]) > 0
         if args.out:
             shots(c, mid, dbg, args.out)

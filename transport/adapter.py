@@ -85,6 +85,7 @@ SITE_ORIGINS = {
 # Errors that prove the message was definitely NOT sent.
 DEFINITELY_NOT_SENT = {
     "composer_or_send_button_missing",
+    "unsupported_chat_page",
     "send_button_disabled_streaming",
     "composer_input_not_accepted",
     # HOTFIX 4 (P2-A): no send button ever appeared after the input,

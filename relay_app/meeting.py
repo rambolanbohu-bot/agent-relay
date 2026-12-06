@@ -21,6 +21,7 @@ How a meeting runs (one router thread for the one running meeting):
 - budgets (message length by prompt, number of AI messages, minutes, AI-to-AI chain) stop
   normal exchange; the human's messages and the host's summaries still go through.
 """
+import hashlib
 import json
 import os
 import re
@@ -43,7 +44,8 @@ MAX_MEMBERS = 2
 DEFAULT_BUDGET = {"chars": 500, "max_ai": 20, "minutes": 15, "chain": 10}
 LONG_FACTOR = 1.5
 CONTEXT_ITEMS = 10                     # originals a replacement member receives
-CMD_RE = re.compile(r"^[\s>*_`#]*/(final|summary|artifact)\b[ \t:：]*([^\n]*)", re.I)
+CMD_RE = re.compile(r"^[\s>*_`#]*/(final|summary|artifact|topic|close)\b[ \t:：]*([^\n]*)", re.I)
+MAX_FILE_BYTES = 50 * 1024 * 1024
 
 T = {
     "zh": {
@@ -54,7 +56,8 @@ T = {
                  "不要复述他们的原文；每次发言控制在约 {chars} 字以内；只有主持人能结束会议。",
         "host_cmds": "【主持人指令】需要时把指令写在回复的第一行（只有主持人的指令有效，Agent Relay 只据此保存成果或结束会议）：\n"
                      "/summary —— 阶段总结（共识、分歧、下一步）\n/artifact plan|tasks|checklist|review 标题 —— 保存成果"
-                     "（方案 / 开发任务书 / 验收清单 / 审核报告）\n/final —— 最终可执行方案，会议随即结束",
+                     "（方案 / 开发任务书 / 验收清单 / 审核报告）\n/topic 议题 —— 开启新议题（上一个议题随之关闭）\n"
+                     "/close —— 关闭当前议题\n/final —— 最终可执行方案，会议随即结束",
         "modes": {"free": "自由讨论：围绕目标自由交流，互相补充和纠错；主持人推进到可执行的方案。",
                   "brainstorm": "头脑风暴：先尽量多地提出不同想法，暂不否定；主持人适时归纳、筛选。",
                   "debate": "正反辩论：主持人指定正反方，双方用论据和证据质疑对方；主持人最后裁决。",
@@ -71,7 +74,9 @@ T = {
         "joined": "{who} 替换 {old} 加入会议。", "context": "会议记录：以下是最近 {n} 条原文（共 {total} 条）。",
         "rebuilt": "注意：原来的聊天无法打开，这是在新聊天中重建的会议上下文。",
         "long": "提示：#{no} {who} 的发言约 {n} 字，超过约定的 {chars} 字，请主持人提醒控制篇幅。",
-        "none": "（尚未设定）",
+        "none": "（尚未设定）", "extra_rules": "【补充规则】{rules}",
+        "file_ok": "【附件】{name}（已随本消息上传）", "file_bad": "【附件】{name} 未能上传（{why}），本消息未附带该文件。",
+        "file_unsupported": "【附件】{name}：该平台不支持此文件类型，未上传。",
     },
     "en": {
         "host": "host", "member": "member", "user": "User", "relay": "Agent Relay",
@@ -84,7 +89,8 @@ T = {
                      "Agent Relay only saves outcomes or ends the meeting with them):\n/summary - stage summary (agreed, "
                      "disagreements, next steps)\n/artifact plan|tasks|checklist|review Title - save an outcome (plan / "
                      "development task list / acceptance checklist / review report)\n/final - the final executable plan; "
-                     "the meeting ends",
+                     "the meeting ends\n/topic Title - open a new topic (closes the current one)\n/close - close the "
+                     "current topic",
         "modes": {"free": "Free discussion: talk freely toward the goal, add to and correct each other; the host drives "
                           "to an executable plan.",
                   "brainstorm": "Brainstorm: first produce as many different ideas as possible without rejecting any; "
@@ -108,7 +114,10 @@ T = {
         "rebuilt": "Note: the earlier chat could not be opened; this is the meeting context rebuilt in a new chat.",
         "long": "Note: #{no} by {who} has about {n} characters, more than the agreed {chars}; host, please ask to keep "
                 "messages short.",
-        "none": "(not set)",
+        "none": "(not set)", "extra_rules": "[Extra rules] {rules}",
+        "file_ok": "[Attachment] {name} (uploaded with this message)",
+        "file_bad": "[Attachment] {name} could not be uploaded ({why}); this message does not include it.",
+        "file_unsupported": "[Attachment] {name}: this platform does not accept this file type; not uploaded.",
     },
 }
 
@@ -183,8 +192,8 @@ class Meetings:
         return os.path.join(self.mdir, mid + ".json")
 
     def get(self, mid):
-        try:
-            with open(self._path(mid), encoding="utf-8") as f:
+        try:     # under the lock: Windows cannot replace a file another thread has open
+            with self._lock, open(self._path(mid), encoding="utf-8") as f:
                 return json.load(f)
         except FileNotFoundError:
             raise UserError("not_found", "meeting not found") from None
@@ -361,28 +370,40 @@ class Meetings:
             except Exception as error:                      # the router reports a missing tab per agent
                 self._mutate(mid, lambda x, e=str(error): self._event(x, "open_page_failed: " + e, agent=aid))
 
-    def _model_check(self, mid):
-        """Read (never change) the chat's model; ChatGPT is expected to be Instant."""
+    def _page_check(self, mid):
+        """Read (never change) each member's chat: is it a usable, signed-in chat page, and
+        which model it shows (ChatGPT is expected to be Instant). An unusable page is shown as
+        such before anything is sent."""
         b = self.browser
         if not hasattr(b, "probe"):
             return
         m = self.get(mid)
         warn = {}
         for aid in m["members"]:
-            cfg = self.platforms.get(m["people"][aid]["platform"], {})
-            if not cfg.get("preferred_model"):
+            st0 = self._agent(m, aid)
+            if st0["state"] != "idle" and not (st0["state"] == "error" and str(st0.get("issue")).startswith("page_")):
                 continue
-            model = None
-            for _ in range(6):
+            cfg = self.platforms.get(m["people"][aid]["platform"], {})
+            st = {}
+            for _ in range(20):                               # a new tab may still be loading
                 try:
-                    model = b.probe(aid).get("model")
-                except Exception:
-                    model = None
-                if model:
+                    st = b.probe(aid)
+                except Exception as error:
+                    st = {"error": str(error)}
+                if st.get("ok") and (st.get("model") or not cfg.get("preferred_model")):
                     break
                 time.sleep(1)
-            if not (model and re.search(cfg["preferred_model"], model, re.I)):
-                warn[aid] = {"model": model, "expected": cfg.get("preferred_model_label")}
+            problem = "login" if st.get("login") else "unavailable" if st.get("unavailable") else \
+                None if st.get("ok") else "not_ready"
+            if problem:
+                self._mutate(mid, lambda x, p=problem, d=st.get("unavailable") or st.get("error"): (
+                    self._agent(x, aid).update(state="error", issue="page_" + p, detail=d),
+                    self._event(x, "page_" + p, show=True, agent=aid)))
+                continue
+            if cfg.get("preferred_model"):
+                model = st.get("model")
+                ok = bool(model and re.search(cfg["preferred_model"], model, re.I))
+                warn[aid] = {"model": model, "expected": cfg.get("preferred_model_label"), "ok": ok}
         self._mutate(mid, lambda x: x.__setitem__("warnings", warn))
 
     # -- lifecycle -------------------------------------------------------------------
@@ -407,8 +428,7 @@ class Meetings:
         with self._lock:
             self.active = mid
         self._ensure_sessions(mid)
-        if not m.get("started"):
-            self._model_check(mid)
+        self._page_check(mid)
 
         def go(x):
             if not x.get("started"):
@@ -462,12 +482,36 @@ class Meetings:
         self._mutate(mid, lambda x: x.__setitem__("archived", bool(archived)))
 
     # -- the human -------------------------------------------------------------------
-    def say(self, mid, text, targets=None):
+    def save_file(self, mid, name, data):
+        """Store one attachment of the public chat (sent to each AI separately with the next
+        message that carries it). Files are only stored and uploaded, never opened or run."""
+        m = self.get(mid)
+        name = re.sub(r"[\\/:*?\"<>|\x00-\x1f]", "_", os.path.basename(name or "").strip())[:120] or "file"
+        if not data:
+            raise UserError("empty_file", "the file is empty")
+        if len(data) > MAX_FILE_BYTES:
+            raise UserError("file_too_large", "files up to 50 MB")
+        fid = "F" + secrets.token_hex(4)
+        folder = os.path.join(self.data_dir, "attachments", m["id"])
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, fid + "_" + name)
+        with open(path, "wb") as f:
+            f.write(data)
+        info = {"id": fid, "name": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest(), "t": _now()}
+        self._mutate(mid, lambda x: x.setdefault("files", {}).__setitem__(
+            fid, dict(info, path=os.path.relpath(path, self.data_dir))))
+        self._record(dict(info, kind="attachment", project_id=mid, file_id=fid))
+        return info
+
+    def say(self, mid, text, targets=None, files=None):
         """The human speaks: to every member, or to the @-named / chosen members only."""
         text = (text or "").strip()
+        m = self.get(mid)
+        files = [f for f in (files or []) if f in m.get("files", {})]
+        if not text and files:
+            text = "请查看附件。" if m["lang"] == "zh" else "Please see the attachment."
         if not text:
             raise UserError("need_text", "enter a message")
-        m = self.get(mid)
         names = {a: m["people"][a]["name"] for a in m["members"]}
         if targets:
             targets = [a for a in targets if a in m["members"]]
@@ -480,12 +524,16 @@ class Meetings:
 
         def fn(x):
             no = self._add_item(x, USER, "human", text, recips, priority=True)
+            if files:
+                it = x["items"][str(no)]
+                it["files"] = files
+                it["fstat"] = {a: {f: "pending" for f in files} for a in recips}
             x["chain"] = 0                                  # the human breaks the AI-to-AI chain
             return no
         with self._lock:
             no = self._mutate(mid, fn)
             self._record({"kind": "user_input", "project_id": mid, "sender": USER, "no": no,
-                          "targets": targets, "content": text})
+                          "targets": targets, "content": text, "files": files})
         return no
 
     def set_goal(self, mid, goal):
@@ -698,14 +746,25 @@ class Meetings:
                 x["sessions"][aid]["intro"] = True
             if inf.get("notes"):
                 x["long_notes"] = [n for n in x["long_notes"] if n not in inf["notes"]]
+            for no, f in inf.get("files", []):
+                fs = x["items"][str(no)]["fstat"][aid]
+                if fs.get(f) == "attached":
+                    fs[f] = "sent"
             st.update(state="generating", since=_now(), inflight=None, retries=0, issue=None, detail=None,
                       sent_nonce=inf["nonce"])
         elif outcome == "uncertain":
             for no in inf["items"]:
                 x["items"][str(no)]["to"][aid] = "uncertain"
+            for no, f in inf.get("files", []):
+                if x["items"][str(no)]["fstat"][aid].get(f) == "attached":
+                    x["items"][str(no)]["fstat"][aid][f] = "uncertain"
             st.update(state="uncertain", since=_now(), issue="uncertain", detail=detail)
             self._event(x, "uncertain", show=True, agent=aid)
         else:                                               # definitely not sent: back to the front of its queue
+            if str(detail or "").startswith("no_tab_for_site") or issue:
+                for no, f in inf.get("files", []):           # the composer (and its upload) may be gone
+                    if x["items"][str(no)]["fstat"][aid].get(f) == "attached":
+                        x["items"][str(no)]["fstat"][aid][f] = "pending"
             q = x["queues"].setdefault(aid, [])
             for no in reversed(inf["items"]):
                 if aid in x["items"][str(no)]["to"] and no not in q:
@@ -792,6 +851,8 @@ class Meetings:
             mode = L["modes"][m["mode"]].format(rules=m.get("rules") or L["none"])
             parts.append(L["intro"].format(goal=m["goal"], people=people, me=self._who(m, aid), mode=mode,
                                            chars=m["budget"]["chars"]))
+            if m.get("rules") and m["mode"] != "custom":
+                parts.append(L["extra_rules"].format(rules=m["rules"]))
             if aid == m["host"]:
                 parts.append(L["host_cmds"])
         for no in nos:
@@ -833,6 +894,7 @@ class Meetings:
         inf = self._mutate(mid, plan)
         if not inf:
             return
+        inf = self._upload(mid, aid, inf)
         with self._project_lock(mid):
             res = self.adapter.send(aid, inf["text"], mid, nonce=inf["nonce"])
             if res.get("ok"):
@@ -860,6 +922,58 @@ class Meetings:
                     self._settle(x, aid, "requeue", issue="not_sent", detail=err)
             self._mutate(mid, fn)
 
+    def _upload(self, mid, aid, inf):
+        """Attachments carried by this delivery: uploaded to this AI's chat before the text.
+        Each AI has its own status per file; failures are written into the message itself."""
+        m = self.get(mid)
+        carried = [(no, f) for no in inf["items"] for f in m["items"][str(no)].get("files", [])
+                   if f in m["items"][str(no)].get("fstat", {}).get(aid, {})]
+        todo = [(no, f) for no, f in carried if m["items"][str(no)]["fstat"][aid][f] in ("pending", "attached")]
+        if not carried:
+            return inf
+        from .platforms import accepts
+        L, plat = self._L(m), m["people"][aid]["platform"]
+        notes, result, why_of = [], {}, {}
+        for no, fid in carried:                              # earlier outcomes are stated again, never retried
+            info, cur = m["files"][fid], m["items"][str(no)]["fstat"][aid][fid]
+            if cur == "unsupported":
+                notes.append(L["file_unsupported"].format(name=info["name"]))
+            elif cur == "failed":
+                why = m["items"][str(no)].get("fwhy", {}).get(aid, {}).get(fid, "")
+                notes.append(L["file_bad"].format(name=info["name"], why=why))
+        for no, fid in todo:
+            info = m["files"][fid]
+            if m["items"][str(no)]["fstat"][aid][fid] == "attached":   # already in the composer (earlier try)
+                result[(no, fid)] = "attached"
+                notes.append(L["file_ok"].format(name=info["name"]))
+                continue
+            if not accepts(plat, self.platforms.get(plat, {}), info["name"]):
+                result[(no, fid)] = "unsupported"
+                notes.append(L["file_unsupported"].format(name=info["name"]))
+                continue
+            attach = getattr(self.browser, "attach", None)
+            why = attach(aid, os.path.join(self.data_dir, info["path"])) if attach else "upload_not_available"
+            result[(no, fid)] = "attached" if why is None else "failed"
+            notes.append(L["file_ok"].format(name=info["name"]) if why is None
+                         else L["file_bad"].format(name=info["name"], why=why))
+            if why:
+                why_of[(no, fid)] = why
+
+        def fn(x):
+            for (no, fid), v in result.items():
+                x["items"][str(no)]["fstat"][aid][fid] = v
+                if (no, fid) in why_of:
+                    x["items"][str(no)].setdefault("fwhy", {}).setdefault(aid, {})[fid] = why_of[(no, fid)]
+            st = self._agent(x, aid)
+            st["inflight"]["text"] = inf["text"] + "\n\n" + "\n".join(notes)
+            st["inflight"]["files"] = [[no, f] for (no, f) in todo]
+            return dict(st["inflight"])
+        out = self._mutate(mid, fn)
+        for (no, fid) in todo:
+            self._record({"kind": "attachment_status", "project_id": mid, "file_id": fid, "agent": aid, "no": no,
+                          "status": result[(no, fid)], "reason": why_of.get((no, fid))})
+        return out
+
     def _poll(self, mid, aid):
         m = self.get(mid)
         st = m["agents"][aid]
@@ -875,8 +989,12 @@ class Meetings:
             self._mutate(mid, lambda x: self._agent(x, aid).update(state="error", issue="unavailable", detail=err))
             self._mutate(mid, lambda x: self._event(x, "unavailable: " + err, show=True, agent=aid))
             return
-        if err:
-            self._mutate(mid, lambda x: self._agent(x, aid).__setitem__("last_error", err))
+        if err == "consumption_record_failed":               # e.g. a reply larger than the ledger accepts
+            self._mutate(mid, lambda x: (self._agent(x, aid).update(state="error", issue="record_failed", detail=err),
+                                         self._event(x, "record_failed", show=True, agent=aid)))
+            return
+        attention = "choice" if err == "answer_choice_required" else None   # ChatGPT shows two answers
+        self._mutate(mid, lambda x: self._agent(x, aid).update(last_error=err or None, attention=attention))
         if _now() - st.get("since", _now()) > self.reply_timeout_s:
             self._mutate(mid, lambda x: (self._agent(x, aid).update(state="error", issue="no_reply",
                                                                      detail=st.get("last_error")),
@@ -916,9 +1034,19 @@ class Meetings:
         no = self._add_item(x, aid, kind, content, others)
         it = x["items"][str(no)]
         st = self._agent(x, aid)
-        st.update(state="idle", since=_now(), retries=0, next_try=0, issue=None, detail=None, last_error=None)
+        st.update(state="idle", since=_now(), retries=0, next_try=0, issue=None, detail=None, last_error=None,
+                  attention=None)
         if not is_member:
             it["former"] = True
+        if cmd and cmd[0] in ("topic", "close"):
+            it["cmd"] = cmd[0]
+            topics = x.setdefault("topics", [])
+            if topics and topics[-1]["status"] == "open":
+                topics[-1].update(status="closed", closed_no=no)
+            if cmd[0] == "topic":
+                topics.append({"title": (cmd[1] or cmd[2].splitlines()[0])[:120], "no": no, "status": "open", "t": _now()})
+            self._event(x, "topic_" + cmd[0], show=True, agent=aid)
+            cmd = None
         if cmd:
             c, arg, body = cmd
             if c == "final":
@@ -1029,13 +1157,15 @@ class Meetings:
         if not self.connected() and s in ("idle", "queued", "generating", "sending"):
             s = "offline" if s != "generating" else s
         return {"state": s, "issue": st.get("issue"), "detail": st.get("detail"), "queue": len(m["queues"].get(aid, [])),
-                "since": st.get("since"), "session": m["sessions"].get(aid, {}), "last_error": st.get("last_error")}
+                "since": st.get("since"), "session": m["sessions"].get(aid, {}), "last_error": st.get("last_error"),
+                "attention": st.get("attention")}
 
     def view(self, mid):
         m = self.get(mid)
         chat = []
         for it in sorted(m["items"].values(), key=lambda i: i["no"]):
-            chat.append({k: it.get(k) for k in ("no", "from", "kind", "t", "text", "label", "to", "cmd", "long", "former")})
+            chat.append({k: it.get(k) for k in ("no", "from", "kind", "t", "text", "label", "to", "cmd", "long", "former",
+                                                "files", "fstat", "fwhy")})
         notices = [e for e in m.get("events", []) if e.get("show")]
         def p95(key):
             v = sorted(x for it in m["items"].values() if it["kind"] == "reply" for x in it.get(key, {}).values())
@@ -1044,7 +1174,8 @@ class Meetings:
         (start95, n, start_max), (del95, _, del_max) = p95("lat"), p95("dlat")
         return {"m": {k: m.get(k) for k in ("id", "title", "goal", "mode", "rules", "lang", "status", "host", "members",
                                             "former", "people", "budget", "ai_count", "chain", "archived", "created",
-                                            "updated", "warnings", "started")},
+                                            "updated", "warnings", "started", "topics")},
+                "files": {k: {f: v[f] for f in ("id", "name", "size")} for k, v in m.get("files", {}).items()},
                 "elapsed_min": round(self._elapsed_min(m), 1), "budget_hit": self._budget_hit(m),
                 "agents": {a: self.agent_state(m, a) for a in m["members"]},
                 "chat": chat, "notices": notices[-200:], "artifacts": m["artifacts"],
@@ -1065,7 +1196,10 @@ class Meetings:
             k = r.get("kind")
             hm = (r.get("ts") or "")[:19].replace("T", " ")
             if k == "user_input":
+                names = [m.get("files", {}).get(f, {}).get("name", f) for f in (r.get("files") or [])]
                 out += ["### #%s %s · %s" % (r.get("no"), "用户" if zh else "User", hm), "", r["content"], ""]
+                if names:
+                    out += [("附件：" if zh else "Attachments: ") + "、".join(names), ""]
             elif k == "message" and r.get("status") == "received" and r.get("seq") in eff:
                 out += ["### #%s %s · %s" % (r.get("no"), r.get("sender_name") or r.get("sender"), hm), "", r["content"], ""]
             elif k == "meeting_event" and r.get("no"):

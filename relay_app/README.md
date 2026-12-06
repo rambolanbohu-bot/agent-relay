@@ -4,7 +4,8 @@ A local group chat in which two AIs (phase 1: ChatGPT and Muse) talk to each oth
 time, led by a host AI, with you in the room. Agent Relay forwards each message as its
 original text with its real sender; there are no fixed rounds and no copy-paste.
 
-Status: development branch `dev/agent-relay-v2` (V2-A). **Not released; Production
+Status: development branch `dev/agent-relay-v2` (V2 candidate: V2-A + Business web adapters +
+V2-B + V2-C attachments). **Not released; Production
 Release: HOLD.** Tested only with real Chrome + the real chrome-devtools-mcp against
 synthetic local pages; real ChatGPT / Muse acceptance is still open.
 
@@ -17,11 +18,14 @@ synthetic local pages; real ChatGPT / Muse acceptance is still open.
 3. Once: in Chrome 144+ open `chrome://inspect/#remote-debugging`, turn remote debugging on,
    and sign in to ChatGPT and Muse in that (your normal) Chrome.
 4. Click **Connect**, then **Allow** in Chrome. From then on the console connects by itself
-   at start (Settings → "Connect automatically").
+   at start (Settings → "Connect automatically"); if Chrome is not running it is started
+   without a window and connected (Settings → "Start Chrome"). Chrome's own permission prompt
+   is never bypassed.
 5. **New meeting**: enter the goal, pick the mode, the two AIs and the host, **Start meeting**.
    Agent Relay opens a new background chat for each AI and asks the host to open.
 
-ChatGPT and Muse profiles are created on first start (`https://chatgpt.com/`,
+The new-meeting page shows, per AI, whether its site is open and signed in. ChatGPT and Muse
+profiles are created on first start (`https://chatgpt.com/`,
 `https://muse.ai/`; edit them in Settings if your Muse address differs). The ChatGPT model
 is only read, never switched: if it is not Instant, the meeting shows a warning.
 
@@ -40,8 +44,9 @@ is only read, never switched: if it is not Instant, the meeting shows a warning.
   replace a member (history kept; the newcomer gets the latest originals), pause / resume
   (a reply already being written is still recorded), ask for a **stage summary** or the
   **final plan**, end and reopen.
-- Host commands (first line of the host's reply only): `/summary`, `/artifact
-  plan|tasks|checklist|review Title`, `/final`. They save versioned outcomes (Outcomes panel:
+- Host commands (first line of the host's reply only; the host is the AI whose bound tab the
+  reply came from, never a name in the text): `/summary`, `/artifact
+  plan|tasks|checklist|review Title`, `/topic Title`, `/close`, `/final`. They save versioned outcomes (Outcomes panel:
   copy, MD/TXT export, link to the source message, approve) and `/final` ends the meeting.
   A member's command is ignored and logged.
 - Budget (defaults, editable): about 500 characters per AI message (by prompt; nothing is
@@ -49,7 +54,30 @@ is only read, never switched: if it is not Instant, the meeting shows a warning.
   exchange pauses; your messages and summary/final requests still go through; **Continue**
   adds 10 messages / 10 minutes.
 - Five modes are prompt rules: free discussion (default), brainstorm, debate, independent
-  review, custom.
+  review, custom; any meeting can add its own extra rules.
+- Attachments: the composer's **Attach** uploads a file once; each AI receives it in its own
+  chat (MCP `upload_file` on the chat's own file input, no file dialog) with its own status
+  (uploaded / sent / failed / not accepted by the platform). Failures are written into the
+  message itself. Files are stored under `relay_data/attachments/` and never opened or run.
+
+## Background operation
+
+Agent Relay never moves the mouse, never sends OS keyboard input, never raises a window and
+never switches the tab you are looking at. All page work is CDP through the official MCP
+server, addressed to one tab: `evaluate_script`, `press_key` (a CDP key event for that tab),
+`new_page` with `background: true`, `take_snapshot` + `upload_file` for attachments. The MCP
+server emulates focus for background tabs. `select_page`, clicks and desktop-input libraries
+are not used (enforced by `test_browser.B9`). Minimised / covered Chrome windows must be
+checked on Windows (ACCEPTANCE-V2.md, section C).
+
+## Platforms
+
+ChatGPT and Muse use the live page selectors from the Business Windows patch (ChatGPT visible
+message bodies, two-answer choice detection, Muse "You:" label, exact composer check,
+"unsupported page" = definitely not sent, verified second URL redirect of a new ChatGPT chat).
+Gemini uses the patch's strict composer and Fast-model check. Claude and Grok are reserved
+(unverified selectors). Settings → "Add a compatible new platform page" checks an open chat
+with a similar template and saves it as a new AI.
 
 ## Records
 
@@ -57,6 +85,9 @@ is only read, never switched: if it is not Instant, the meeting shows a warning.
   (Candidate 8 format: send transactions, consumptions, messages, plus `user_input`,
   `meeting_event`, `artifact`, `artifact_approval`).
 - `relay_data/meetings/M-*.json` holds the meeting state (queues, delivery states, bindings).
+- Long originals (final plans over 8000 characters) are kept in full: the console raises the
+  ledger's per-record cap for its own process (the Candidate 8 core default is unchanged);
+  restart, Recover, search and export read the full text (`test_meeting.M16`).
 - `relay_data/index.sqlite` is the full-text index (SQLite FTS5 trigram, Chinese
   substrings); delete it and it is rebuilt from the ledger.
 - Continuing a meeting reopens its own chats. If a chat cannot be opened, the AI is marked
@@ -69,7 +100,8 @@ is only read, never switched: if it is not Instant, the meeting shows a warning.
 Local only (`127.0.0.1`, per-start token on every change, Host check), telemetry off
 (`--no-usage-statistics --no-performance-crux`). MCP tools used: `list_pages`,
 `evaluate_script` (fixed page scripts only), `press_key`, `new_page` (background tab, only the
-AI's own new-chat or conversation URL). AI text never controls Agent Relay beyond the host
+AI's own new-chat or conversation URL), `take_snapshot` / `upload_file` (attachments only; the
+snapshot text is not stored). AI text never controls Agent Relay beyond the host
 commands above. No passwords, cookies or other tabs are read.
 
 ## Tests (development aids, not real-site evidence)

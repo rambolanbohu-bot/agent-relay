@@ -3,17 +3,21 @@
 Every state-changing request needs the per-start token embedded in the page and a
 loopback Host header, so other websites cannot drive the console. V2: meetings
 (meeting.py) replace the round-based discussions of engine.py."""
+import hashlib
 import json
 import os
 import secrets
 import shutil
+import subprocess
+import sys
 import threading
+import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from . import platforms as P
-from .browser import Browser, Refused, find_entry
+from .browser import Browser, Refused, _json_of, find_entry
 from .engine import UserError, file_log
 from .meeting import DEFAULT_BUDGET, MODES, Meetings
 from .registry import Registry
@@ -26,7 +30,13 @@ TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=u
 DEFAULT_PROFILES = (("agent-chatgpt", "chatgpt", "https://chatgpt.com/", "ChatGPT"),
                     ("agent-muse", "muse", "https://muse.ai/", "Muse"))
 SETTINGS = {"members": ["agent-chatgpt", "agent-muse"], "host": "agent-chatgpt", "mode": "free",
-            "budget": dict(DEFAULT_BUDGET), "lang": "zh", "auto_connect": False, "connect": "autoConnect"}
+            "budget": dict(DEFAULT_BUDGET), "lang": "zh", "auto_connect": False, "connect": "autoConnect",
+            "launch_chrome": True, "chrome_path": ""}
+CHROME_PATHS = [r"%ProgramFiles%\Google\Chrome\Application\chrome.exe",
+                r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe",
+                r"%LocalAppData%\Google\Chrome\Application\chrome.exe",
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable"]
 
 
 class App:
@@ -51,6 +61,7 @@ class App:
         self.search = Search(data_dir, self.meetings.log_path, file_log)
         self.token = secrets.token_urlsafe(24)
         self.connecting = False
+        self._platform_lock = threading.Lock()
 
     # -- settings ------------------------------------------------------------------
     def _load_settings(self):
@@ -87,18 +98,97 @@ class App:
         self.meetings.set_browser(self.browser)
         self.save_settings({"auto_connect": True, "connect": mode})
 
+    def chrome_path(self):
+        for p in [self.settings.get("chrome_path")] + CHROME_PATHS:
+            p = os.path.expandvars(p or "")
+            if p and os.path.isfile(p):
+                return p
+        return None
+
+    def launch_chrome(self):
+        """Start the user's normal Chrome (own profile) without opening a window, so the saved
+        connection can be made. Chrome's own permission prompt still has to be answered."""
+        path = self.chrome_path()
+        if not path:
+            return False
+        flags = 0x00000008 if sys.platform == "win32" else 0       # DETACHED_PROCESS
+        subprocess.Popen([path, "--no-startup-window"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         stdin=subprocess.DEVNULL, close_fds=True, creationflags=flags)
+        return True
+
     def auto_connect(self):
-        if self.settings.get("auto_connect") and not self.browser.connected():
+        """Daily start: connect to the running Chrome with the saved setting; if that fails and
+        Chrome is not running, start it (no window) and try again."""
+        if not self.settings.get("auto_connect") or self.browser.connected():
+            return
+        for attempt in range(4):
             try:
                 self.connect()
+                return
             except Refused:
-                pass                                           # shown in the UI; the user clicks Connect
+                if attempt == 0 and self.settings.get("launch_chrome") and \
+                        self.settings.get("connect", "autoConnect") == "autoConnect" and self.launch_chrome():
+                    time.sleep(4)
+                else:
+                    time.sleep(3)
 
     def disconnect(self):
         if self.meetings.active:
             self.meetings.pause(self.meetings.active)
         self.meetings.set_browser(None)
         self.browser.disconnect()
+
+    def discover(self):
+        """The AI pages open in Chrome and, per saved AI profile, whether its site is open and
+        usable (signed in, no quota banner). Reads only page state, never chat content."""
+        if not self.browser.connected():
+            return {"tabs": [], "profiles": {aid: "offline" for aid in self.registry.all()}}
+        tabs = self.browser.bindable_tabs()
+        status = {}
+        for aid, agent in self.registry.all().items():
+            mine = [t for t in tabs if t["platform"] == agent["platform"]]
+            if not mine:
+                status[aid] = "missing"
+                continue
+            tab = next((t for t in mine if not t["bound_to"]), mine[0])
+            try:
+                cfg = self.platforms[agent["platform"]]
+                r = _json_of(self.browser._call("evaluate_script", {"pageId": tab["page"],
+                                                                   "function": P.probe(cfg)}, aid))
+                status[aid] = "login" if r.get("login") else "quota" if r.get("unavailable") == "quota" else \
+                    "ready" if r.get("ok") and not r.get("unavailable") else "unsupported"
+            except (Refused, ValueError, KeyError):
+                status[aid] = "unsupported"
+        return {"tabs": tabs, "profiles": status}
+
+    def add_compatible_platform(self, body):
+        """Business patch: a new site, checked with a similar platform's page template on one
+        open HTTPS chat; saved to relay_data/platforms.json."""
+        url = (body.get("url") or "").strip()
+        if not self.browser.connected():
+            raise UserError("not_connected", "connect Chrome first")
+        with self._platform_lock:
+            cfg = P.compatible_chat(self.platforms, url, body.get("template"), (body.get("name") or "").strip())
+            matches = [pid for pid, address in self.browser.pages() if address == url]
+            if len(matches) != 1:
+                raise UserError("unsupported_chat_page", "open exactly one tab with the complete chat URL")
+            result = _json_of(self.browser._call("evaluate_script", {"pageId": matches[0], "function": P.probe(cfg, url)}, None))
+            if (not result.get("ok") or not result.get("document_readiness_verified")
+                    or result.get("origin") != P.split_url(url)[0]):
+                raise UserError("unsupported_chat_page", "the selected template did not identify the chat")
+            key = "custom-" + hashlib.sha256(url.encode("utf-8")).hexdigest()[:12]
+            path = os.path.join(self.data_dir, "platforms.json")
+            overrides = {}
+            if os.path.isfile(path):
+                with open(path, encoding="utf-8") as f:
+                    overrides = json.load(f)
+            overrides[key] = cfg
+            with open(path + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(overrides, f, ensure_ascii=False, indent=2)
+            os.replace(path + ".tmp", path)
+            self.platforms[key] = cfg
+            agent = self.registry.upsert({"platform": key, "url": url, "name": body.get("name") or cfg["name"]})
+            return {"platform": key, "agent": agent}
 
     def state(self):
         b = self.browser
@@ -131,6 +221,8 @@ class App:
         elif parts == ["agents"]:
             agent = self.registry.upsert(body)
             return {"agent": agent}
+        elif parts == ["platforms"]:
+            return self.add_compatible_platform(body)
         elif parts[:1] == ["agents"] and len(parts) == 2 and body.get("delete"):
             self.registry.delete(parts[1])
         elif parts == ["meetings"]:
@@ -153,7 +245,7 @@ class App:
             elif action == "reopen":
                 M.reopen(mid)
             elif action == "say":
-                return {"no": M.say(mid, body.get("text", ""), body.get("targets"))}
+                return {"no": M.say(mid, body.get("text", ""), body.get("targets"), body.get("files"))}
             elif action == "goal":
                 M.set_goal(mid, body.get("goal", ""))
             elif action == "host":
@@ -188,7 +280,7 @@ class App:
         if path == "/api/state":
             return self.state()
         if path == "/api/tabs":
-            return {"tabs": self.browser.bindable_tabs() if self.browser.connected() else []}
+            return self.discover()
         if path == "/api/search":
             return {"results": self.find((query.get("q") or [""])[0])}
         parts = path.strip("/").split("/")[1:]
@@ -256,6 +348,15 @@ def make_handler(app, port):
                 return self._send(403, {"error": "forbidden"})
             try:
                 n = int(self.headers.get("Content-Length") or 0)
+                path = urlparse(self.path).path
+                parts = path.strip("/").split("/")
+                if len(parts) == 4 and parts[1] == "meetings" and parts[3] == "upload":     # raw file body
+                    from urllib.parse import unquote
+                    from .meeting import MAX_FILE_BYTES
+                    if n > MAX_FILE_BYTES:
+                        raise UserError("file_too_large", "files up to 50 MB")
+                    return self._send(200, app.meetings.save_file(parts[2], unquote(self.headers.get("X-File-Name") or ""),
+                                                                  self.rfile.read(n)))
                 body = json.loads(self.rfile.read(n) or b"{}") if n else {}
                 return self._send(200, app.post(urlparse(self.path).path, body))
             except (Refused, ValueError, OSError, KeyError, TypeError) as error:

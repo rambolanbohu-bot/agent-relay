@@ -70,6 +70,9 @@
   .prof input, .prof select { margin: 0; height: 2.1rem; padding: .2rem .5rem; font-size: .85rem; }
   fieldset.inline label { display: inline-flex; margin-right: 1rem; }
   .hidden { display: none !important; }
+  .file { display: inline-flex; gap: .3rem; align-items: center; background: #fff; border: 1px solid var(--line); border-radius: .4rem; padding: .1rem .45rem; font-size: .78rem; margin: .15rem .2rem 0 0; }
+  .file .x { cursor: pointer; color: #b91c1c; }
+  .grp { font-size: .72rem; color: var(--muted); padding: .6rem .6rem .2rem; }
   button.s, a.s, select.s { font-size: .8rem !important; padding: .2rem .6rem !important; --pico-form-element-spacing-vertical: .2rem; }
   .txt h1, .txt h2, .txt h3, .art .md h1, .art .md h2, .art .md h3 { font-size: 1rem; margin: .5rem 0 .25rem; }
   .txt h4, .txt h5, .txt h6, .art .md h4 { font-size: .92rem; margin: .4rem 0 .2rem; }
@@ -109,7 +112,8 @@
         <label><span data-t="title_opt"></span><input id="n-title" data-tp="title_ph"></label>
       </div>
       <small class="muted" id="mode-help"></small>
-      <label id="rules-box" class="hidden"><span data-t="custom_rules"></span><textarea id="n-rules" rows="2"></textarea></label>
+      <details id="rules-box"><summary class="muted" data-t="custom_rules"></summary><textarea id="n-rules" rows="2" data-tp="rules_ph"></textarea></details>
+      <div id="n-status" class="row muted" style="margin:.3rem 0"></div>
       <div class="grid" id="n-members"></div>
       <details><summary class="muted" data-t="more"></summary>
         <div class="grid">
@@ -152,12 +156,14 @@
       <div style="display:flex;flex-direction:column;min-height:0">
         <div id="chat" class="grow"></div>
         <div class="composer">
-          <div class="row" id="at"></div>
+          <div class="row" id="at"><span id="m-topic" class="muted grow" style="text-align:right"></span></div>
+          <div class="row" id="pending-files"></div>
           <div class="row">
             <textarea id="say" class="grow" data-tp="say_ph"></textarea>
             <div style="display:flex;flex-direction:column;gap:.3rem">
               <button class="s" id="btn-say" data-t="send"></button>
-              <button class="s outline secondary" disabled data-t="attach" title="V2-C"></button>
+              <button class="s outline secondary" id="btn-attach" data-t="attach"></button>
+              <input type="file" id="file" multiple class="hidden">
             </div>
           </div>
         </div>
@@ -172,12 +178,17 @@
   <h6 data-t="connection"></h6>
   <div class="row"><span id="s-conn"></span><button class="s" id="s-connect" data-t="connect"></button>
     <button class="s secondary" id="s-disconnect" data-t="disconnect"></button>
-    <label class="muted"><input type="checkbox" id="s-auto"> <span data-t="auto_connect"></span></label></div>
+    <label class="muted"><input type="checkbox" id="s-auto"> <span data-t="auto_connect"></span></label>
+    <label class="muted"><input type="checkbox" id="s-launch"> <span data-t="launch_chrome"></span></label></div>
   <details><summary class="muted" data-t="advanced"></summary><input id="s-url" placeholder="http://127.0.0.1:9222"></details>
   <h6 style="margin-top:1rem" data-t="profiles"></h6>
   <p class="muted" data-t="profiles_help"></p>
   <div id="s-profiles"></div>
   <button class="s outline" id="s-add" data-t="add_profile"></button>
+  <details><summary class="muted" data-t="add_compatible"></summary>
+    <p class="muted" data-t="compatible_hint"></p>
+    <div class="grid"><input id="c-url" placeholder="https://…/chat/…"><select id="c-tpl"></select><input id="c-name" data-tp="name_ph"></div>
+    <button class="s" id="c-add" data-t="verify_add"></button></details>
   <h6 style="margin-top:1rem" data-t="found_tabs"></h6>
   <div id="s-tabs" class="muted"></div>
   <h6 style="margin-top:1rem" data-t="defaults"></h6>
