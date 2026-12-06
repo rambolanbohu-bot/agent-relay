@@ -192,8 +192,28 @@ _COMMON = r"""
     .replace(/[`*_~]/g, '').replace(/\s+/g, '');
   const cmp = (a, b) => { const x = nrm(a), y = nrm(b); if (!x || !y) return null; if (x === y) return 'exact';
     if (x.replace(/\s+/g, '') === y.replace(/\s+/g, '')) return 'compact'; return loose(a) === loose(b) ? 'loose' : null; };
-  const sendState = () => { const b = SEND.map((s) => document.querySelector(s)).find(Boolean);
-    return !b ? 'missing' : !shown(b) ? 'hidden' : usable(b) ? 'enabled' : 'disabled'; };
+  // send-button candidates: every element matching a configured selector, plus buttons inside the
+  // message box's form whose own label / test id / id names sending (voice, attach, stop, model
+  // and similar controls excluded). Only UI attributes are reported, never page text.
+  const SEND_RE = /send|发送|submit|提交/i;
+  const NOT_SEND_RE = /voice|语音|dictat|听写|speech|attach|附件|upload|上传|stop|停止|添加|plus|search|搜索|model|模型|tool|工具/i;
+  const sendCandidates = () => {
+    const c = q(COMPOSER), area = c && (c.closest('form') || c.closest('[class*="composer" i]'));
+    const seen = new Set(), list = [];
+    SEND.forEach((s, i) => { for (const e of document.querySelectorAll(s)) if (!seen.has(e)) { seen.add(e); list.push({el: e, sel: 's' + i}); } });
+    if (area) for (const e of area.querySelectorAll('button, [role="button"]')) {
+      if (seen.has(e)) continue;
+      const lab = [e.getAttribute('aria-label'), e.getAttribute('data-testid'), e.id, e.getAttribute('title'),
+                   e.getAttribute('type') === 'submit' ? 'submit' : ''].join(' ');
+      if (SEND_RE.test(lab) && !NOT_SEND_RE.test(lab)) { seen.add(e); list.push({el: e, sel: 'pattern'}); }
+    }
+    for (const x of list) { x.visible = shown(x.el); x.enabled = x.visible && usable(x.el); }
+    return list;
+  };
+  const sendSummary = (list) => list.slice(0, 8).map((x) => ({sel: x.sel, visible: x.visible, enabled: x.enabled,
+                                                              testid: x.el.getAttribute('data-testid') || null}));
+  const sendState = () => { const l = sendCandidates();
+    return !l.length ? 'missing' : l.some((x) => x.enabled) ? 'enabled' : l.some((x) => x.visible) ? 'disabled' : 'hidden'; };
   const fnv = (s) => { let h = 0x811c9dc5; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
     return (h >>> 0).toString(16); };
   // why the message box cannot take the next message (diagnostics; null = ready)
@@ -251,6 +271,7 @@ def _fn(cfg, body, arg=None):
                json.dumps(cfg.get("upload_error", ["[data-testid*='upload-error']"])),
                json.dumps(cfg.get("login", [])),
                json.dumps(cfg.get("send", ["button[data-testid='send-button']", "#composer-submit-button",
+                                           "button[aria-label='Send prompt']", "button[aria-label='发送提示']",
                                            "button[aria-label='Send message']", "button[aria-label='发送消息']",
                                            "button[aria-label='发送']"])),
                json.dumps(cfg.get("model_hint", "")),
@@ -385,13 +406,28 @@ def clear_if(cfg, arg):
 
 
 def submit(cfg, arg=None):
-    """Click the site's own send button from page JavaScript (submit_mode "click"). Returns
-    clicked: false when no enabled button is found (the caller then uses Enter)."""
+    """Click the site's own send button from page JavaScript (submit_mode "click"). Right before
+    the click it re-checks that no reply is being generated and that the message box still holds
+    exactly this transaction's text (arg.text, same comparison rule as the fill). Returns
+    clicked: false with a reason (button_missing / button_hidden / button_disabled /
+    content_changed / composer_empty / reply_in_progress) and the candidate summary."""
     return _fn(cfg, """
-  const b = SEND.map((s) => document.querySelector(s)).find((e) => e && !e.disabled && e.getAttribute('aria-disabled') !== 'true');
-  if (!b) return {clicked: false};
-  b.click();
-  return {clicked: true};""")
+  const T = arg && arg.text;
+  const list = sendCandidates(), cands = sendSummary(list);
+  if (stopInfo().stop_active > 0) return {clicked: false, reason: 'reply_in_progress', candidates: cands};
+  const c = composer();
+  if (T != null) {
+    if (!c) return {clicked: false, reason: 'composer_missing', candidates: cands};
+    const rich = c.value === undefined, v = (c.value !== undefined ? c.value : text(c)) || '';
+    if (!v.trim()) return {clicked: false, reason: 'composer_empty', candidates: cands};
+    const m = cmp(v, T);
+    if (!(m === 'exact' || m === 'compact' || (m === 'loose' && rich))) return {clicked: false, reason: 'content_changed', candidates: cands};
+  }
+  const best = list.find((x) => x.enabled);
+  if (!best) return {clicked: false, reason: !list.length ? 'button_missing' : list.some((x) => x.visible) ? 'button_disabled' : 'button_hidden',
+                     candidates: cands};
+  best.el.click();
+  return {clicked: true, selector: best.sel, candidates: cands};""", arg)
 
 
 def upload_state(cfg, arg=None):

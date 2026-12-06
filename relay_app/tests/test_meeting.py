@@ -40,6 +40,7 @@ V03 undecided for the whole window: only then the user is asked
 V04 restart during a send: verified automatically from the chat
 F01 the user's own draft in the message box: one attempt, then the user is told; never retried
 F02 the same fill failure twice in a row stops the retries (field: 9 failed pairs)
+F03 no usable send button twice: stops with its own message (never falls back to Enter)
 """
 import json
 import os
@@ -857,6 +858,15 @@ class TestsFill(Base):
         st = M.get(mid)["agents"]["a-gpt"]
         self.assertEqual((st["issue"], st["detail"], len(fb.attempts)), ("fill_failed", "composer_fill_mismatch", 2))
         self.assertEqual(M.get(mid)["queues"]["a-gpt"], [1])          # still queued, nothing lost
+
+    def test_f03_no_send_button_twice(self):
+        fb = FillFake(self.reg, {"a-gpt": "send_button_missing"})
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        M.start(mid)
+        self.until(lambda: M.get(mid)["agents"]["a-gpt"]["state"] == "error", timeout=20)
+        st = M.get(mid)["agents"]["a-gpt"]
+        self.assertEqual((st["issue"], len(fb.attempts)), ("send_button_missing", 2))
 
 
 if __name__ == "__main__":

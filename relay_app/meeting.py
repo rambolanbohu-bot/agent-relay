@@ -1163,7 +1163,8 @@ class Meetings:
                 same = why and st.get("fail_reason") == why
                 st["fail_reason"] = why
                 if same:                                     # the same cause twice in a row: stop and say why
-                    self._settle(x, aid, "requeue", issue="fill_failed", detail=why)
+                    self._settle(x, aid, "requeue", issue="send_button_missing" if str(why).startswith("send_button")
+                                 else "fill_failed", detail=why)
                     st["retries"] = 0
                     return
                 if n < 3:

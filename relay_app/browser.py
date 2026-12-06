@@ -107,6 +107,10 @@ def is_ours(page_text, ours, turns=None, expect_turns=None):
     return None
 
 
+def P_loose_hash(text):
+    return fnv(loose(text))
+
+
 def fnv(text):
     """The page scripts' FNV-1a hash over UTF-16 code units (content-free comparisons)."""
     h = 0x811c9dc5
@@ -160,6 +164,7 @@ class Browser:
         self.delivery_log = []
         self._stable, self.extra_stable_s = {}, 4.0
         self.last_fill, self.own_unsent = {}, {}
+        self.submit_wait_s = 15.0
 
     # -- connection ------------------------------------------------------------------
     def connect(self, node, entry, connect):
@@ -471,22 +476,18 @@ class Browser:
                 return {"ok": False, "delivery": "not_sent", "detail": err, "error": code}   # nothing submitted
             self._delivery(agent_id, cmd["nonce"], "filled:%s" % st.get("stage"), diag)
             before = st["user_turns"]
-            clicked = False
-            if self.submit_mode == "click":
-                try:                           # page JavaScript clicks the site's own send button
-                    _, sub = self.script(agent_id, P.submit)
-                    clicked = bool(sub.get("clicked"))
-                except Refused:
-                    return {"ok": True, "delivery": "uncertain", "error": "submit_unconfirmed"}
-            method = "click" if clicked else ("enter_fallback" if self.submit_mode == "click" else "enter")
-            self.last_submit[agent_id] = {"nonce": cmd["nonce"], "method": method, "page": pid, "t": time.time(),
-                                          "before": before}
-            if not clicked:                    # stage 4: submit
+            if self.submit_mode != "click":    # stage 4 (Enter mode): one CDP key event to this tab
+                self.last_submit[agent_id] = {"nonce": cmd["nonce"], "method": "enter", "page": pid,
+                                              "t": time.time(), "before": before}
                 try:
                     self._call("press_key", {"pageId": pid, "key": "Enter"}, agent_id)
                 except Refused:
                     return {"ok": True, "delivery": "uncertain", "error": "submit_unconfirmed"}
-            self.own_unsent.pop(agent_id, None)    # submitted: from now on only background checks decide
+        if self.submit_mode == "click":        # stage 4 (click mode): wait for the site's own button
+            out = self._click_send(agent_id, cmd, text, pid, before)
+            if out is not None:
+                return out                     # not submitted: definitely not sent
+        self.own_unsent.pop(agent_id, None)    # submitted: from now on only background checks decide
         deadline = time.monotonic() + self.send_confirm_s
         while time.monotonic() < deadline:
             try:                               # the page may be navigating (new chat -> conversation)
@@ -502,6 +503,59 @@ class Browser:
             time.sleep(0.5)
         self._delivery(agent_id, cmd["nonce"], "unconfirmed_after_%ds" % self.send_confirm_s, self._why_unconfirmed(agent_id, text, before))
         return {"ok": True, "delivery": "uncertain", "error": "send_unconfirmed"}   # never resent automatically
+
+    def _click_send(self, agent_id, cmd, text, pid, before):
+        """Wait (bounded) for the send button to render and become usable after the fill, then
+        click it from page JavaScript. The click script re-checks the reply state and that the box
+        still holds this transaction's text; script() re-checks the bound tab. Returns None when
+        clicked, else the not-sent result. Enter is used instead ONLY if the platform explicitly
+        allows it (submit_fallback: "enter"); that is recorded as enter_fallback."""
+        _, cfg = self._agent(agent_id)
+        start, sub, polls = time.monotonic(), {}, 0
+        while True:
+            polls += 1
+            try:
+                _, sub = self.script(agent_id, P.submit, {"text": text})
+            except Refused as error:
+                sub = {"clicked": False, "reason": "tab:" + str(error)[:60]}
+                break
+            if sub.get("clicked") or sub.get("reason") not in ("button_missing", "button_hidden", "button_disabled"):
+                break
+            if time.monotonic() - start >= self.submit_wait_s:
+                break
+            time.sleep(0.4)
+        waited = int((time.monotonic() - start) * 1000)
+        info = {"nonce": cmd["nonce"], "page": pid, "t": time.time(), "before": before, "wait_ms": waited,
+                "polls": polls, "selector": sub.get("selector"), "candidates": sub.get("candidates"),
+                "reason": None if sub.get("clicked") else sub.get("reason")}
+        if sub.get("clicked"):
+            self.last_submit[agent_id] = dict(info, method="click")
+            self._delivery(agent_id, cmd["nonce"], "submit:click", {k: info[k] for k in ("selector", "wait_ms", "polls")})
+            return None
+        reason = sub.get("reason") or "unknown"
+        if cfg.get("submit_fallback") == "enter" and reason.startswith("button_"):
+            self.last_submit[agent_id] = dict(info, method="enter_fallback")
+            self._delivery(agent_id, cmd["nonce"], "submit:enter_fallback", reason)
+            try:
+                self._call("press_key", {"pageId": pid, "key": "Enter"}, agent_id)
+            except Refused:
+                return {"ok": True, "delivery": "uncertain", "error": "submit_unconfirmed"}
+            return None
+        # nothing was clicked or pressed: definitely not sent. Our text stays in the box and is
+        # remembered as our own, so the next try reuses (or replaces) it instead of typing twice.
+        self.last_submit[agent_id] = dict(info, method="not_submitted")
+        self.last_fill.setdefault(agent_id, {}).update(nonce=cmd["nonce"], ok=False, error="send_" + reason)
+        if reason.startswith("button_"):
+            self.own_unsent[agent_id] = (self.own_unsent.get(agent_id, []) + [P_loose_hash(text)])[-5:]
+        self._delivery(agent_id, cmd["nonce"], "not_sent:submit:" + reason,
+                       {k: info[k] for k in ("wait_ms", "polls", "candidates")})
+        if reason == "content_changed":
+            return {"ok": False, "delivery": "not_sent", "detail": reason, "error": "composer_has_other_text"}
+        if reason == "composer_empty":     # something emptied the box although we did not submit
+            return {"ok": True, "delivery": "uncertain", "error": "submit_unconfirmed"}
+        if reason == "reply_in_progress":
+            return {"ok": False, "delivery": "not_sent", "detail": reason, "error": "send_button_disabled_streaming"}
+        return {"ok": False, "delivery": "not_sent", "detail": reason, "error": "send_button_missing_after_input"}
 
     def _completion(self, agent_id, reason, a, b=None):
         """Content-free record of how completion was judged (Settings -> Diagnostics)."""

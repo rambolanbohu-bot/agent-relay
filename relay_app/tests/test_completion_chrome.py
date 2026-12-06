@@ -10,6 +10,8 @@ P11 a hidden fallback box next to a usable editor = ready       P12 a disabled b
 F01 rich editor: Markdown text pasted as plain text, verified     F02 rich editor that turns Markdown into lists: "loose" match
 F03 the user's own draft in the box: refused, draft untouched     F04 this transaction's text already in the box: reused, not doubled
 F05 Relay's own earlier unsent text: replaced by the new text     F06 an editor that changes the text: mismatch with lengths / hashes
+S01 the send button renders only 1.5 s after the fill (a voice button before): waited for, clicked, delivered, no Enter
+S02 a send button found by its label inside the form (no test id)    S03 no send button ever: not sent, no Enter, text kept
 
 Skipped when Chrome or the MCP server is not available (RELAY_TEST_CHROME=<chrome binary>).
 """
@@ -37,6 +39,18 @@ TURNS = ('<div data-user-message-bubble="true"><div data-search-result-target>fi
          '<div data-user-message-bubble="true"><div data-search-result-target>our task</div></div>%s')
 FORM = '<form><textarea id="prompt-textarea"></textarea>%s</form>'
 STOP = '<button data-testid="stop-button" aria-label="Stop"%s>Stop</button>'
+POST = ("<script>const e=document.getElementById('prompt-textarea');document.getElementById('%s').addEventListener('click',(ev)=>{"
+        "ev.preventDefault();const d=document.createElement('div');d.setAttribute('data-user-message-bubble','true');"
+        "const t=document.createElement('div');t.setAttribute('data-search-result-target','');t.textContent=e.value;d.appendChild(t);"
+        "document.querySelector('main').appendChild(d);e.value='';});</script>")
+LAZY = ("<script>const e=document.getElementById('prompt-textarea');e.addEventListener('input',()=>{setTimeout(()=>{"
+        "document.getElementById('slot').innerHTML='<button data-testid=\"send-button\" id=\"sb\">S</button>';"
+        "document.getElementById('sb').addEventListener('click',(ev)=>{ev.preventDefault();const d=document.createElement('div');"
+        "d.setAttribute('data-user-message-bubble','true');const t=document.createElement('div');"
+        "t.setAttribute('data-search-result-target','');t.textContent=e.value;d.appendChild(t);"
+        "document.querySelector('main').appendChild(d);e.value='';});},1500);});</script>")
+
+
 PAGES = {
     "hidden": (TURNS % '<div data-response-body>done</div>', FORM % (STOP % ' style="display:none"'), ""),
     "aria": (TURNS % '<div data-response-body>done</div>', FORM % ('<div aria-hidden="true">%s</div>' % (STOP % "")), ""),
@@ -63,6 +77,13 @@ PAGES = {
     "f_trunc": ("", '<form><textarea id="prompt-textarea"></textarea><button data-testid="send-button" disabled>S</button></form>',
                 "<script>const e=document.getElementById('prompt-textarea');e.addEventListener('input',()=>{"
                 "if(!e.dataset.cut){e.dataset.cut=1;e.value=e.value.slice(0,-3);}});</script>"),
+    # send-button fixtures (S01-S03): a click on the button posts the box text as a user turn
+    "s_lazy": ("", '<form><textarea id="prompt-textarea"></textarea><span id="slot">'
+               '<button data-testid="composer-speech-button" aria-label="Start voice">V</button></span></form>', LAZY),
+    "s_label": ("", '<form><textarea id="prompt-textarea"></textarea><button aria-label="提交消息 submit" id="go">S</button></form>',
+                POST % "go"),
+    "s_none": ("", '<form><textarea id="prompt-textarea"></textarea>'
+               '<button data-testid="composer-speech-button" aria-label="Start voice">V</button></form>', ""),
     "busy": (TURNS % '<article><div data-response-body class="result-streaming">partial</div></article>', FORM % "", ""),
 }
 
@@ -81,8 +102,9 @@ class Site(http.server.BaseHTTPRequestHandler):
         turns, form, extra = PAGES[name]
         if name == "f_reuse":
             form = form % MD
-        body = "<!doctype html><html><body>%s<main>%s</main>%s</body></html>" % (extra if not name.startswith("f_") else "",
-                                                                                  turns, form + (extra if name.startswith("f_") else ""))
+        late = name.startswith(("f_", "s_"))              # fixture scripts run after the form exists
+        body = "<!doctype html><html><body>%s<main>%s</main>%s</body></html>" % ("" if late else extra, turns,
+                                                                                  form + (extra if late else ""))
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.end_headers()
@@ -122,7 +144,7 @@ class PageScript(unittest.TestCase):
         negotiate(cls.cl)
         cls.base = "http://127.0.0.1:%d/c/" % sport
         cls.cfg = P.BUILTIN["chatgpt"]
-        cls.results = {}
+        cls.results, cls.pages_by_name = {}, {}
         for name in PAGES:
             cls.cl.request("tools/call", {"name": "new_page", "arguments": {"url": cls.base + name, "background": True}})
         pages, _ = parse_pages(_text(cls.cl.request("tools/call", {"name": "list_pages", "arguments": {}})))
@@ -132,6 +154,8 @@ class PageScript(unittest.TestCase):
                 res = cls.cl.request("tools/call", {"name": "evaluate_script",
                                                     "arguments": {"pageId": pid, "function": P.state(cls.cfg)}})
                 cls.results[name] = _json_of(_text(res))
+                if name.startswith("s_"):
+                    cls.pages_by_name[name] = (pid, url)
                 if name.startswith("f_"):
                     from relay_app.browser import fnv, loose
                     own = [fnv(loose("旧的未发送文本 old unsent"))] if name == "f_own" else []
@@ -207,6 +231,39 @@ class PageScript(unittest.TestCase):
         self.assertEqual((r["ok"], r["error"], r["send_button"]), (False, "composer_fill_mismatch", "disabled"))
         self.assertEqual((r["expected_len"] - r["actual_len"], r["expected_hash"] != r["actual_hash"]), (3, True))
         self.assertNotIn("先试点", json.dumps(r, ensure_ascii=False))          # diagnostics are content-free
+
+    def send(self, name, wait_s=15.0):
+        from relay_app.browser import Browser
+        from relay_app.engine import file_log
+        pid, url = self.pages_by_name[name]
+        b = Browser(lambda: {"a1": {"url": url, "platform": "chatgpt"}}, P.load(), os.path.join(self.work, "none.jsonl"),
+                    file_log, send_confirm_s=5, stable_s=0)
+        b.client, b.submit_mode, b.submit_wait_s = self.cl, "click", wait_s
+        b.write({"nonce": "n-" + name, "type": "send", "site": "a1", "text": "第一行\n第二行 hello", "session_id": "P"})
+        env = b.wait("n-" + name, 30)["envelope"]
+        return b, env
+
+    def test_S01_lazy_button(self):
+        b, env = self.send("s_lazy")
+        sub = b.last_submit["a1"]
+        self.assertEqual((env["delivery"], sub["method"], sub["selector"]), ("message_sent", "click", "s0"))
+        self.assertGreaterEqual(sub["wait_ms"], 1000)
+        self.assertNotIn("press_key", [t for t, _ in b.calls])
+
+    def test_S02_label_button(self):
+        b, env = self.send("s_label")
+        self.assertEqual((env["delivery"], b.last_submit["a1"]["method"], b.last_submit["a1"]["selector"]),
+                         ("message_sent", "click", "pattern"))
+
+    def test_S03_no_button(self):
+        b, env = self.send("s_none", wait_s=2)
+        sub = b.last_submit["a1"]
+        self.assertEqual((env["delivery"], env["error"], sub["method"], sub["reason"]),
+                         ("not_sent", "send_button_missing_after_input", "not_submitted", "button_missing"))
+        self.assertNotIn("press_key", [t for t, _ in b.calls])
+        pid, _ = self.pages_by_name["s_none"]
+        v = _json_of(_text(self.cl.request("tools/call", {"name": "evaluate_script", "arguments": {"pageId": pid, "function": READ}})))
+        self.assertEqual(v["v"], "第一行\n第二行 hello")                # kept for the next try (reused, not retyped)
 
     def test_P10_identity_fields(self):
         st = self.results["hidden"]

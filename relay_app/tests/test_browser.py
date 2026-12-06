@@ -321,11 +321,12 @@ class Completion(unittest.TestCase):
         self.assertEqual((env["found"], why), (False, "no_reply_yet"))
 
     def test_C08_submit_method_recorded(self):
-        b = browser([URL], {"ok": True, "user_turns": 0, "clicked": False, "last_user": None})
-        b.submit_mode = "click"
+        b = browser([URL], {"ok": True, "user_turns": 0, "clicked": False, "reason": "button_missing", "last_user": None})
+        b.submit_mode, b.submit_wait_s = "click", 0.5
         b.write({"nonce": "s9", "type": "send", "site": "a1", "text": "hi", "session_id": "P"})
         b.wait("s9", 1)
-        self.assertEqual(b.last_submit["a1"]["method"], "enter_fallback")    # no enabled send button found
+        self.assertEqual(b.last_submit["a1"]["method"], "not_submitted")     # no enabled button: never Enter
+        self.assertNotIn("press_key", b.client.calls)
 
 
 class Delivery(unittest.TestCase):
