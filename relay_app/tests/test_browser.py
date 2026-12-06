@@ -109,9 +109,10 @@ class Tests(unittest.TestCase):
     def test_B10_attach(self):
         import tempfile as tf
         f = tf.NamedTemporaryFile(delete=False, suffix=".pdf")
-        f.write(b"x")
+        f.write(b"%PDF-1.4 x")
         f.close()
-        b = browser([URL], {"ok": True, "busy": False})
+        b = browser([URL], {"ok": True, "busy": False, "named": True})
+        b.js_attach_max = 0                                        # the MCP upload_file path
         seen = {}
         orig = b.client.request
 

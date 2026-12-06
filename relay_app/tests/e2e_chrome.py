@@ -61,7 +61,9 @@ box.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) {
   document.getElementById('chips').textContent = '';
   // a slow page: the message box empties at once, the user message appears only 6 s later
   const slow = v.includes('慢速渲染') ? 6000 : 0;
-  setTimeout(() => { turn('user', v);
+  setTimeout(() => { const u = turn('user', v);
+    if (GPT) for (const n of att) { const ch = document.createElement('span'); ch.setAttribute('data-testid', 'file-chip');
+      ch.textContent = n; u.parentElement.appendChild(ch); }
     // like ChatGPT: a new chat at "/" gets its conversation URL after the first message
     if (location.pathname === '/') setTimeout(() => history.pushState({}, '', CHAT + Math.random().toString(36).slice(2, 8)), 150);
     setTimeout(() => answer(v, att), 300); }, slow); } });
@@ -259,13 +261,13 @@ def main():
                                      headers={"X-Relay-Token": c.app.token, "X-File-Name": urllib.request.quote("预算.txt")})
         f = json.load(urllib.request.urlopen(req, timeout=30))
         n4 = c.post("/api/meetings/%s/say" % mid, {"text": "请阅读附件中的预算", "files": [f["id"]]})["no"]
-        v = c.until(mid, lambda v: all(s in ("sent", "failed", "unsupported") for x in v["chat"] if x["no"] == n4
+        v = c.until(mid, lambda v: all(s in ("sent", "sent_unverified", "failed", "unsupported") for x in v["chat"] if x["no"] == n4
                                        for s in x["fstat"].values() for s in s.values()), what="attachment")
         rep["attachment_status"] = {v["m"]["people"][k]["name"]: s for k, s in next(x for x in v["chat"] if x["no"] == n4)["fstat"].items()}
         v = c.until(mid, lambda v: sum(1 for x in v["chat"] if x["kind"] == "reply" and "我收到了附件" in x["text"]) >= 2,
                     what="replies mention the attachment")
         rep["ais_saw_attachment"] = sorted({v["m"]["people"][x["from"]]["name"] for x in v["chat"]
-                                            if x["kind"] == "reply" and f["id"] + "_预算.txt" in x["text"]})
+                                            if x["kind"] == "reply" and "收到了附件：预算.txt" in x["text"]})   # the real file name
         # pause: nothing new is submitted; a reply being generated is still recorded
         c.post("/api/meetings/%s/pause" % mid)
         time.sleep(1)

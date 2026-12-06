@@ -175,7 +175,8 @@ function drawMeeting() {
     return `<div class="mem">${av(a)}<div><b>${esc(nm(a))}</b> ${roleOf(a)}${m.people[a].duty ? `<small>${esc(m.people[a].duty)}</small>` : ""}</div>
       <span class="pill ${agCls(s.state)}" title="${esc(s.completion ? s.completion.reason : "")}" ${s.state === "generating" ? 'aria-busy="true"' : ""}>${t("ag." + s.state)}${s.queue ? " · " + s.queue : ""}</span></div>`; }).join("");
   const b = m.budget;
-  $("#m-budget").textContent = t("budget_line", {n: m.ai_count, max: b.max_ai, min: V.elapsed_min, maxmin: b.minutes});
+  $("#m-budget").textContent = t("budget_line", {n: m.ai_count, max: b.max_ai, min: V.elapsed_min, maxmin: b.minutes}) +
+    (m.ai_count > b.max_ai ? t("budget_over") : "");
   $("#m-budget").title = V.latency.p95_s != null ? t("p95", {s: V.latency.p95_s}).replace(/^ · /, "") : "";
   $("#btn-pause").disabled = !live; $("#btn-resume").disabled = live || st === "ended" || st === "blocked";
   $("#btn-end").textContent = st === "ended" ? t("reopen") : t("end");
@@ -206,6 +207,7 @@ function drawAlerts() {
     else if (s.state === "error" && s.issue === "session_choose") out.push(`<div class="note warn">${t("a_session_choose", {who})} ${(s.session.candidates || []).map((c) =>
       btn(t("bind_this", {p: c.path}), `data-bind="${esc(a)}" data-page="${c.page}"`)).join(" ")} ${btn(t("rebuild"), `data-rebuild="${esc(a)}"`, "secondary")}</div>`);
     else if (s.state === "error") out.push(`<div class="note bad">${t(has("a_" + s.issue) ? "a_" + s.issue : "a_not_sent", {who, d: esc(has("err." + s.detail) ? t("err." + s.detail) : s.detail || "")})} ${btn(t("retry"), `data-retry="${esc(a)}"`)}</div>`);
+    if (s.state === "error" && s.issue === "attachment_failed") out.push(`<div class="note bad">${t("a_attachment_failed", {who, d: esc(s.detail || "")})} ${btn(t("retry"), `data-retry="${esc(a)}"`)} ${btn(t("skip_files"), `data-skip="${esc(a)}"`, "secondary")}</div>`);
     if (s.attention === "choice") out.push(`<div class="note warn">${t("a_choice", {who})}</div>`);
   }
   if (m.status === "budget") out.push(`<div class="note warn">${t("a_budget")} ${btn(t("cont"), 'data-x="continue"')} ${btn(t("req_summary"), 'data-x="summary"', "secondary")} ${btn(t("req_final"), 'data-x="final"', "contrast")}</div>`);
@@ -216,6 +218,7 @@ function drawAlerts() {
   $("#alerts").innerHTML = out.join("");
   $$("[data-unc]").forEach((x) => x.onclick = () => act("uncertain", {agent: x.dataset.unc, arrived: !!x.dataset.arr}));
   $$("[data-retry]").forEach((x) => x.onclick = () => act("retry", {agent: x.dataset.retry}));
+  $$("[data-skip]").forEach((x) => x.onclick = () => act("skip_files", {agent: x.dataset.skip}));
   $$("[data-bind]").forEach((x) => x.onclick = () => confirm(t("bind_confirm")) && act("bind", {agent: x.dataset.bind, page: +x.dataset.page}));
   $$("[data-rebuild]").forEach((x) => x.onclick = () => act("rebuild", {agent: x.dataset.rebuild}));
   $$("[data-x]").forEach((x) => x.onclick = () => ({connect: () => connect(x), recover: () => act("recover"), continue: () => act("continue", {}),
@@ -226,7 +229,7 @@ const hl = (html) => { for (const a of V.m.members) { const n = esc(nm(a)); html
 function files(c) {
   if (!(c.files || []).length) return "";
   return `<div>${c.files.map((f) => { const info = V.files[f] || {name: f};
-    const st = Object.entries(c.fstat || {}).map(([a, s]) => `${esc(nm(a))} ${t("fs." + s)}${(c.fwhy?.[a]?.[f]) ? "（" + esc(c.fwhy[a][f]) + "）" : ""}`).join(" · ");
+    const st = Object.entries(c.fstat || {}).map(([a, s]) => `${esc(nm(a))} ${t("fs." + ((s || {})[f] || "pending"))}${(c.fwhy?.[a]?.[f]) ? "（" + esc(c.fwhy[a][f]) + "）" : ""}`).join(" · ");
     return `<span class="file" title="${esc(st)}">📎 ${esc(info.name)} <span class="muted">${esc(st)}</span></span>`; }).join("")}</div>`;
 }
 function deliveries(c) {

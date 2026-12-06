@@ -430,21 +430,54 @@ class TestsV2B(Base):
         self.until(lambda: M.get(mid)["agents"]["a-gpt"]["state"] == "generating")
         pdf = M.save_file(mid, "方案.pdf", b"%PDF-1.4 test")
         z = M.save_file(mid, "data.zip", b"PK..")
-        fb.attach_fail = {"a-gpt": "file_input_not_found"}
         fb.not_sent["a-muse"] = 1
         no = M.say(mid, "请看附件", files=[pdf["id"], z["id"]])
+        self.until(lambda: M.get(mid)["agents"]["a-muse"]["state"] == "error")
+        self.assertEqual(M.get(mid)["items"][str(no)]["fstat"]["a-muse"], {pdf["id"]: "attached", z["id"]: "unsupported"})
+        self.assertEqual(M.get(mid)["agents"]["a-muse"]["issue"], "attachment_failed")   # .zip not accepted: blocked
+        self.assertFalse(any(a == "a-muse" and "请看附件" in t for a, t in fb.sends))
+        M.skip_files(mid, "a-muse")                                  # the user: continue without the .zip
         self.until(lambda: any(a == "a-muse" and "请看附件" in t for a, t in fb.sends))
         to_muse = next(t for a, t in fb.sends if a == "a-muse" and "请看附件" in t)
         self.assertIn("【附件】方案.pdf（已随本消息上传）", to_muse)
-        self.assertIn("data.zip：该平台不支持此文件类型", to_muse)
+        self.assertIn("data.zip：未能上传给你", to_muse)
         self.assertEqual([x for x in fb.attached if x[0] == "a-muse"], [("a-muse", pdf["id"] + "_方案.pdf")])  # once
-        self.until(lambda: M.get(mid)["items"][str(no)]["fstat"]["a-muse"] == {pdf["id"]: "sent", z["id"]: "unsupported"})
-        fb.stream["a-gpt"] = 0
-        self.until(lambda: any(a == "a-gpt" and "请看附件" in t for a, t in fb.sends))
-        to_gpt = next(t for a, t in fb.sends if a == "a-gpt" and "请看附件" in t)
-        self.assertIn("方案.pdf 未能上传（file_input_not_found）", to_gpt)
-        self.until(lambda: M.get(mid)["items"][str(no)]["fstat"]["a-gpt"] == {pdf["id"]: "failed", z["id"]: "failed"})
-        self.assertEqual(sum(1 for r in self.records() if r.get("kind") == "attachment_status"), 5)  # 1 per try
+
+    def test_m14b_failed_attachment_blocks_message(self):
+        fb = FakeBrowser(self.reg, stream={"a-gpt": 10 ** 6, "a-muse": 10 ** 6})
+        fb.attached, fb.attach_fail = [], {}
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        M.start(mid)
+        self.until(lambda: M.get(mid)["agents"]["a-gpt"]["state"] == "generating")
+        img = M.save_file(mid, "marker.png", b"\x89PNG....")
+        fb.attach_fail = {"a-muse": "file_input_not_reachable"}
+        no = M.say(mid, "请看图片", files=[img["id"]])
+        self.until(lambda: M.get(mid)["agents"]["a-muse"]["state"] == "error")
+        st = M.get(mid)["agents"]["a-muse"]
+        self.assertEqual((st["issue"], st["detail"]), ("attachment_failed", "file_input_not_reachable"))
+        self.assertFalse(any(a == "a-muse" and "请看图片" in t for a, t in fb.sends))   # NOT submitted without it
+        self.assertEqual(M.get(mid)["items"][str(no)]["to"]["a-muse"], "queued")
+        fb.attach_fail = {}
+        M.retry(mid, "a-muse")                                                         # upload again: works now
+        self.until(lambda: any(a == "a-muse" and "请看图片" in t for a, t in fb.sends))
+        self.assertEqual(len([1 for a, f in fb.attached if a == "a-muse"]), 2)
+
+    def test_m14c_skip_attachment(self):
+        fb = FakeBrowser(self.reg, stream={"a-gpt": 10 ** 6, "a-muse": 10 ** 6})
+        fb.attached, fb.attach_fail = [], {"a-muse": "upload_not_shown_on_page"}
+        M = self.make(fb)
+        mid = M.create("目标", ["a-gpt", "a-muse"], host="a-gpt")
+        M.start(mid)
+        self.until(lambda: M.get(mid)["agents"]["a-gpt"]["state"] == "generating")
+        img = M.save_file(mid, "marker.png", b"\x89PNG....")
+        no = M.say(mid, "请看图片", files=[img["id"]])
+        self.until(lambda: M.get(mid)["agents"]["a-muse"]["state"] == "error")
+        M.skip_files(mid, "a-muse")
+        self.until(lambda: any(a == "a-muse" and "请看图片" in t for a, t in fb.sends))
+        sent = next(t for a, t in fb.sends if a == "a-muse" and "请看图片" in t)
+        self.assertIn("用户选择不附带该文件继续", sent)
+        self.assertEqual(M.get(mid)["items"][str(no)]["fstat"]["a-muse"][img["id"]], "skipped")
 
     def test_m15_topics(self):
         def reply(aid, text, n):

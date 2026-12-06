@@ -17,6 +17,11 @@ K02 two visible editable boxes: ambiguous, nothing typed anywhere      K03 read-
 K04 the filled box was replaced before the click: no click             K05 editor document differs from the DOM text: refused
 T01 the site empties the box but drops the message and shows an error: "page_abnormal", events recorded, no resend
 T02 the click has no effect: "not_submitted" (our text still in the box)  T03 a normal click: events + "confirmed"
+U01 field case: after the click the page re-renders, the user-message count DROPS (4 -> 3) and the new message has no
+    data-search-result-target yet: confirmed as a new message of ours (no manual check, no resend)
+U02 a reply starts generating but our message never appears: NOT confirmed
+A01 a file given to the chat's hidden file input, the page shows its chip: uploaded     A02 no file input: dropped on the box
+A03 the page shows nothing: "upload_not_shown_on_page"   A04 a .png whose bytes are not a PNG: refused before any upload
 
 Skipped when Chrome or the MCP server is not available (RELAY_TEST_CHROME=<chrome binary>).
 """
@@ -48,6 +53,9 @@ POST = ("<script>const e=document.getElementById('prompt-textarea');document.get
         "ev.preventDefault();const d=document.createElement('div');d.setAttribute('data-user-message-bubble','true');"
         "const t=document.createElement('div');t.setAttribute('data-search-result-target','');t.textContent=e.value;d.appendChild(t);"
         "document.querySelector('main').appendChild(d);e.value='';});</script>")
+UTURNS = "".join('<div data-message-author-role="user" data-message-id="u%d"><div data-user-message-bubble="true">'
+                 '<div data-search-result-target>earlier %d</div></div></div><div data-response-body>answer %d</div>' % (i, i, i)
+                 for i in range(3))
 POSTCE = ("<script>const e=document.getElementById('%s');e.addEventListener('paste',(ev)=>{ev.preventDefault();"
           "e.textContent=ev.clipboardData.getData('text/plain');});document.getElementById('%s').addEventListener('click',(ev)=>{"
           "ev.preventDefault();const d=document.createElement('div');d.setAttribute('data-user-message-bubble','true');"
@@ -111,6 +119,29 @@ PAGES = {
                "ev.preventDefault();e.value='';setTimeout(()=>{const a=document.createElement('div');a.setAttribute('role','alert');"
                "a.textContent='Something went wrong';document.body.appendChild(a);},300);});</script>"),
     "t_dead": ("", '<form><textarea id="prompt-textarea"></textarea><button type="button" data-testid="send-button" id="tx">S</button></form>', ""),
+    # re-render fixtures (U01-U02): 3 earlier user messages with message ids
+    "u_rerender": (UTURNS, '<form><textarea id="prompt-textarea"></textarea><button type="button" data-testid="send-button" id="ub">S</button></form>',
+                   "<script>const e=document.getElementById('prompt-textarea');document.getElementById('ub').addEventListener('click',()=>{"
+                   "const v=e.value;e.value='';const m=document.querySelector('main');m.removeChild(m.firstElementChild);"
+                   "m.removeChild(m.firstElementChild);"
+                   "const w=document.createElement('div');w.setAttribute('data-message-author-role','user');w.setAttribute('data-message-id','new-1');"
+                   "const b=document.createElement('div');b.setAttribute('data-user-message-bubble','true');b.textContent=v;w.appendChild(b);"
+                   "m.appendChild(w);});</script>"),
+    "u_noturn": (UTURNS, '<form><textarea id="prompt-textarea"></textarea><button type="button" data-testid="send-button" id="un">S</button>'
+                 '<button data-testid="stop-button" aria-label="Stop" style="display:none" id="st">x</button></form>',
+                 "<script>const e=document.getElementById('prompt-textarea');document.getElementById('un').addEventListener('click',()=>{"
+                 "e.value='';const r=document.createElement('div');r.setAttribute('data-response-body','');r.textContent='answering';"
+                 "document.querySelector('main').appendChild(r);});</script>"),
+    # attachment fixtures (A01-A04)
+    "a_input": ("", '<form><div id="chips"></div><input type="file" id="fi" style="display:none"><textarea id="prompt-textarea"></textarea></form>',
+                "<script>document.getElementById('fi').addEventListener('change',(ev)=>{for(const f of ev.target.files){"
+                "const c=document.createElement('span');c.setAttribute('data-testid','attachment-chip');c.textContent=f.name+' '+f.size;"
+                "document.getElementById('chips').appendChild(c);}});</script>"),
+    "a_drop": ("", '<form><div id="chips2"></div><textarea id="prompt-textarea"></textarea></form>',
+               "<script>const e=document.getElementById('prompt-textarea');e.addEventListener('drop',(ev)=>{ev.preventDefault();"
+               "for(const f of ev.dataTransfer.files){const c=document.createElement('span');c.title=f.name;c.textContent='file';"
+               "document.getElementById('chips2').appendChild(c);}});</script>"),
+    "a_ignore": ("", '<form><input type="file" style="display:none"><textarea id="prompt-textarea"></textarea></form>', ""),
     "busy": (TURNS % '<article><div data-response-body class="result-streaming">partial</div></article>', FORM % "", ""),
 }
 
@@ -129,7 +160,7 @@ class Site(http.server.BaseHTTPRequestHandler):
         turns, form, extra = PAGES[name]
         if name == "f_reuse":
             form = form % MD
-        late = name.startswith(("f_", "s_", "k_", "t_"))              # fixture scripts run after the form exists
+        late = name.startswith(("f_", "s_", "k_", "t_", "u_", "a_"))              # fixture scripts run after the form exists
         body = "<!doctype html><html><body>%s<main>%s</main>%s</body></html>" % ("" if late else extra, turns,
                                                                                   form + (extra if late else ""))
         self.send_response(200)
@@ -181,7 +212,7 @@ class PageScript(unittest.TestCase):
                 res = cls.cl.request("tools/call", {"name": "evaluate_script",
                                                     "arguments": {"pageId": pid, "function": P.state(cls.cfg)}})
                 cls.results[name] = _json_of(_text(res))
-                if name.startswith(("s_", "k_", "t_")):
+                if name.startswith(("s_", "k_", "t_", "u_", "a_")):
                     cls.pages_by_name[name] = (pid, url)
                 if name.startswith("f_"):
                     from relay_app.browser import fnv, loose
@@ -355,6 +386,55 @@ class PageScript(unittest.TestCase):
         b, env = self.send("s_label")
         sub = b.last_submit["a1"]
         self.assertEqual((env["delivery"], sub["outcome"], sub["events"]["click_fired"]), ("message_sent", "confirmed", True))
+
+    def test_U01_count_drops_but_new_message_is_ours(self):
+        b, env = self.send("u_rerender", confirm_s=4)
+        sub = b.last_submit["a1"]
+        self.assertEqual((env["delivery"], sub["outcome"], sub["match"]), ("message_sent", "confirmed", "exact+new_message"))
+        self.assertLess(sub["timeline"][-1]["turns"], sub["before"] + 1)            # the count did not grow
+
+    def test_U02_generating_is_not_delivery(self):
+        b, env = self.send("u_noturn", confirm_s=3)
+        self.assertEqual((env["delivery"], b.last_submit["a1"]["outcome"]), ("uncertain", "submitted_unconfirmed"))
+
+    def browser_for(self, name):
+        from relay_app.browser import Browser
+        from relay_app.engine import file_log
+        pid, url = self.pages_by_name[name]
+        b = Browser(lambda: {"a1": {"url": url, "platform": "chatgpt"}}, P.load(), os.path.join(self.work, "none.jsonl"), file_log)
+        b.client = self.cl
+        return b
+
+    def file(self, name, data):
+        path = os.path.join(self.work, name)
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+    PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+
+    def test_A01_file_input(self):
+        b = self.browser_for("a_input")
+        self.assertIsNone(b.attach("a1", self.file("F0000abcd_marker-7731.png", self.PNG), wait_s=6))
+        self.assertEqual((b.last_attach["a1"]["via"], b.last_attach["a1"]["named"]), ("file_input", True))
+        pid, _ = self.pages_by_name["a_input"]
+        chip = _json_of(_text(self.cl.request("tools/call", {"name": "evaluate_script", "arguments": {
+            "pageId": pid, "function": "() => ({t: document.getElementById('chips').innerText})"}})))["t"]
+        self.assertEqual(chip, "marker-7731.png %d" % len(self.PNG))           # the real file name and size arrived
+
+    def test_A02_drop(self):
+        b = self.browser_for("a_drop")
+        self.assertIsNone(b.attach("a1", self.file("F0000abce_marker-7732.pdf", b"%PDF-1.4 test"), wait_s=6))
+        self.assertEqual(b.last_attach["a1"]["via"], "drop")
+
+    def test_A03_not_shown(self):
+        b = self.browser_for("a_ignore")
+        self.assertEqual(b.attach("a1", self.file("F0000abcf_marker-7733.jpg", b"\xff\xd8\xff\xe0" + b"0" * 40), wait_s=3),
+                         "upload_not_shown_on_page")
+
+    def test_A04_wrong_content(self):
+        b = self.browser_for("a_input")
+        self.assertEqual(b.attach("a1", self.file("F0000abd0_fake.png", b"not a png"), wait_s=2), "file_content_does_not_match_type")
 
     def test_P10_identity_fields(self):
         st = self.results["hidden"]

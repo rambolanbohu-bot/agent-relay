@@ -277,6 +277,8 @@ class App:
                 M.resolve_uncertain(mid, body["agent"], bool(body.get("arrived")))
             elif action == "retry":
                 M.retry(mid, body["agent"])
+            elif action == "skip_files":
+                M.skip_files(mid, body["agent"])
             elif action == "bind":
                 M.bind_tab(mid, body["agent"], body["page"])
             elif action == "rebuild":

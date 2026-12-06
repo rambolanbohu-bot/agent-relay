@@ -4,7 +4,9 @@ window.I18N = {
   zh: {
     rules_ph: "例如：每次发言先给结论；不讨论预算以外的方案", grp: {today: "今天", week: "最近 7 天", older: "更早"},
     ps: {ready: "已登录，可用", login: "未登录", quota: "额度已用完", missing: "未打开（开会时自动打开）", unsupported: "页面无法识别", offline: "未连接", checking: "检测中…"},
-    fs: {pending: "待上传", attached: "已上传到输入框", sent: "已随消息发送", failed: "上传失败", unsupported: "平台不支持", uncertain: "未确认"},
+    fs: {pending: "待上传", attached: "已上传到输入框", sent: "已随消息送达", sent_unverified: "已随消息提交（页面上未能确认附件）", failed: "上传失败", unsupported: "平台不支持", uncertain: "未确认", skipped: "未附带（你选择继续）"},
+    a_attachment_failed: "附件没能上传给 {who}（{d}），所以这条消息没有提交。可以重试上传，或选择不附带该文件继续发送。", skip_files: "不附带附件继续",
+    budget_over: "（超出部分为达到上限时已在生成的回复；主持人的总结和最终方案不计入）",
     a_page_login: "{who} 的网页显示未登录。请在 Chrome 中登录后点“重试”。", a_page_not_ready: "{who} 的聊天页面无法识别或还没加载完成（{d}）。请检查该标签页，然后点“重试”。",
     a_page_unavailable: "{who} 的网页显示额度已用完或报错。处理后点“重试”，或替换该成员。", a_record_failed: "{who} 的回复无法写入记录（可能过长）。没有转发，也不会重复发送。",
     a_choice: "{who}（ChatGPT）给出了两个回答供选择。请在 ChatGPT 页面中选择一个，Agent Relay 随后会继续抓取。",
@@ -79,7 +81,9 @@ window.I18N = {
   en: {
     rules_ph: "e.g. lead with the conclusion; stay within the budget", grp: {today: "Today", week: "Last 7 days", older: "Older"},
     ps: {ready: "signed in, ready", login: "not signed in", quota: "usage limit reached", missing: "not open (opened when a meeting starts)", unsupported: "page not recognised", offline: "not connected", checking: "checking…"},
-    fs: {pending: "to upload", attached: "in the message box", sent: "sent with the message", failed: "upload failed", unsupported: "not accepted by the platform", uncertain: "unconfirmed"},
+    fs: {pending: "to upload", attached: "in the message box", sent: "delivered with the message", sent_unverified: "submitted with the message (attachment not confirmed on the page)", failed: "upload failed", unsupported: "not accepted by the platform", uncertain: "unconfirmed", skipped: "left out (you chose to continue)"},
+    a_attachment_failed: "The attachment could not be uploaded to {who} ({d}), so this message was not submitted. Retry the upload, or continue without that file.", skip_files: "Continue without the file",
+    budget_over: " (the extra ones were already being written when the limit was reached; the host's summaries and final plan do not count)",
     a_page_login: "{who}'s page shows it is not signed in. Sign in in Chrome, then Retry.", a_page_not_ready: "{who}'s chat page is not recognised or still loading ({d}). Check that tab, then Retry.",
     a_page_unavailable: "{who}'s page shows a usage limit or an error. Fix it, then Retry, or replace the member.", a_record_failed: "{who}'s reply could not be recorded (it may be too long). It was not forwarded and nothing is re-sent.",
     a_choice: "{who} (ChatGPT) shows two answers to choose from. Choose one in ChatGPT; Agent Relay then continues.",

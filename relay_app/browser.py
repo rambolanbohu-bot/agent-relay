@@ -165,6 +165,8 @@ class Browser:
         self._stable, self.extra_stable_s = {}, 4.0
         self.last_fill, self.drafts, self.drafts_path = {}, [], None
         self.submit_wait_s = 15.0
+        self.js_attach_max, self.last_attach = 8 * 1024 * 1024, {}
+        self._pre = {}
 
     # -- connection ------------------------------------------------------------------
     def connect(self, node, entry, connect):
@@ -315,11 +317,42 @@ class Browser:
         return self.script(agent_id, P.probe)[1]
 
     def attach(self, agent_id, path, wait_s=60):
-        """Upload one local file into the bound chat's composer (MCP upload_file on the chat's own
-        file input; no file dialog, no OS input). Returns None on success, else the reason."""
+        """Upload one local file into the bound chat's message box. Checked first: the file exists,
+        is not empty, and its content matches its type (PNG / JPG / GIF / WEBP / PDF signatures).
+        Files up to JS_ATTACH_MAX are given to the page like a user's choice or drop (attach_file);
+        larger ones use MCP upload_file on the chat's own file input. Success needs page evidence:
+        the file name or a new preview in the message-box area and no upload in progress. Returns
+        None on success, else the reason; no file dialog, no OS input."""
         _, cfg = self._agent(agent_id)
         if not os.path.isfile(path):
             return "file_missing"
+        size = os.path.getsize(path)
+        if not size:
+            return "file_empty"
+        import base64
+        import mimetypes
+        name = os.path.basename(path).split("_", 1)[-1] if re.match(r"^F[0-9a-f]{8}_", os.path.basename(path)) \
+            else os.path.basename(path)
+        mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        with open(path, "rb") as f:
+            head = f.read(16)
+        sig = {"image/png": b"\x89PNG", "image/jpeg": b"\xff\xd8\xff", "image/gif": b"GIF8", "application/pdf": b"%PDF"}
+        if mime in sig and not head.startswith(sig[mime]):
+            return "file_content_does_not_match_type"
+        if mime == "image/webp" and not (head[:4] == b"RIFF" and head[8:12] == b"WEBP"):
+            return "file_content_does_not_match_type"
+        if size <= self.js_attach_max:
+            with open(path, "rb") as f:
+                data = base64.b64encode(f.read()).decode("ascii")
+            with self._lock:
+                try:
+                    _, st = self.script(agent_id, P.attach_file, {"name": name, "type": mime, "data": data})
+                except Refused as error:
+                    return "chat_tab_not_found:" + str(error)[:60]
+            del data
+            if not st.get("ok"):
+                return st.get("error") or "attach_failed"
+            return self._upload_evidence(agent_id, name, st.get("base"), wait_s, st.get("via"))
         label = "agent-relay-upload-" + os.urandom(4).hex()
         with self._lock:
             pid, st = self.script(agent_id, P.expose_file_input, label)
@@ -339,23 +372,30 @@ class Browser:
                     self.script(agent_id, P.hide_file_input, label)
                 except Refused:
                     pass
-        deadline, seen = time.monotonic() + wait_s, 0
-        time.sleep(1.5)
-        while time.monotonic() < deadline:                   # the site finishes its own upload
+        return self._upload_evidence(agent_id, name, None, wait_s, "upload_file")
+
+    def _upload_evidence(self, agent_id, name, base, wait_s, via):
+        """The page must SHOW the upload (file name or a new preview) and finish it (no progress
+        indicator in two checks); a successful call alone is never proof."""
+        deadline, done, st = time.monotonic() + wait_s, 0, {}
+        time.sleep(1.0)
+        while time.monotonic() < deadline:
             try:
-                _, st = self.script(agent_id, P.upload_state)
+                _, st = self.script(agent_id, P.upload_state, {"name": name, "base": base})
             except Refused:
                 return "chat_tab_not_found"
             if st.get("error"):
                 return "upload_rejected"
-            if not st.get("busy"):
-                seen += 1
-                if seen >= 2:
-                    return None
-            else:
-                seen = 0
+            shown = st.get("named") or st.get("more_previews")
+            done = done + 1 if shown and not st.get("busy") else 0
+            if done >= 2:
+                self.last_attach[agent_id] = {"name_hash": fnv(name), "via": via, "named": st.get("named"),
+                                              "previews": st.get("previews"), "t": time.time()}
+                return None
             time.sleep(1)
-        return "upload_timeout"
+        self.last_attach[agent_id] = {"name_hash": fnv(name), "via": via, "named": st.get("named"),
+                                      "previews": st.get("previews"), "busy": st.get("busy"), "t": time.time()}
+        return "upload_not_shown_on_page" if not (st.get("named") or st.get("more_previews")) else "upload_timeout"
 
     def _agent(self, agent_id):
         a = self.agents().get(agent_id)
@@ -478,6 +518,9 @@ class Browser:
                 self._delivery(agent_id, cmd["nonce"], "not_sent:%s:%s" % (st.get("stage") or "precheck", err), diag)
                 return {"ok": False, "delivery": "not_sent", "detail": err, "error": code}   # nothing submitted
             self._delivery(agent_id, cmd["nonce"], "filled:%s" % st.get("stage"), diag)
+            # the chat's newest user message BEFORE this submit: its id and hash (no content)
+            self._pre[agent_id] = {"nonce": cmd["nonce"], "ids": [i for i in (st.get("user_ids") or []) if i],
+                                   "last_id": st.get("last_user_id"), "last_hash": st.get("last_user_hash")}
             before = st["user_turns"]
             if self.submit_mode != "click":    # stage 4 (Enter mode): one CDP key event to this tab
                 self.last_submit[agent_id] = {"nonce": cmd["nonce"], "method": "enter", "page": pid,
@@ -501,10 +544,11 @@ class Browser:
                 time.sleep(0.5)
                 continue
             self._sample(timeline, t0, self._signals(now, text))
-            how = is_ours(now["last_user"], text, now["user_turns"], before + 1) if now["user_turns"] > before else None
+            how = self._new_ours(agent_id, now, text, before, cmd["nonce"])
             if how:
                 self.last_submit[agent_id]["after"] = now["user_turns"]
-                self.last_submit[agent_id].update(outcome="confirmed", timeline=timeline[-12:])
+                self.last_submit[agent_id].update(outcome="confirmed", timeline=timeline[-12:], match=how,
+                                                  attach_seen=now.get("last_user_attachments"))
                 self._delivery(agent_id, cmd["nonce"], "confirmed", how)
                 return {"ok": True, "delivery": "message_sent", "message_id": "mcp-" + cmd["nonce"]}
             time.sleep(0.5)
@@ -514,12 +558,41 @@ class Browser:
                        {"why": self._why_unconfirmed(agent_id, text, before), "outcome": outcome, "timeline": timeline[-12:]})
         return {"ok": True, "delivery": "uncertain", "error": "send_unconfirmed"}   # never resent automatically
 
+    def _new_ours(self, agent_id, st, text, before, nonce):
+        """Our message is in the chat as a NEW user message: the newest user message matches our
+        text AND it is new compared with the state just before the submit - more user messages,
+        a message id that was not there, or a different newest message than before. A count
+        that drops (the page re-renders or unloads older messages) no longer hides a delivery;
+        a generating reply alone never counts. Prefix / loose matches still need position
+        evidence (exactly one more message, or a new message id)."""
+        last = st.get("last_user")
+        how = matches(last, text)
+        if not how:
+            return None
+        pre = self._pre.get(agent_id) or {}
+        if pre.get("nonce") != nonce:
+            pre = {}
+        turns = st.get("user_turns") or 0
+        new_id = bool(st.get("last_user_id")) and bool(pre.get("ids") or pre.get("last_id")) and \
+            st.get("last_user_id") not in (pre.get("ids") or []) and st.get("last_user_id") != pre.get("last_id")
+        new_last = bool(pre.get("last_hash")) and fnv(norm2(last)) != pre.get("last_hash")
+        if strong(how):
+            if turns > before:
+                return how
+            if new_id or new_last:
+                return how + "+new_message"
+            return None
+        if how in ("prefix", "loose") and (turns == before + 1 or new_id):
+            return how + "+position"
+        return None
+
     @staticmethod
     def _signals(st, text):
         """Content-free state of the chat after a submit: counts, lengths, hashes, button states."""
         comp, sig = st.get("completion") or {}, st.get("signals") or {}
         last = st.get("last_user") or ""
         return {"turns": st.get("user_turns"), "last_user_hash": fnv(norm2(last)) if last else None,
+                "last_user_id_hash": fnv(st.get("last_user_id") or "") if st.get("last_user_id") else None,
                 "composer_len": sig.get("composer_len"), "composer_holds_ours": st.get("composer_hash") == fnv(norm2(text)),
                 "stop": comp.get("stop_active"), "generating": bool(comp.get("stop_active") or comp.get("busy")),
                 "send": sig.get("send"), "voice": sig.get("voice"), "alert": sig.get("alert"), "path_hash": sig.get("path_hash")}
@@ -755,8 +828,12 @@ class Browser:
         except Refused as error:
             return None, str(error)[:60]
         turns = st.get("user_turns", 0)
-        how = is_ours(st.get("last_user"), text, turns, before + 1 if before is not None else None)
-        if how and (before is None or turns > before):
+        sub = self.last_submit.get(agent_id) or {}
+        how = self._new_ours(agent_id, st, text, before, sub.get("nonce")) if before is not None else \
+            is_ours(st.get("last_user"), text, turns, None)
+        if how:
+            if sub:
+                sub["attach_seen"] = st.get("last_user_attachments")
             return "sent", {"match": how, "turns": turns, "before": before,
                             "reply_after": bool(st.get("reply"))}
         holds = st.get("composer_hash") == fnv(norm2(text))

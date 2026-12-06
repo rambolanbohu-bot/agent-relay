@@ -33,7 +33,9 @@ BUILTIN = {
                          "button[aria-label='停止生成']"],
                 # The current ChatGPT page also exposes hidden role headings.
                 # Prefer the visible message bodies verified on the live page.
-                "user": ["div[data-user-message-bubble='true'] [data-search-result-target]"],
+                "user": ["div[data-user-message-bubble='true'] [data-search-result-target]",
+                         "div[data-user-message-bubble='true']", "div[data-message-author-role='user']"],
+                "user_dedupe": True,       # one node per message: the innermost visible match
                 "assistant": ["div[data-response-body]"],
                 "multiple_answers": True,
                 # the model of the bound chat is only READ (never changed); Instant is expected
@@ -147,12 +149,22 @@ _COMMON = r"""
     for (const s of sels) for (const e of document.querySelectorAll(s)) if (!seen.has(e)) { seen.add(e); out.push(e); }
     return out.sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1); };
   const text = (e) => (e.innerText || e.textContent || '').trim();
+  // user messages: with USER_DEDUPE several selectors may match the same message at different
+  // depths; keep one node per message (the innermost visible match with text)
+  const userTurns = () => {
+    const all = turns(USER);
+    if (!USER_DEDUPE) return all;
+    const vis = all.filter((e) => e.getClientRects().length && text(e));
+    return vis.filter((e) => !vis.some((o) => o !== e && e.contains(o)));
+  };
+  // a stable id of the message a node belongs to (no content)
+  const msgId = (e) => { const m = e && e.closest('[data-message-id]'); return m ? m.getAttribute('data-message-id') : null; };
   // strict platforms: every selector match is a CANDIDATE; only a visible, sized, editable box
   // outside sidebars and message turns counts, the innermost of nested editors; exactly one must
   // remain (none or several: no box, nothing is typed)
   const editable = (e) => (e.tagName === 'TEXTAREA' || e.tagName === 'INPUT') ? !e.disabled && !e.readOnly : e.isContentEditable;
   const pickComposer = () => {
-    const all = turns(COMPOSER), msgs = turns(USER).concat(turns(ASSISTANT));
+    const all = turns(COMPOSER), msgs = userTurns().concat(turns(ASSISTANT));
     const info = all.map((e) => { const r = e.getBoundingClientRect();
       const why = !shown(e) ? 'hidden' : (r.width < 20 || r.height < 10) ? 'too_small'
         : (e.disabled || e.getAttribute('aria-disabled') === 'true') ? 'disabled' : !editable(e) ? 'not_editable'
@@ -188,7 +200,7 @@ _COMMON = r"""
     let visible = 0, enabled = 0, active = 0, selector = null;
     for (const e of all) {
       const v = shown(e), u = usable(e);
-      const inArea = area ? area.contains(e) : !e.closest('nav, aside') && !turns(USER).concat(turns(ASSISTANT)).some((t) => t.contains(e));
+      const inArea = area ? area.contains(e) : !e.closest('nav, aside') && !userTurns().concat(turns(ASSISTANT)).some((t) => t.contains(e));
       if (v) visible++;
       if (v && u) enabled++;
       if (v && u && inArea) { active++; if (selector === null) selector = STOP.findIndex((x) => e.matches(x)); }
@@ -259,9 +271,9 @@ _COMMON = r"""
     if (e.getAttribute('contenteditable') === 'false') return 'not_editable';
     return 'unknown';
   };
-  const recognizable = () => !REQUIRE_TURNS || turns(USER).some(e => text(e)) && turns(ASSISTANT).some(e => text(e));
+  const recognizable = () => !REQUIRE_TURNS || userTurns().some(e => text(e)) && turns(ASSISTANT).some(e => text(e));
   const unavailable = () => {      // banner text outside the message turns, nav and sidebars; key only
-    const ts = turns(USER).concat(turns(ASSISTANT)), w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    const ts = userTurns().concat(turns(ASSISTANT)), w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
     let s = '', n;
     while ((n = w.nextNode()) && s.length < 20000) {
       const p = n.parentElement;
@@ -291,7 +303,7 @@ _COMMON = r"""
 def _fn(cfg, body, arg=None):
     """The relay's own text is embedded as a JSON string literal (evaluate_script's args are
     element uids, not values)."""
-    return ("() => {\n  const arg = %s, COMPOSER = %s, STOP = %s, USER = %s, ASSISTANT = %s, MODEL = %s, UNAV = %s, STRIP_USER_LABEL = %s, STRICT = %s, REQUIRE_TURNS = %s, MULTIPLE_ANSWERS = %s, FILE_INPUT = %s, UPLOAD_BUSY = %s, UPLOAD_ERROR = %s, LOGIN = %s, SEND = %s, MODEL_HINT = %s, BUSY = %s;%s%s\n}"
+    return ("() => {\n  const arg = %s, COMPOSER = %s, STOP = %s, USER = %s, ASSISTANT = %s, MODEL = %s, UNAV = %s, STRIP_USER_LABEL = %s, STRICT = %s, REQUIRE_TURNS = %s, MULTIPLE_ANSWERS = %s, FILE_INPUT = %s, UPLOAD_BUSY = %s, UPLOAD_ERROR = %s, LOGIN = %s, SEND = %s, MODEL_HINT = %s, BUSY = %s, USER_DEDUPE = %s;%s%s\n}"
             % (json.dumps(arg), json.dumps(cfg["composer"]), json.dumps(cfg["stop"]), json.dumps(cfg["user"]),
                json.dumps(cfg["assistant"]), json.dumps(cfg.get("model", [])),
                json.dumps(cfg.get("unavailable", UNAVAILABLE)), json.dumps(cfg.get("strip_user_label", False)),
@@ -306,6 +318,7 @@ def _fn(cfg, body, arg=None):
                                            "button[aria-label='发送']"])),
                json.dumps(cfg.get("model_hint", "")),
                json.dumps(cfg.get("busy", ["[data-is-streaming='true']", ".result-streaming", "[aria-busy='true']"])),
+               json.dumps(cfg.get("user_dedupe", False)),
                _COMMON, body))
 
 
@@ -391,7 +404,10 @@ def insert(cfg, arg):
   if (ed !== null && loose(ed) !== loose(T))
     return Object.assign({ok: false, error: 'editor_state_mismatch', own_hash: fnv(loose(val()))}, diag(stage, method));
   if (arg && arg.nonce) window[RELAY] = {nonce: arg.nonce, ref: new WeakRef(c)};
-  return Object.assign({ok: true, match: m, user_turns: turns(USER).length, origin: location.origin}, diag(stage, method));""", arg)
+  const us0 = userTurns(), lu0 = us0.length ? us0[us0.length - 1] : null;
+  return Object.assign({ok: true, match: m, user_turns: us0.length, origin: location.origin,
+                        last_user_hash: lu0 ? fnv(nrm(text(lu0))) : null, last_user_id: msgId(lu0),
+                        user_ids: us0.slice(-8).map(msgId)}, diag(stage, method));""", arg)
 
 
 FILE_TYPES = {   # what each site's own uploader accepts (best known; unverified sites use "default")
@@ -408,6 +424,35 @@ def accepts(platform_key, cfg, filename):
     own = cfg.get("file_types") or FILE_TYPES.get(platform_key)
     allowed = (FILE_TYPES["default"] + own[1:]) if own and own[:1] == ["+"] else (own or FILE_TYPES["default"])
     return ext in allowed
+
+
+def attach_file(cfg, arg):
+    """Give one file to the chat the way a user's drop / file choice does, without any dialog or
+    OS input: the file (arg: name, type, base64) is assigned to the chat's own file input through a
+    DataTransfer and input/change are dispatched; if the page has no file input, it is dropped onto
+    the message box (drop events with the same DataTransfer). Returns the baseline of attachment
+    evidence in the message-box area so upload_state can tell whether the page accepted it."""
+    return _fn(cfg, """
+  const c = composer();
+  if (!c) return {ok: false, error: 'composer_not_found'};
+  const area = c.closest('form') || c.closest('[class*="composer" i]') || c.parentElement;
+  const bin = atob(arg.data), bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const file = new File([bytes], arg.name, {type: arg.type});
+  const dt = new DataTransfer(); dt.items.add(file);
+  const base = {previews: area.querySelectorAll('img, [data-testid*="file" i], [data-testid*="attachment" i]').length};
+  let inp = null;
+  for (const s of FILE_INPUT) { inp = area.querySelector(s) || document.querySelector(s); if (inp) break; }
+  if (inp) {
+    try { inp.files = dt.files; } catch (e) { return {ok: false, error: 'file_input_rejected'}; }
+    inp.dispatchEvent(new Event('input', {bubbles: true}));
+    inp.dispatchEvent(new Event('change', {bubbles: true}));
+    return {ok: true, via: 'file_input', base};
+  }
+  const target = c;
+  for (const type of ['dragenter', 'dragover', 'drop'])
+    target.dispatchEvent(new DragEvent(type, {dataTransfer: dt, bubbles: true, cancelable: true}));
+  return {ok: true, via: 'drop', base};""", arg)
 
 
 def expose_file_input(cfg, arg):
@@ -510,7 +555,7 @@ def submit(cfg, arg=None):
   const onSubmit = (e) => { ev.submit = {e}; };
   best.el.addEventListener('click', onClick, true);
   if (form) form.addEventListener('submit', onSubmit, true);
-  const pre = {turns: turns(USER).length, composer_len: ((c && (c.value !== undefined ? c.value : text(c))) || '').length};
+  const pre = {turns: userTurns().length, composer_len: ((c && (c.value !== undefined ? c.value : text(c))) || '').length};
   best.el.click();
   best.el.removeEventListener('click', onClick, true);
   if (form) form.removeEventListener('submit', onSubmit, true);
@@ -522,16 +567,25 @@ def submit(cfg, arg=None):
 
 
 def upload_state(cfg, arg=None):
+    """Upload evidence in the message-box area: the file name shown, or more previews than before
+    (arg: name, base), no progress indicator, no upload error; plus whether sending is possible."""
     return _fn(cfg, """
   const busy = UPLOAD_BUSY.some((s) => document.querySelector(s));
   const err = UPLOAD_ERROR.some((s) => document.querySelector(s));
-  return {busy, error: err};""")
+  const c = composer(), area = c && (c.closest('form') || c.closest('[class*="composer" i]') || c.parentElement);
+  if (!arg || !area) return {busy, error: err};
+  const previews = area.querySelectorAll('img, [data-testid*="file" i], [data-testid*="attachment" i]').length;
+  const stem = arg.name.replace(/\\.[^.]+$/, '');
+  const named = (area.innerText || '').includes(arg.name) || (stem.length >= 4 && (area.innerText || '').includes(stem)) ||
+    [...area.querySelectorAll('[title], [aria-label], img[alt]')].some((e) =>
+      [e.getAttribute('title'), e.getAttribute('aria-label'), e.getAttribute('alt')].join(' ').includes(arg.name));
+  return {busy, error: err, named, previews, more_previews: previews > ((arg.base || {}).previews || 0), send: sendState()};""", arg)
 
 
 def state(cfg, arg=None):
     """The last user turn and the assistant turn after it (if any)."""
     return _fn(cfg, """
-  const us = turns(USER), as = turns(ASSISTANT);
+  const us = userTurns(), as = turns(ASSISTANT);
   const lastUser = us.length ? us[us.length - 1] : null;
   const after = lastUser ? as.filter(a => (lastUser.compareDocumentPosition(a) & Node.DOCUMENT_POSITION_FOLLOWING)
       && (!MULTIPLE_ANSWERS || shown(a) && text(a))) : [];
@@ -549,7 +603,10 @@ def state(cfg, arg=None):
   const stop = stopInfo();
   const composerWhy = composerState();
   const composerReady = composerWhy === null;
+  const box = lastUser && (lastUser.closest('[data-message-id], [data-message-author-role], article') || lastUser.parentElement);
+  const attachCount = box ? box.querySelectorAll('img, [data-testid*="file" i], [data-testid*="attachment" i], a[download]').length : 0;
   return {user_turns: us.length, last_user: userText, first_user: us.length ? strip(text(us[0])) : null,
+          last_user_id: msgId(lastUser), last_user_attachments: attachCount,
           reply: replyText, choice_required: choiceRequired, streaming: stop.stop_active > 0 || busy,
           unavailable: unavailable(),
           composer_empty: !c || !((c.value !== undefined ? c.value : text(c)) || '').trim(), origin: location.origin,

@@ -78,6 +78,7 @@ T = {
         "none": "（尚未设定）", "extra_rules": "【补充规则】{rules}",
         "file_ok": "【附件】{name}（已随本消息上传）", "file_bad": "【附件】{name} 未能上传（{why}），本消息未附带该文件。",
         "file_unsupported": "【附件】{name}：该平台不支持此文件类型，未上传。",
+        "file_skipped": "【附件】{name}：未能上传给你，用户选择不附带该文件继续。",
     },
     "en": {
         "host": "host", "member": "member", "user": "User", "relay": "Agent Relay",
@@ -119,6 +120,7 @@ T = {
         "file_ok": "[Attachment] {name} (uploaded with this message)",
         "file_bad": "[Attachment] {name} could not be uploaded ({why}); this message does not include it.",
         "file_unsupported": "[Attachment] {name}: this platform does not accept this file type; not uploaded.",
+        "file_skipped": "[Attachment] {name} could not be uploaded to you; the user chose to continue without it.",
     },
 }
 
@@ -805,6 +807,12 @@ class Meetings:
                 return
             if str(st.get("issue")).startswith("session_"):
                 return                                       # handled by _ensure_sessions below
+            if st.get("issue") == "attachment_failed":
+                for no in x["queues"].get(aid, []):
+                    fs = x["items"][str(no)].get("fstat", {}).get(aid, {})
+                    for f, v in fs.items():
+                        if v == "failed":
+                            fs[f] = "pending"
             st.update(state="generating" if st.get("issue") == "no_reply" else "idle", issue=None, detail=None,
                       since=_now(), retries=0, next_try=0)
         self._mutate(mid, fn)
@@ -880,10 +888,12 @@ class Meetings:
                 x["sessions"][aid]["intro"] = True
             if inf.get("notes"):
                 x["long_notes"] = [n for n in x["long_notes"] if n not in inf["notes"]]
+            sub = (getattr(self.browser, "last_submit", None) or {}).get(aid) or {}
+            seen = sub.get("attach_seen") if sub.get("nonce") == inf.get("nonce") else None
             for no, f in inf.get("files", []):
                 fs = x["items"][str(no)]["fstat"][aid]
                 if fs.get(f) == "attached":
-                    fs[f] = "sent"
+                    fs[f] = "sent" if seen is not None and seen >= len(inf.get("files", [])) else "sent_unverified"
             st.update(state="generating", since=_now(), inflight=None, retries=0, issue=None, detail=None,
                       sent_nonce=inf["nonce"], busy_retries=0, fail_reason=None)
         elif outcome == "uncertain":
@@ -1136,6 +1146,9 @@ class Meetings:
         if not inf:
             return
         inf = self._upload(mid, aid, inf)
+        if inf.get("blocked"):                               # an attachment did not make it: not submitted
+            self._mutate(mid, lambda x: self._settle(x, aid, "requeue", issue="attachment_failed", detail=inf["blocked"]))
+            return
         with self._project_lock(mid):
             res = self.adapter.send(aid, inf["text"], mid, nonce=inf["nonce"])
             if res.get("ok"):
@@ -1187,41 +1200,38 @@ class Meetings:
             self._mutate(mid, fn)
 
     def _upload(self, mid, aid, inf):
-        """Attachments carried by this delivery: uploaded to this AI's chat before the text.
-        Each AI has its own status per file; failures are written into the message itself."""
+        """Attachments carried by this delivery, uploaded to THIS AI's chat before the text. Each AI
+        has its own status per file. A file that is not accepted by the platform or did not
+        upload (no page evidence) BLOCKS this delivery: the message is not submitted, the user sees
+        why and can retry the upload or choose to send without that file ("skipped")."""
         m = self.get(mid)
         carried = [(no, f) for no in inf["items"] for f in m["items"][str(no)].get("files", [])
                    if f in m["items"][str(no)].get("fstat", {}).get(aid, {})]
-        todo = [(no, f) for no, f in carried if m["items"][str(no)]["fstat"][aid][f] in ("pending", "attached")]
         if not carried:
             return inf
         from .platforms import accepts
         L, plat = self._L(m), m["people"][aid]["platform"]
-        notes, result, why_of = [], {}, {}
-        for no, fid in carried:                              # earlier outcomes are stated again, never retried
+        notes, result, why_of, blocked = [], {}, {}, None
+        for no, fid in carried:
             info, cur = m["files"][fid], m["items"][str(no)]["fstat"][aid][fid]
-            if cur == "unsupported":
-                notes.append(L["file_unsupported"].format(name=info["name"]))
-            elif cur == "failed":
-                why = m["items"][str(no)].get("fwhy", {}).get(aid, {}).get(fid, "")
-                notes.append(L["file_bad"].format(name=info["name"], why=why))
-        for no, fid in todo:
-            info = m["files"][fid]
-            if m["items"][str(no)]["fstat"][aid][fid] == "attached":   # already in the composer (earlier try)
+            if cur == "skipped":
+                notes.append(L["file_skipped"].format(name=info["name"]))
+            elif cur in ("failed", "unsupported"):
+                blocked = blocked or cur
+            elif cur == "attached":                          # already in the message box (earlier try)
                 result[(no, fid)] = "attached"
                 notes.append(L["file_ok"].format(name=info["name"]))
-                continue
-            if not accepts(plat, self.platforms.get(plat, {}), info["name"]):
-                result[(no, fid)] = "unsupported"
-                notes.append(L["file_unsupported"].format(name=info["name"]))
-                continue
-            attach = getattr(self.browser, "attach", None)
-            why = attach(aid, os.path.join(self.data_dir, info["path"])) if attach else "upload_not_available"
-            result[(no, fid)] = "attached" if why is None else "failed"
-            notes.append(L["file_ok"].format(name=info["name"]) if why is None
-                         else L["file_bad"].format(name=info["name"], why=why))
-            if why:
-                why_of[(no, fid)] = why
+            elif cur == "pending":
+                if not accepts(plat, self.platforms.get(plat, {}), info["name"]):
+                    result[(no, fid)], blocked = "unsupported", blocked or "unsupported"
+                    continue
+                attach = getattr(self.browser, "attach", None)
+                why = attach(aid, os.path.join(self.data_dir, info["path"])) if attach else "upload_not_available"
+                if why is None:
+                    result[(no, fid)] = "attached"
+                    notes.append(L["file_ok"].format(name=info["name"]))
+                else:
+                    result[(no, fid)], why_of[(no, fid)], blocked = "failed", why, blocked or why
 
         def fn(x):
             for (no, fid), v in result.items():
@@ -1229,14 +1239,31 @@ class Meetings:
                 if (no, fid) in why_of:
                     x["items"][str(no)].setdefault("fwhy", {}).setdefault(aid, {})[fid] = why_of[(no, fid)]
             st = self._agent(x, aid)
-            st["inflight"]["text"] = inf["text"] + "\n\n" + "\n".join(notes)
-            st["inflight"]["files"] = [[no, f] for (no, f) in todo]
+            if blocked:
+                return {"blocked": blocked}
+            st["inflight"]["text"] = inf["text"] + ("\n\n" + "\n".join(notes) if notes else "")
+            st["inflight"]["files"] = [[no, f] for (no, f) in carried if result.get((no, f)) == "attached"]
             return dict(st["inflight"])
         out = self._mutate(mid, fn)
-        for (no, fid) in todo:
+        for (no, fid), v in result.items():
             self._record({"kind": "attachment_status", "project_id": mid, "file_id": fid, "agent": aid, "no": no,
-                          "status": result[(no, fid)], "reason": why_of.get((no, fid))})
+                          "status": v, "reason": why_of.get((no, fid))})
         return out
+
+    def skip_files(self, mid, aid):
+        """The user chose to send to this AI without the files that failed / are not accepted."""
+        def fn(x):
+            for no in x["queues"].get(aid, []):
+                fs = x["items"][str(no)].get("fstat", {}).get(aid, {})
+                for f, v in fs.items():
+                    if v in ("failed", "unsupported"):
+                        fs[f] = "skipped"
+            st = self._agent(x, aid)
+            if st["state"] == "error" and st.get("issue") == "attachment_failed":
+                st.update(state="idle", issue=None, detail=None, next_try=0)
+        self._mutate(mid, fn)
+        if self.get(mid)["status"] in ("running", "budget"):
+            self._start_thread(mid)
 
     def _poll(self, mid, aid):
         m = self.get(mid)
