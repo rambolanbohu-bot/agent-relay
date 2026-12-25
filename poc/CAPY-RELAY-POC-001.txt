@@ -1,0 +1,2 @@
+CAPY-RELAY-POC-001 PING-C83A7
+Synthetic communication test only; no application code, sensitive data, paid usage, merge, deployment or external action.
